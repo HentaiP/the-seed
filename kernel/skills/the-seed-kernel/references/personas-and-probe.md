@@ -13,7 +13,8 @@ is [`kernel/runtime/examples/mistweir/zones/zone-001/personas/npc-mw-ferry-girl.
 | Holds | identity, appearance gate, knowledge limits, routine, boundaries | how the person thinks, speaks, and what moves them; test anchors |
 | On conflict | wins | loses: a persona can never widen the card |
 
-They are joined by `npc_id` (one persona per NPC at most). The persona's `tier` also decides whether the NPC keeps
+They are joined by `npc_id`. An NPC may have one base persona and, for each [period](living-world.md), one
+replacement with the same `tier`. That tier also decides whether the NPC keeps
 memory (see [memory-and-saves.md](memory-and-saves.md)).
 
 ## Writing a persona

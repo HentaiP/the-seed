@@ -61,9 +61,9 @@ def _bare(store):
 
 
 #: every method of a store that only looks at the memory, or closes it. Any method is one of these or of WRITES
-READS = frozenset(("recall", "core", "core_parts", "events", "log", "clock", "rebuild_index", "fts5_available", "looked_at", "close"))
+READS = frozenset(("recall", "to_compare", "core", "core_parts", "events", "log", "clock", "rebuild_index", "fts5_available", "looked_at", "keep_vectors", "close"))
 #: those of them that look at what an NPC remembers: a store may finish what it owes to a save before it answers
-LOOKS = frozenset(("recall", "core", "core_parts", "events", "log", "rebuild_index"))
+LOOKS = frozenset(("recall", "to_compare", "core", "core_parts", "events", "log", "rebuild_index"))
 #: every method that changes the memory, or what a later start will make of it, or who may change it (`hold_by`: whoever is not the
 #: writer of the save any more gives the store to nobody). `prepare_consolidation` is one: before it computes anything it takes the
 #: locks of the memory, splits what an earlier version left and brings back what is owed to a save

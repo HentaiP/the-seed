@@ -2,31 +2,29 @@
 // content inserted as text nodes (dom.js). Credentials: the HttpOnly session cookie (never visible here) and the
 // CSRF value held in memory by api.js. localStorage holds only the theme choice.
 
-import { createApi, rateLimitFrom, within, ApiError } from './api.js';
+import { createApi, rateLimitFrom, ApiError } from './api.js';
 import { applyI18n, h, setChildren } from './dom.js';
-import { t, has, progressText, LOCALE, weatherText } from './strings.js';
+import { t, has, aheadText, progressText, LOCALE, voidKey, weatherText, tradeText } from './strings.js';
 import { initialTurnState, turnReducer, visibleNarration, isActive, isTerminal, isWriting, Phase } from './turn-state.js';
-import { createSlowWatch, createTurnSends, createSupportSender, isLastTurn, isRetryable, whyAgain, followStream, readPatiently, sseStream, turnPoller, nextTurnsPage,
-  SUPPORT_EVENTS, SUPPORT_TERMINAL } from './turns.js';
+import { CORRECTABLE_VOID, canRestore, createSends } from './sends.js';
+import { busyReason, createSlowWatch, whyAgain, followStream, readPatiently, sseStream, turnPoller, nextTurnsPage,
+  SUPPORT_EVENTS, SUPPORT_TERMINAL, TURN_TERMINAL } from './turns.js';
 import { validateCharacterName, validateAppearance, validateAction, validateSupportText, countChars, normalName,
   describeNameChar, NAME_MAX, APPEARANCE_MAX, ACTION_MAX } from './validate.js';
 import { oneMore, together, uuid4, sleep } from './util.js';
-import { narrationBody, readOpening, readPassages, readTravel, currentSuggestions, storyText, withTurnState } from './guidance.js';
-import { createSessionCheck, isSamePlayer, isSameView, provenRead, readSession } from './session.js';
-import { readConsent, mustAsk, noticeParagraphs, consentStateKey } from './consent.js';
+import { cleanSuggestions, narrationBody, readBag, readOpening, readPassages, readTrade, readTravel, currentSuggestions, storyText, withTurnState } from './guidance.js';
+import { createSessionCheck, isSamePlayer, isSameView, provenRead, readSession, sameCharacter } from './session.js';
+import { readConsent, mustAsk, noticeParagraphs, consentStateKey, consentWriter } from './consent.js';
 
 const LOGIN_ERRORS = new Set(['denied', 'state_invalid', 'not_member', 'unavailable', 'expired', 'logged_out_unsaved']);
 const SETTLE_MS = 700;              // another notice in the dialog: what is pressed this soon was meant for the last one
-const CORRECTABLE_VOID = new Set(['internal', 'server_restarted']);   // the server may later say it committed
-const LOOK_MS = 10000;          // the look before the same words are sent again
 const RECHECK_DELAYS = [5000, 20000, 60000];                         // one re-read of a voided turn, three tries at most
 const POLL_MS = 60000;
 const THEME_KEY = 'seed.theme';
 
-// What the page shows is of one player and one view (session.js). `life` is that: every request and wait of it carries its
-// signal, so nothing it began goes on once it is over. Another view of the same player begins a new one on this page
-// (startAgain); signing out, or another player, ends the last one and loads the page anew (startOver).
-let life;
+// Each request carries the signal of one character's life (session.js). A new sign-in for that character
+// updates credentials in place; another character ends the life and all its requests.
+let life, writeConsent, latestChoice;
 let api;
 const guard = { lost: false };  // whether X-Seed-View is lost on the way (api.js): of the page, not of one life
 newLife();
@@ -37,6 +35,7 @@ let session = null;
 let owner = null;              // the session the page was last sure of: whose the words in its inputs are
 let restarts = 0;              // startAgain() in a row without a /me
 let creating = false;          // a character was sent: once there is one, the page says so
+let openingAsked = 0;          // the number of the last look at the opening card: an earlier one's answer is not taken
 let worldAsked = 0;            // the number of the last /world asked for: an earlier one's answer is not taken
 let turn = initialTurnState();
 let turnAbort = null;
@@ -51,6 +50,7 @@ let pollTimer = null;
 let unseenAnnouncements = 0;
 let supportAbort = null;
 let supportBusy = false;
+let supportDraftId = null;
 let supportRead = 0;
 let inputsAside = null;
 let turnSuggestions = [];      // suggestions of the newest committed turn (the opening's take precedence)
@@ -60,34 +60,27 @@ let filled = null;             // what replaced it
 let travelBusy = false;
 let travelPending = null;      // the destination waiting for confirmation
 const recheckTimers = new Set();
-const maybeStands = new Map(); // action → ids of its turns voided for no reason of the words: looked at before the same words are sent again
-let lookedInto = null;         // the words that are, now: nothing else is sent meanwhile, and nobody moves
+const rechecked = new Set();
+let returnedSend = null;         // only this send may clear the untouched draft put back for it
 let consentRequired = false;   // the consent dialog asks before play: it cannot be closed without an answer
 let consentWaiter = null;      // resolves the wait before the play view (true: answered; false: the session ended)
 let consentBusy = false;
-let consentSaving = false;
 let consentRevision = 0;
 let consentShown = null;       // the version of the notice the dialog shows
 
-const sends = createTurnSends({
-  recent: () => ours(() => api.listTurns({ limit: 20 })),
-  postTurn: (id, action, how) => api.postTurn(id, action, how),
-  newId: () => uuid4(),
-  sleep: (ms) => sleep(ms, life.signal),
-  onRetry: (attempt, err) => dispatch({ type: 'retry', attempt, code: whyAgain(err),
-    retryAfter: err?.retryAfter ?? null }),
-});
-const supportSender = createSupportSender({
-  postSupport: (id, text, how) => api.postSupport(id, text, how),
-  newId: () => uuid4(),
-  sleep: (ms) => sleep(ms, life.signal),
-});
+// What the player said, and what became of it: every turn the server speaks of is told to it, and it says what changed (turnChanged)
+const sends = createSends({ newId: () => uuid4(), sleep, changed: turnChanged,
+  cancel: async (id) => (await api.cancelTurn(id)).data?.turn ?? null, read: async (id) => (await api.getTurn(id)).data?.turn ?? null });
+let liveSaid = null;           // the sentence the live entry is of, when it was sent here
+const supportSends = createSends({ newId: () => uuid4(), sleep, patient: false, pick: (res) => res?.data?.message,
+  inProgress: { code: 'message_in_progress', key: 'message_id' } });
 
 // ───────────────────────────────── errors and notices
 
 function errorText(err) {
   if (!(err instanceof ApiError) || err.network) return t('error.network');
-  const key = `error.${isLastTurn(err) ? 'last_turn' : err.code}`;
+  const why = `error.${busyReason(err)}`;
+  const key = has(why) ? why : `error.${err.code}`;
   let text;
   if (err.retryAfter !== null && err.retryAfter !== undefined && has(`${key}.retry`)) {
     text = t(`${key}.retry`, { seconds: err.retryAfter, status: err.status });
@@ -100,7 +93,7 @@ function errorText(err) {
 function voidReason(error) {
   const code = error?.code;
   if (CORRECTABLE_VOID.has(code)) return t('void.checking');
-  if (code && has(`void.${code}`)) return t(`void.${code}`);
+  if (code && has(voidKey(error))) return t(voidKey(error));
   console.warn('[seed] no words for', code ?? null, error?.message ?? null);
   return t('void.unknown');
 }
@@ -130,7 +123,7 @@ function clearNotice() {
 function handleAuthError(err) {
   if (life.signal.aborted || err?.name === 'AbortError') return true;
   if (!(err instanceof ApiError) || err.network) return false;
-  if (err.code === 'view_changed') return true;
+  if (err.code === 'view_changed') return !err.renewed;
   // The character was there and is not any more (an operator reset it): nothing of it stays on the page
   if (err.code === 'no_character' && played) { startOver(); return true; }
   if (err.status === 401) { startOver('expired'); return true; }
@@ -174,14 +167,16 @@ function stopActivity() {
   supportAbort = null;
   for (const timer of recheckTimers) clearTimeout(timer);
   recheckTimers.clear();
+  rechecked.clear();
   clearInterval(pollTimer);
   pollTimer = null;
 }
 
 function newLife() {
   life = new AbortController();
+  writeConsent = consentWriter(life.signal);
   api = createApi({ signal: life.signal, renewSession: () => checkSession(), beforeWrite: () => lookAgain.running,
-    guard, viewChanged: (method) => startAgain(method !== 'GET') });   // (an answer to a life that is over is not heard)
+    guard, viewChanged: (method, path) => startAgain(method !== 'GET', path === '/turns') });   // (an answer to a life that is over is not heard)
 }
 
 /** End this life: stop everything it began, and take what the server said to it off the page. Keep the inputs off the page until the same player is back. */
@@ -189,23 +184,24 @@ function endLife() {
   inputsAside ??= { action: ui.actionInput.value, question: ui.supportInput.value, support: ui.supportDialog.open,
     name: ui.createName.value, appearance: ui.createAppearance.value };
   if (ui.supportDialog.open) ui.supportDialog.close();
+  supportDraftId = null;
   ui.actionInput.value = ui.supportInput.value = '';
   ui.createForm.reset();
   supportRead += 1;
   life.abort();
+  latestChoice = null;
   stopActivity();
   api.setCsrf(null);
   session = null;
   me = null;
   turn = initialTurnState();
-  liveEntry = null;
+  liveEntry = liveSaid = null;
   entries.clear();
   ui.storyLog.replaceChildren();
   turnSuggestions = [];
   openingZone = null;
   travelPending = null;
   renderMe();
-  consentSaving = false;
   endConsent(false);
   clearNotice();
   ui.supportLog.replaceChildren();
@@ -224,8 +220,9 @@ function startOver(reason = null) {
   endLife();
   owner = null;
   openEntries.clear();
-  maybeStands.clear();
-  lookedInto = null;
+  returnedSend = null;
+  sends.reset();
+  supportSends.reset();
   forgetDraft();
   inputsAside = null;
   const url = new URL(window.location.href);
@@ -237,18 +234,19 @@ function startOver(reason = null) {
 
 /**
  * The view is another one, and whose it is not known yet: read everything again from GET /session. What the player typed
- * and did not send stays in memory: start() keeps it for the same player only, and nothing sends it by itself. A send
- * on its way goes back to the input (or stays in the story, when something else is typed there) with its id, so sending
- * it again makes no second turn; one refused before keeps its entry. `refused`: something the player pressed was not done because of this; it is said.
+ * and did not send stays in memory: start() keeps it for the same player only. A send on its way stays in the story
+ * with its id until it is known to have failed. `refused`: something the player pressed was not done because of this; it is said.
+ * `itself`: that was the send.
  */
-function startAgain(refused = false) {
+function startAgain(refused = false, itself = false) {
   if (life.signal.aborted) return;
   const { phase, action, error } = turn;
   const entry = liveEntry;
-  const unsure = phase === Phase.SUBMITTING && (sends.uncertain(action) || !refused);       // what became of the words on their way
-  if (phase === Phase.SUBMITTING && !ui.actionInput.value.trim()) { ui.actionInput.value = action; updateActionCount(); }
-  else if ((phase === Phase.SUBMITTING || phase === Phase.FAILED) && entry && validateAction(ui.actionInput.value).action !== action) {
-    showFailed(entry, action, error ?? new ApiError({ code: 'view_changed' }), sends.uncertain(action) || unsure);
+  if (phase === Phase.SUBMITTING && refused && itself) sends.refused(action);
+  const unsure = phase === Phase.SUBMITTING && sends.uncertain(action, refused && itself);       // what became of the words on their way
+  if (phase === Phase.SUBMITTING && canRestore({ uncertain: unsure, error }) && !ui.actionInput.value.trim()) giveBack(action);
+  else if ((phase === Phase.SUBMITTING || phase === Phase.FAILED) && entry && ui.actionInput.value.trim() !== action.trim()) {
+    showFailed(entry, action, error ?? new ApiError({ code: 'view_changed' }), phase === Phase.SUBMITTING ? unsure : sends.uncertain(action));
     openEntries.set(action, entry);
   }
   endLife();
@@ -279,9 +277,11 @@ async function getSession() {
 
 function takeSession(next) {
   session = owner = next;
+  applySupportAvailability();
   api.setCsrf(next.csrf);
-  api.setView(next.view);
+  api.setView(next.view, next.character_generation);
   api.setAccepts(next.accepts ?? []);
+  sends.resume(life.signal);                                   // (what the player wanted cancelled is, also after another sign-in)
   // A sign-in that ended here rather than on signed-in.html leaves no mark for the next one (sign-in.js MARK).
   try { window.sessionStorage.removeItem('seed.signin.window'); } catch { /* no storage: here, as ever */ }
 }
@@ -313,15 +313,17 @@ const olderMe = (next) => typeof session?.view === 'string' && next?.state_versi
 /** Take a `/me`. False when it is of another view: then this life is over. */
 function takeMe(next, revision) {
   if (typeof next?.character?.name !== 'string' || typeof next?.location?.zone !== 'string') throw new ApiError({ network: true });
-  if (!isSameView(session, next)) { leaveFor(next); return false; }
+  if (!isSameView(session, next, api)) { leaveFor(next); return false; }
   restarts = 0;
   played = true;
   // An answer that left before a newer turn or move is older: the newer state stays. (Without a view a lower number may be another character's.)
   // Consent writes invalidate earlier reads even when the write's own snapshot is already out of date.
   if (revision === null) consentRevision += 1;
-  if (olderMe(next)) return true;
-  if (next.location?.zone !== me?.location?.zone) turnSuggestions = [];
-  me = revision === null || revision === consentRevision ? next : { ...next, consent: me?.consent };
+  if (!olderMe(next)) {
+    if (next.location?.zone !== me?.location?.zone) turnSuggestions = [];
+    me = revision === null || revision === consentRevision ? next : { ...next, consent: me?.consent };
+  }
+  if (!ui.viewPlay.hidden) renderMe();
   return true;
 }
 
@@ -337,9 +339,10 @@ async function start() {
   if (loginError === undefined) return;                       // this window goes on elsewhere
   try {
     const next = await getSession();
-    if (!isSamePlayer(owner, next)) { startOver(); return; }     // the words in the inputs are someone else's
+    if (!isSamePlayer(owner, next) || (owner?.has_character && !sameCharacter(owner, next))) {
+      startOver(); return;
+    }
     takeSession(next);
-    applySupportAvailability();
     if (inputsAside) {
       const { action, question, support, name, appearance } = inputsAside;
       inputsAside = null;
@@ -448,7 +451,7 @@ async function onCreateSubmit(event) {
   try {
     // A character made ends the view it was sent with. The answer says the new one; a server that does not is asked.
     const { data: made } = await api.createCharacter(name.name, appearance.value);
-    if (typeof made?.view === 'string') takeSession({ ...session, view: made.view });
+    if (typeof made?.view === 'string') takeSession({ ...session, view: made.view, character_generation: made.character_generation, has_character: true });
     else {
       const next = await getSession();
       if (!isSamePlayer(owner, next)) { startOver(); return; }
@@ -484,17 +487,15 @@ async function enterPlay() {
   olderDone = false;
   entries.clear();
   ui.storyLog.replaceChildren();
-  updateEmptyLog();
   loadWorld();
   loadAnnouncements(true);
   loadScenes();
   clearInterval(pollTimer);
-  pollTimer = setInterval(() => { if (document.visibilityState === 'visible') { loadWorld(); loadAnnouncements(false); } }, POLL_MS);
+  pollTimer = setInterval(() => { if (document.visibilityState === 'visible') { loadWorld(); loadAnnouncements(false); lookAtOpening(); } }, POLL_MS);
   await loadOlder(true);         // the newest page: its newest committed turn gives the suggestions
   if (life !== mine) return;
   // The player's sends that are not settled (kept over a new view): their entries, with the button that sends them again
   for (const e of openEntries.values()) ui.storyLog.append(e.article);
-  updateEmptyLog();
   scrollToBottom(true);
   if (me?.active_turn && turn.phase === Phase.IDLE) attachTurn(me.active_turn, true);
   else renderTurnControls();
@@ -505,6 +506,7 @@ function renderStatus() {
   const c = me?.character || {};
   const loc = me?.location || {};
   const quests = Array.isArray(me?.quests) ? me.quests.map((q) => (typeof q === 'string' ? q : q?.title)).filter(Boolean) : [];
+  ui.place.textContent = loc.label || '';               // on a narrow page the panel that says it is shut
   const row = (label, value) => [h('dt', { text: label }), h('dd', {}, value)];
   const list = (items) => (items.length
     ? h('ul', { class: 'plain-list' }, items.map((x) => h('li', { text: x })))
@@ -518,16 +520,53 @@ function renderStatus() {
   );
 }
 
+/** What the player has, in a world that keeps count of it. */
+function renderBag() {
+  const bag = readBag(me?.bag);
+  ui.bagPanel.hidden = !bag;
+  if (!bag) return;
+  ui.bagMoney.textContent = [bag.money.toLocaleString('zh-Hant'), bag.currency].filter(Boolean).join(' ');
+  setChildren(ui.bagList, bag.items.length
+    ? bag.items.map((i) => h('li', {}, h('span', { class: 'bag-name' }, i.name, i.about ? h('span', { class: 'hint block', text: i.about }) : null),
+      h('span', { class: 'bag-count', text: [i.count, i.unit].filter(Boolean).join(' ') })))
+    : h('li', { class: 'hint', text: t('bag.empty') }));
+}
+
+// Several turns on the same history page can be newer than the bag.
+let historyRefresh = null;
+function refreshAfterHistory() {
+  const mine = life;
+  if (historyRefresh === mine) return;
+  historyRefresh = mine;
+  queueMicrotask(() => {
+    if (life !== mine || mine.signal.aborted) return;
+    historyRefresh = null;
+    refreshMe();
+  });
+}
+
 async function refreshMe() {
   try {
     const revision = consentRevision;
     const { data } = await api.getMe();
     if (!takeMe(data?.me, revision)) return null;
-    renderMe();
     return me;
   } catch (err) {
     if (!handleAuthError(err)) showNotice(errorText(err), 'error');
     return null;
+  }
+}
+
+/** What the opening card says may be another by now, for the world goes on by itself, and a fight may be over on another page: read again now and then, as long as either is there. */
+async function lookAtOpening() {
+  if (!readOpening(me?.opening) && !me?.fight) return;
+  const asked = openingAsked += 1;
+  const revision = consentRevision;
+  try {
+    const { data } = await api.getMe();
+    if (asked === openingAsked && JSON.stringify(data?.me) !== JSON.stringify(me)) takeMe(data?.me, revision);
+  } catch (err) {
+    handleAuthError(err);
   }
 }
 
@@ -547,7 +586,6 @@ async function loadWorld() {
       const revision = consentRevision;
       const { data: fresh } = await api.getMe();
       if (asked !== worldAsked || !takeMe(fresh?.me, revision)) return;
-      renderMe();
       if (here.zone !== me.location?.zone) return;             // the next reading says it
     }
     const { period: phase, weather: sky } = here || { period: w.clock?.period, weather: w.weather };
@@ -557,9 +595,11 @@ async function loadWorld() {
       const period = phase && has(`period.${phase}`) ? t(`period.${phase}`) : (phase || '');
       parts.push(t('header.clock', { day: w.clock.day + 1, period }));   // the API counts days from 0; players from 1
     }
+    const ahead = aheadText(here);
+    if (ahead) parts.push(ahead);
     const weather = sky ? weatherText(sky) : '';
     if (weather && weather !== sky) parts.push(t('header.weather', { weather }));   // an id with no words: not shown
-    ui.worldInfo.textContent = parts.join('　');
+    ui.worldInfo.replaceChildren(...parts.flatMap((text, i) => [i ? '　' : '', h('span', { text })]));     // (a line ends between them)
   } catch (err) {
     handleAuthError(err);
   }
@@ -573,7 +613,7 @@ async function loadAnnouncements(initial) {
     if (initial) ui.annList.replaceChildren();
     for (const item of items) ui.annList.prepend(renderAnnouncement(item));   // newest on top
     if (!ui.annList.children.length) ui.annList.append(h('li', { class: 'hint', text: t('ann.empty'), dataset: { empty: '1' } }));
-    else ui.annList.querySelector('[data-empty]')?.remove();
+    else if (items.length) ui.annList.querySelector('[data-empty]')?.remove();
     if (!initial && items.length) {
       unseenAnnouncements += items.length;
       updatePanelBadge();
@@ -607,10 +647,6 @@ function updatePanelBadge() {
 
 // ───────────────────────────────── story log
 
-function updateEmptyLog() {
-  ui.emptyLog.hidden = ui.storyLog.childElementCount > 0;
-}
-
 function nearBottom() {
   const s = ui.storyScroll;
   return s.scrollHeight - s.scrollTop - s.clientHeight < 80;
@@ -638,7 +674,6 @@ function entryFor(id, { prepend = false, before = null } = {}) {
   if (before) ui.storyLog.insertBefore(e.article, before);
   else if (prepend) ui.storyLog.prepend(e.article);
   else ui.storyLog.append(e.article);
-  updateEmptyLog();
   return e;
 }
 
@@ -650,7 +685,7 @@ function place(e, seq) {
   const at = all.indexOf(e.article);
   const later = all.findIndex((x) => x !== e.article && Number(x.dataset.seq) > seq);
   const earlier = all.findLastIndex((x) => x !== e.article && Number(x.dataset.seq) < seq);
-  if (at < earlier || (later >= 0 && at > later)) ui.storyLog.insertBefore(e.article, all[later] ?? null);
+  if (at === -1 || at < earlier || (later >= 0 && at > later)) ui.storyLog.insertBefore(e.article, all[later] ?? null);
 }
 
 /** Show the entry's narration, appending only the new part while it grows (screen readers hear each new segment once),
@@ -663,10 +698,11 @@ function setNarration(e, raw, passages = null) {
   e.rendered = text;
 }
 
-function resendButton(action) {
+function resendButton(action, turnId) {
+  if (!canRestore(sends.turn(turnId)?.turn)) return null;
   return h('button', { type: 'button', class: 'btn btn-small', text: t('play.resend'), onclick: () => {
-    fillAction(action);
-    ui.actionInput.focus();
+    const tr = sends.turn(turnId)?.turn;
+    if (tr?.status === 'voided' && canRestore(tr)) fillAction(action, turnId);
   } });
 }
 
@@ -674,19 +710,29 @@ function correctedHint() {
   return h('p', { class: 'hint turn-corrected', text: t('turn.corrected') });
 }
 
+/** What changed hands in a turn, as the server counts it: true whatever the story says. */
+function tradeLine(trade) {
+  return trade && h('p', { class: 'turn-trade', text: tradeText(trade) });
+}
+
+/** What a committed turn says besides its story. */
+const committedHints = (tr, trade) => [tradeLine(trade), tr.corrected ? correctedHint() : null,
+  tr.unconfirmed ? h('p', { class: 'hint turn-unconfirmed', text: t('turn.unconfirmed') }) : null];
+
 function renderPastTurn(e, tr) {
   e.article.dataset.seq = String(tr.seq ?? '');
   e.actionText.textContent = tr.action ?? '';
   if (tr.status === 'committed') {
     e.article.classList.remove('turn-voided');
     setNarration(e, tr.narration ?? '', readPassages(tr.passages));
-    setChildren(e.meta, tr.corrected ? correctedHint() : null);
+    setChildren(e.meta, ...committedHints(tr, readTrade(tr)));
   } else if (tr.status === 'voided') {
     e.article.classList.add('turn-voided');
-    mayStand(tr.id, tr.action, tr.error);
     setChildren(e.meta, h('p', { class: 'turn-void', text: voidedText(tr.error) }),
-      tr.action ? resendButton(tr.action) : null);
+      tr.action ? resendButton(tr.action, tr.id) : null);
   } else {
+    e.article.classList.remove('turn-voided');
+    if (tr.id !== me?.active_turn || (turn.phase !== Phase.IDLE && tr.id !== turn.turnId)) sends.watch(tr.id);         // (nothing else would tell when it is over)
     const text = tr.commit_unknown ? t('turn.commitUnknown') : tr.status === 'queued' ? t('turn.queuedZero') : t('turn.running');
     setChildren(e.meta, h('p', { class: 'hint', text }));
   }
@@ -694,20 +740,6 @@ function renderPastTurn(e, tr) {
 
 /** A voided turn: that nothing changed is said only where it is certain. */
 const voidedText = (error) => t(CORRECTABLE_VOID.has(error?.code) ? 'turn.voidedUnsure' : 'turn.voided', { reason: voidReason(error) });
-/** This turn may turn out to stand after all, whenever it was shown: the same words again ask about it first. */
-function mayStand(id, action, error) {
-  if (!CORRECTABLE_VOID.has(error?.code) || typeof action !== 'string' || !action) return;
-  const ids = maybeStands.get(action) ?? [];
-  if (!ids.includes(id)) maybeStands.set(action, [...ids, id]);
-}
-/** What became of it is known: the same words are a new turn from now on. */
-function noMoreDoubt(id) {
-  for (const [action, ids] of maybeStands) {
-    const left = ids.filter((x) => x !== id);
-    if (left.length) maybeStands.set(action, left); else maybeStands.delete(action);
-  }
-}
-
 /** Load the page of turns before the oldest shown. `newestPage`: the first load, which also gives the suggestions. */
 async function loadOlder(newestPage = false) {
   if (olderLoading || olderDone) return;
@@ -722,18 +754,15 @@ async function loadOlder(newestPage = false) {
     const scroller = ui.storyScroll;
     const fromBottom = scroller.scrollHeight - scroller.scrollTop;
     const first = ui.storyLog.firstElementChild;
+    const doubtful = [];
     for (const tr of items.slice().reverse()) {          // the API is new → old; show old → new
-      if (!tr?.id || entries.has(tr.id)) continue;
-      settleSend(tr);
-      const entry = entryFor(tr.id, { before: first });
-      renderPastTurn(entry, tr);
-      if (newestPage && turn.phase !== Phase.IDLE && ['queued', 'running'].includes(tr.status)) {
-        // The player sent again before history arrived. Finish the old entry without taking over the new stream.
-        api.getTurn(tr.id).then(({ data }) => {
-          if (entries.get(tr.id) === entry && liveEntry !== entry && data?.turn?.id === tr.id) renderPastTurn(entry, data.turn);
-        }).catch(handleAuthError);
-      }
+      const r = sends.learn(tr);
+      if (!r) continue;
+      // learn may already have shown this turn, even when history was the first to say how it ended.
+      if (!entries.has(r.id)) renderPastTurn(entryFor(r.id, { before: first }), r.turn);
+      if (r.doubtful) doubtful.push(r.id);
     }
+    if (doubtful.length) scheduleCorrectionCheck(doubtful, 0, oldestSeq);
     if (newestPage && turn.phase === Phase.IDLE) { turnSuggestions = currentSuggestions(null, items); renderGuidance(); }
     scroller.scrollTop = scroller.scrollHeight - fromBottom;  // keep the view where it was
     const page = nextTurnsPage(data, items, oldestSeq);
@@ -763,29 +792,29 @@ function dispatch(ev) {
 }
 
 function turnStatusText() {
-  if (lookedInto !== null) return t('turn.looking');
   if (travelBusy) return t('travel.sendLater');
   if (turn.lost && isActive(turn.phase)) return t('turn.lost');               // wherever it was, and however the server was reached
   switch (turn.phase) {
-    case Phase.SUBMITTING:
+    case Phase.SUBMITTING: return turn.attempt <= 1 && sends.looking(turn.action) ? t('turn.looking') : progressText(turn);
     case Phase.QUEUED: return progressText(turn);
     case Phase.RUNNING:
     case Phase.NARRATING: return turn.corrected && !turn.commitUnknown ? t('turn.correctedReceiving') : progressText(turn);
     case Phase.COMMITTED: return t('turn.committed');
-    case Phase.VOIDED: return turn.began && turn.error?.code === 'cancelled' ? t('void.cancelled.began') : voidedText(turn.error);
-    case Phase.FAILED: return errorText(turn.error);
+    case Phase.VOIDED: return voidedText(turn.error);
+    case Phase.FAILED: return failedText(turn.error, sends.uncertain(turn.action));
     default: return '';
   }
 }
 
 function renderTurnControls() {
-  const active = isActive(turn.phase) || lookedInto !== null || travelBusy;
+  const active = isActive(turn.phase) || travelBusy;
   ui.btnSend.disabled = active;
   ui.actionInput.setAttribute('aria-busy', active ? 'true' : 'false');
-  ui.btnCancelTurn.hidden = !(turn.turnId && !turn.commitUnknown && (turn.phase === Phase.QUEUED || turn.phase === Phase.RUNNING));
+  ui.btnCancelTurn.hidden = !(turn.turnId && !turn.commitUnknown && (turn.phase === Phase.QUEUED || turn.phase === Phase.RUNNING))
+    && turn.phase !== Phase.SUBMITTING;
   const text = turnStatusText();
   if (ui.turnStatus.textContent !== text) ui.turnStatus.textContent = text;          // (written again it would be read out again)
-  const tone = lookedInto !== null || travelBusy ? '' : turn.phase === Phase.VOIDED || turn.phase === Phase.FAILED ? ' is-error' : turn.commitUnknown ? ' is-warning' : '';
+  const tone = travelBusy ? '' : turn.phase === Phase.VOIDED || turn.phase === Phase.FAILED ? ' is-error' : turn.commitUnknown ? ' is-warning' : '';
   ui.turnStatus.className = `turn-status${tone}`;
   renderSuggestions();
   renderTravelAvailability();
@@ -803,7 +832,7 @@ function renderTurn() {
   if (turn.phase === Phase.VOIDED) {
     e.article.classList.add('turn-voided');
     setChildren(e.meta, h('p', { class: 'turn-void', text: voidedText(turn.error) }),
-      turn.action ? resendButton(turn.action) : null);
+      turn.action ? resendButton(turn.action, turn.turnId) : null);
   } else if (turn.phase === Phase.FAILED) {
     showFailed(e, turn.action, turn.error);
   } else if (isActive(turn.phase)) {
@@ -811,39 +840,132 @@ function renderTurn() {
     setChildren(e.meta, h('p', { class: 'hint pulse', text: turnStatusText() }));
   } else {
     e.article.classList.remove('turn-voided');
-    setChildren(e.meta, turn.corrected ? correctedHint() : null);
+    setChildren(e.meta, ...committedHints(turn, turn.trade));
   }
   if (stick) scrollToBottom(true);
 }
 
+/** Why a send came to nothing; `unsure`: the server may have it all the same, so not that it was cancelled. */
+const failedText = (error, unsure) => (unsure && has(`error.${error?.code}.unsure`) ? t(`error.${error.code}.unsure`) : errorText(error));
+
 /** The entry of a send that was not accepted: why, and a button that sends it again. */
 function showFailed(e, action, error, unsure = sends.uncertain(action)) {
+  const said = e.said;
   e.article.classList.remove('turn-live');
   e.article.classList.add('turn-voided');
-  setChildren(e.meta, h('p', { class: 'turn-void', text: unsure && has(`error.${error?.code}.unsure`) ? t(`error.${error.code}.unsure`) : errorText(error) }),
+  setChildren(e.meta, h('p', { class: 'turn-void', text: failedText(error, unsure) }),
     unsure ? h('p', { class: 'hint', text: t('turn.uncertain') }) : null,
-    // for this send only: once it is settled the button does nothing
-    h('button', { type: 'button', class: 'btn btn-small', text: t('play.retrySubmit'), onclick: () => { if (sends.has(action)) submitAction(action); } }));
+    // A stale control cannot retry another submission.
+    unsure ? h('button', { type: 'button', class: 'btn btn-small', text: t('play.check'), onclick: () => { if (sends.pending(action)) lookForSent(); } })
+      : !canRestore({ error }) ? null
+      : h('button', { type: 'button', class: 'btn btn-small', text: t('play.retrySubmit'), onclick: () => { if (said && sends.all().includes(said) && !sends.pending(action)) submitAction(action, true); } }));
 }
 
-/** A turn read from the server is a send that got no answer (it says its client_turn_id): not failed, nor to be sent. */
-function settleSend(tr) {
-  const sent = sends.claim(tr.client_turn_id);
-  if (sent === null) return;
-  openEntries.get(sent)?.article.remove();
-  openEntries.delete(sent);
-  if (validateAction(ui.actionInput.value).action === sent) { ui.actionInput.value = ''; updateActionCount(); }
+/**
+ * There is news of a turn (sends.js), whichever answer it was in: it is over, or stands after all, or is found to be of words that
+ * were sent here, or is one too many. The one place where a turn ends on this page.
+ */
+function turnChanged(r) {
+  if (life.signal.aborted || !session) return;
+  const tr = r.turn;
+  const live = turn.turnId === r.id || (r.said !== null && r.said === liveSaid && !turn.turnId);
+  const pending = r.said && openEntries.get(r.said.action);
+  const kept = pending?.said === r.said ? pending : null;
+  const shown = turn.turnId === r.id ? liveEntry : entries.get(r.id);
+  if (kept) {
+    openEntries.delete(r.said.action);
+    if (shown && shown !== kept) kept.article.remove();
+  }
+  if (r.over) {
+    const retry = openEntries.get(r.action) ?? (turn.phase === Phase.FAILED && liveSaid?.action === r.action ? liveEntry : null);
+    if (tr.status === 'committed' && retry?.said?.spare && !retry.said.turn && !sends.has(r.action)) {   // the repeat never reached the server
+      openEntries.delete(r.action);
+      retry.article.remove();
+      if (retry === liveEntry) {
+        liveEntry = liveSaid = null;
+        turn = initialTurnState();
+        renderTurnControls();
+      }
+    }
+    if (tr.status === 'committed') {
+      const done = (send) => send && (send === r.said || send.repeats.includes(r.id));
+      if (done(draftBeforeFill?.send)) dropUndo();
+      if (filled?.turnId === r.id || done(returnedSend)) takeOut(r.action);
+    }
+    if (tr.status === 'voided' && r.said && !r.spare && canRestore(tr)) giveBack(r.action, r.said);
+    if (live) { endLive(r); return; }
+    if (r.id === me?.active_turn || (tr.status === 'committed' && tr.state?.state_version > me?.state_version)) refreshAfterHistory();
+    if (r.spare && tr.status === 'voided') { (kept ?? entries.get(r.id))?.article.remove(); entries.delete(r.id); return; }       // (it only repeated what stands)
+    const e = entries.get(r.id) ?? kept ?? (r.said ? entryFor(r.id) : null);
+    if (!e) return;
+    entries.set(r.id, e);
+    if (!ui.storyLog.contains(e.article)) ui.storyLog.append(e.article);           // (kept over another sign-in)
+    place(e, tr.seq);
+    renderPastTurn(e, tr);
+    if (r.doubtful) scheduleCorrectionCheck([r.id], 0);
+  } else if (r.said && r.wanted) {                // its answer was lost, or came late: it is under way
+    if (draftBeforeFill?.send === r.said) dropUndo();
+    if (returnedSend === r.said) takeOut(r.action);
+    if (turn.turnId === r.id) return;
+    const e = shown ?? kept ?? entryFor(r.id);
+    entries.set(r.id, e);
+    place(e, tr.seq);
+    if (!isActive(turn.phase)) attachTurn(r.id, false);
+    else renderPastTurn(e, tr);
+  } else if (r.said && !r.wanted && !entries.has(r.id) && (live ? turn.phase === Phase.FAILED : kept)) {     // it is there, and being cancelled: neither sent anew nor called cancelled
+    const e = live ? liveEntry : kept;
+    entries.set(r.id, e);
+    if (live) { liveEntry = liveSaid = null; turn = initialTurnState(); }
+    e.article.classList.remove('turn-voided');
+    setChildren(e.meta, h('p', { class: 'hint', text: t('turn.cancelRequested') }));
+    place(e, tr.seq);
+    renderTurnControls();
+  }
+}
+/** The live turn is over, or stands after all. */
+function endLive(r) {
+  entries.set(r.id, liveEntry);
+  place(liveEntry, r.turn.seq);
+  if (!turn.turnId) dispatch({ type: 'attach', turnId: r.id, action: r.action ?? '' });          // (sent here, and given up before it was known)
+  dispatch({ type: 'snapshot', turn: r.turn });
+  turnAbort?.abort();
+  afterTurn(r);
+}
+/** These words are done: they are not in the input as if they were not. */
+function takeOut(action) {
+  if (validateAction(ui.actionInput.value).action === String(action ?? '').trim()) { ui.actionInput.value = ''; returnedSend = filled = null; updateActionCount(); }
+}
+/** The newest turns: whichever is one of the sends that got no answer is known then. */
+async function recent(signal = undefined, before = null) {
+  const { data } = await ours(() => api.listTurns({ limit: 20, signal, before }));
+  const items = Array.isArray(data?.items) ? data.items : Array.isArray(data?.turns) ? data.turns : [];
+  for (const tr of items.slice().reverse()) sends.learn(tr);
+  return items;
+}
+/** The server may have a turn of words that are in the input again: the turn under way, or one of the newest. Whichever answers first. */
+async function lookForSent() {
+  const nap = (ms) => sleep(ms, life.signal);
+  readPatiently(() => recent(), nap).catch(handleAuthError);
+  try {
+    const revision = consentRevision;
+    const { data } = await readPatiently(() => api.getMe(), nap);
+    if (takeMe(data?.me, revision) && me.active_turn && sends.any) {
+      const id = me.active_turn;
+      const tr = (await readPatiently(() => api.getTurn(id), nap)).data?.turn;
+      if (tr?.id === id) sends.learn(tr);
+    }
+  } catch (err) { handleAuthError(err); }
 }
 
 /** Words that were not taken go back to the input. False: something else is written there by now. */
-function giveBack(action) {
+function giveBack(action, sent = liveSaid) {
   const now = validateAction(ui.actionInput.value).action;
-  if (now === '') { ui.actionInput.value = action; updateActionCount(); }
-  return now === '' || now === action;
+  if (now === '') { ui.actionInput.value = action; returnedSend = sent; updateActionCount(); }
+  return now === '' || now === action.trim();
 }
 
-async function submitAction(text) {
-  if (isActive(turn.phase) || lookedInto !== null || travelBusy) return;
+async function submitAction(text, retry = false) {
+  if (isActive(turn.phase) || travelBusy) return;
   const v = validateAction(text);
   if (!v.ok) {
     ui.actionError.textContent = t(`action.${v.reason}`);
@@ -852,91 +974,76 @@ async function submitAction(text) {
   }
   ui.actionError.textContent = '';
   ui.actionInput.setAttribute('aria-invalid', 'false');
-  // Words of a turn that was voided for no reason of theirs: the server may have found meanwhile that it stands. Then there is no second one
+  const version = me?.state_version;
   const zone = me?.location?.zone;                       // where the player saw themselves when they pressed: it goes there or nowhere
+  const mine = life;
   const resume = olderLoading && turn.phase === Phase.IDLE ? me?.active_turn : null;
-  const doubtful = maybeStands.get(v.action);
-  if (doubtful) {
-    const mine = lookedInto = { life };
-    let stood = null;
-    try { renderTurnControls(); stood = await standing(doubtful, mine); } catch (err) {
-      if (lookedInto === mine && !handleAuthError(err)) ui.actionError.textContent = errorText(err);
-      return;
-    } finally { if (lookedInto === mine) { lookedInto = null; renderTurnControls(); } }
-    if (life !== mine.life || isActive(turn.phase)) return;
-    if (stood) {
-      applyCorrection(stood);
-      if (validateAction(ui.actionInput.value).action === v.action) { ui.actionInput.value = ''; updateActionCount(); }
-      showNotice(t('turn.corrected'));
-      return;
-    }
-    if (me?.location?.zone !== zone) { ui.actionError.textContent = t('error.zone_changed'); return; }       // (the words stay)
-  }
+  const unsure = sends.uncertain(v.action);
+  const sent = sends.press(v.action);
   ui.travelError.hidden = true;            // an earlier gate error (a pause, a busy server) is no longer current
-  forgetDraft();
   clearNotice();
   // The entry of this send when it is repeated; the last one refused for good is written over; others stay as they are.
   const refused = turn.phase === Phase.FAILED && !turn.turnId && ![...openEntries.values()].includes(liveEntry);
   liveEntry = openEntries.get(v.action) ?? (refused && liveEntry ? liveEntry : entryFor(null));
+  if (draftBeforeFill?.send === sent) dropUndo();
+  liveSaid = sent;
+  liveEntry.said = sent;
   liveEntry.article.classList.remove('turn-voided');
-  if (!sends.uncertain(v.action)) ui.storyLog.append(liveEntry.article);          // the server has no turn of it: it will be the last (of one that it may have, its number says where)
+  if (!unsure) ui.storyLog.append(liveEntry.article);          // the server has no turn of it: it will be the last (of one that it may have, its number says where)
   dispatch({ type: 'submit', action: v.action });
-  if (validateAction(ui.actionInput.value).action === v.action) { ui.actionInput.value = ''; updateActionCount(); }
+  if (!retry || returnedSend === sent) { forgetDraft(); takeOut(v.action); }
   scrollToBottom(true);
   let result;
   try {
-    const mine = { life };
-    result = await sends.submit(v.action, { zone, beforeResend: async () => {
-      await stillIn(zone);
-      if (doubtful) return standing(doubtful, mine);
-    } });
+    result = await sends.run(sent, { signal: mine.signal,
+      post: (how) => api.postTurn(sent.id, v.action, { zone, ...how, beforeResend: () => stillIn(zone, how.signal),
+        leaving() { if (me?.location?.zone !== zone) throw new ApiError({ code: 'zone_changed' }); how.leaving(); } }),
+      place: (signal) => stillIn(zone, signal),
+      find: recent,
+      getTurn: async (id, signal) => (await api.getTurn(id, { signal })).data?.turn ?? null,
+      onLook: renderTurn,
+      onRetry: (attempt, err) => dispatch({ type: 'retry', attempt, code: whyAgain(err), retryAfter: err?.retryAfter ?? null }) });
   } catch (err) {
-    if (handleAuthError(err)) return;
+    if (mine.signal.aborted || handleAuthError(err)) return;
+    const maybe = sends.uncertain(v.action);
+    if (err?.code === 'known') {                           // the turn of before stands: there is no second one
+      openEntries.delete(v.action);
+      liveEntry.article.remove();
+      liveEntry = liveSaid = null;
+      turn = initialTurnState();
+      renderTurnControls();
+      showNotice(t(err.turn.corrected ? 'turn.corrected' : 'error.known'));
+      if (maybe) lookForSent();
+      return;
+    }
     if (err?.code === 'zone_changed' && err.status === 409) refreshMe();
-    const back = giveBack(v.action);
-    if (sends.uncertain(v.action) || !back) openEntries.set(v.action, liveEntry); else openEntries.delete(v.action);       // (else they are nowhere but in this entry: the next send does not write over it)
+    const back = canRestore({ uncertain: maybe, error: err }) && giveBack(v.action);                      // (it was done, only the record is gone: not offered anew)
+    if (maybe || !back) openEntries.set(v.action, liveEntry); else openEntries.delete(v.action);       // (else they are nowhere but in this entry: the next send does not write over it)
+    if (err?.code === 'fight_move') err.offer = { zone, version };
     dispatch({ type: 'submit_failed', error: err });
     if (resume && me?.active_turn === resume) attachTurn(resume, true);
+    if (maybe) lookForSent();
     return;
   }
+  if (turn.turnId !== null) return;                      // (it is over, and said so, by another answer)
   openEntries.delete(v.action);
   if (result.kind === 'in_progress') {
     if (giveBack(v.action)) liveEntry.article.remove();
     else { openEntries.set(v.action, liveEntry); showFailed(liveEntry, v.action, new ApiError({ status: 409, code: 'turn_in_progress' })); }
-    liveEntry = null;
+    liveEntry = liveSaid = null;
     turn = initialTurnState();
-    updateEmptyLog();
     showNotice(t('error.turn_in_progress'));
     attachTurn(result.turnId, false);
     return;
   }
   showRateLimit(rateLimitFrom(result.headers));
-  noMoreDoubt(result.turn.id);
   const shown = entries.get(result.turn.id);         // the turn was taken up before it was known to be this send's
   if (shown && shown !== liveEntry) shown.article.remove();
   entries.set(result.turn.id, liveEntry);
   place(liveEntry, result.turn.seq);
   dispatch({ type: 'accepted', turn: result.turn });
   scrollToBottom();
-  if (!isTerminal(turn.phase)) followCurrentTurn();
-  else afterTurn();
-}
-
-/** Of these voided turns the one that was committed after all, the newest first; null: none. */
-async function standing(ids, mine) {
-  for (const id of ids.slice().reverse()) {
-    let tr = null;
-    try {
-      tr = (await within(LOOK_MS, (signal) => api.getTurn(id, { signal }), mine.life.signal)).data?.turn;
-      if (tr?.id !== id) throw new ApiError({ network: true });
-    } catch (err) {
-      if (!(err instanceof ApiError) || err.status !== 404 || err.code !== 'turn_not_found') throw err;
-      noMoreDoubt(id);
-    }
-    if (life !== mine.life) throw new DOMException('Aborted', 'AbortError');
-    if (tr?.status === 'committed') return tr;
-  }
-  return null;
+  if (isTerminal(turn.phase)) afterTurn(sends.turn(turn.turnId)); else followCurrentTurn();       // (not wanted any more: sends.js cancels it)
 }
 
 function showRateLimit(rl) {
@@ -946,10 +1053,10 @@ function showRateLimit(rl) {
 }
 
 /** Before a send is repeated: the words were for the zone the player was in. Moved elsewhere (another tab), it ends. */
-async function stillIn(zone) {
+async function stillIn(zone, signal) {
   const revision = consentRevision;
-  const { data } = await api.getMe();
-  if (takeMe(data?.me, revision) && me?.location?.zone !== zone) { renderMe(); throw new ApiError({ code: 'zone_changed' }); }
+  const { data } = await api.getMe({ signal });
+  if (takeMe(data?.me, revision) && me?.location?.zone !== zone) throw new ApiError({ code: 'zone_changed' });
 }
 
 /**
@@ -957,21 +1064,24 @@ async function stillIn(zone) {
  * first, however long that takes: the stream does not give the turn's action.
  */
 async function attachTurn(turnId, resumed) {
+  const known = sends.turn(turnId);
+  if (known?.wanted === false || (known?.over && entries.has(turnId))) { renderTurnControls(); return; }                      // (what named it is older)
   const existing = entries.get(turnId);
   liveEntry = existing || entryFor(turnId);
+  liveSaid = null;
   dispatch({ type: 'attach', turnId, action: existing?.actionText.textContent || '' });
   if (resumed) showNotice(t('turn.resumed'));
   try {
     const { data } = await readPatiently(() => api.getTurn(turnId), (ms) => sleep(ms, life.signal));
     if (data?.turn?.id !== turnId) throw new ApiError({ network: true });
-    settleSend(data.turn);
-    dispatch({ type: 'snapshot', turn: data.turn });
+    const r = sends.learn(data.turn);
+    if (turn.turnId !== turnId || !isActive(turn.phase)) return;                               // (over: `endLive`)
+    dispatch({ type: 'snapshot', turn: r?.turn });
   } catch (err) {
-    if (!handleAuthError(err)) await turnLost(err);
+    if (!handleAuthError(err) && turn.turnId === turnId && isActive(turn.phase)) await turnLost(err);
     return;
   }
-  if (!isTerminal(turn.phase)) followCurrentTurn();
-  else afterTurn();
+  followCurrentTurn();
 }
 
 /** The current turn cannot be followed. Not found may only mean that another player is signed in now: ask first. */
@@ -992,7 +1102,11 @@ async function followCurrentTurn() {
     await followStream({
       stream: sseStream(({ lastEventId, signal }) => api.turnEvents(turnId, { lastEventId, signal })),
       poll: turnPoller((id, o) => api.getTurn(id, o), turnId),
-      onEvent: (ev) => dispatch(ev.type === 'snapshot' ? ev : { type: ev.type, data: ev.data }),
+      onEvent(ev) {
+        if (ev.type === 'snapshot') ev = { ...ev, turn: sends.learn(ev.turn)?.turn };             // (what is known may be newer)
+        else if (TURN_TERMINAL.has(ev.type)) sends.learn({ ...ev.data, id: turnId, status: ev.type, ...(turn.corrected && { corrected: turn.corrected }) });
+        if (!controller.signal.aborted) dispatch(ev.type === 'snapshot' ? ev : { type: ev.type, data: ev.data });
+      },
       onConnection: (mode) => dispatch({ type: 'connection', mode }),
       sleep: (ms) => sleep(ms, controller.signal),
       signal: controller.signal,
@@ -1005,75 +1119,65 @@ async function followCurrentTurn() {
   } finally {
     if (turnAbort === controller) turnAbort = null;
   }
-  if (!controller.signal.aborted) afterTurn();
 }
 
-async function afterTurn() {
+async function afterTurn({ spare = false } = {}) {
   if (turn.phase === Phase.COMMITTED) {
     const next = withTurnState(me, turn.state);
     if (next && (next !== me || !turn.state)) {
-      turnSuggestions = turn.suggestions;
+      turnSuggestions = turn.state?.fight ? [] : turn.suggestions;
       me = { ...next, active_turn: null, opening: null };
     }
     renderMe();
   } else if (turn.phase === Phase.VOIDED && turn.turnId && CORRECTABLE_VOID.has(turn.error?.code)) {
-    mayStand(turn.turnId, turn.action, turn.error);
-    scheduleCorrectionCheck(turn.turnId, 0);
+    scheduleCorrectionCheck([turn.turnId], 0);
   }
   if (turn.seq !== null && liveEntry) liveEntry.article.dataset.seq = String(turn.seq);
+  if (turn.phase === Phase.VOIDED && spare) {              // it only repeated what stands: there is nothing to say of it
+    liveEntry?.article.remove();
+    entries.delete(turn.turnId);
+    liveEntry = liveSaid = null;
+    turn = initialTurnState();
+  }
   renderTurnControls();
   await refreshMe();
   loadWorld();
 }
 
-/**
- * A turn the server recorded voided may be corrected to committed later (the world held its commit after all): GET
- * the turn again a few times, and show the committed turn once it says `corrected`.
- */
-function scheduleCorrectionCheck(turnId, attempt) {
+/** Re-read a page of doubtful voids together. A turn may have moved off the page in the meantime. */
+function scheduleCorrectionCheck(ids, attempt, before = null) {
   if (attempt >= RECHECK_DELAYS.length) return;
+  if (attempt === 0) {
+    ids = [...new Set(ids)].filter((id) => !rechecked.has(id));
+    if (!ids.length) return;
+    for (const id of ids) rechecked.add(id);
+  }
+  const mine = life;
+  const doubtful = (id) => sends.turn(id)?.doubtful;
   const timer = setTimeout(async () => {
     recheckTimers.delete(timer);
-    if (!session) return;
-    let tr = null;
-    try {
-      const { data } = await api.getTurn(turnId);
-      tr = data?.turn;
-      if (tr?.id !== turnId) throw new ApiError({ network: true });
-    } catch (err) {
-      if (!handleAuthError(err) && (isRetryable(err) || err.status === 429)) scheduleCorrectionCheck(turnId, attempt + 1);
-      return;
+    if (life !== mine || !ids.some(doubtful)) return;
+    let items = [];
+    try { items = await recent(undefined, before); } catch (err) { if (handleAuthError(err)) return; }
+    for (const id of ids) {
+      if (life !== mine) return;
+      if (!doubtful(id) || items.some((tr) => tr.id === id)) continue;
+      try { sends.learn((await api.getTurn(id)).data?.turn); } catch (err) { if (handleAuthError(err)) return; }
     }
-    if (tr.status === 'committed' && tr.corrected) applyCorrection(tr);
-    else if (tr.status === 'voided') scheduleCorrectionCheck(turnId, attempt + 1);
+    if (life === mine && ids.some(doubtful)) scheduleCorrectionCheck(ids, attempt + 1, before);
   }, RECHECK_DELAYS[attempt]);
   recheckTimers.add(timer);
 }
 
-/** Put a corrected (now committed) turn on the screen where it was shown as voided, with its narration. */
-function applyCorrection(tr) {
-  noMoreDoubt(tr.id);
-  if (turn.turnId === tr.id && (turn.phase === Phase.VOIDED || isActive(turn.phase))) {
-    dispatch({ type: 'snapshot', turn: tr });
-    if (turn.phase === Phase.COMMITTED) afterTurn();
-    return;
-  }
-  const e = entries.get(tr.id);
-  if (e) renderPastTurn(e, tr);
-}
-
 async function cancelTurn() {
   const { turnId } = turn;
+  if (turn.phase === Phase.SUBMITTING) { if (sends.cancel(turn.action)) showNotice(t('turn.cancelRequested')); return; }
   if (!turnId) return;
   ui.btnCancelTurn.disabled = true;
-  try {
-    await api.cancelTurn(turnId);
-    if (turn.turnId === turnId) showNotice(t('turn.cancelRequested'));                 // (else it says nothing about the one that is waited for now)
-  } catch (err) {
-    if (!handleAuthError(err) && turn.turnId === turnId) showNotice(errorText(err), 'error');
-  } finally {
-    ui.btnCancelTurn.disabled = false;
-  }
+  const err = await sends.refuse(turnId);
+  ui.btnCancelTurn.disabled = false;
+  if (err && handleAuthError(err)) return;
+  if (turn.turnId === turnId && isActive(turn.phase)) showNotice(err ? errorText(err) : t('turn.cancelRequested'), err ? 'error' : 'info');       // (else it says nothing about the one that is waited for now)
 }
 
 function updateActionCount() {
@@ -1086,7 +1190,7 @@ function updateActionCount() {
 function enterSends(event, send) {
   if (event.key !== 'Enter' || event.shiftKey || event.altKey || event.isComposing || event.keyCode === 229) return;
   event.preventDefault();
-  send();
+  if (!event.repeat) send();
 }
 
 // ───────────────────────────────── guidance: opening card and suggested actions
@@ -1094,6 +1198,7 @@ function enterSends(event, send) {
 /** Everything drawn from /me: the status panel, the opening card, the suggestions and travel between zones. */
 function renderMe() {
   renderStatus();
+  renderBag();
   renderGuidance();
   renderTravel();
   renderConsentEntry();
@@ -1119,10 +1224,13 @@ function renderGuidance() {
   renderSuggestions();
 }
 
-/** The suggestion buttons above the input: the opening's, else the newest committed turn's; hidden during a turn. */
+/** The suggestion buttons above the input: what `/me` says one may do in the fight the player is in, else the opening's, else the newest committed turn's; hidden during a turn. */
 function renderSuggestions() {
   const opening = readOpening(me?.opening);
-  const list = opening ? currentSuggestions(opening) : turnSuggestions;
+  const offer = turn.phase === Phase.FAILED && turn.error?.offer;
+  const here = offer && offer.zone === me?.location?.zone && offer.version === me?.state_version;
+  const moves = cleanSuggestions(me?.fight?.moves ?? (here ? turn.error.details?.moves : null));
+  const list = moves.length ? moves : opening ? currentSuggestions(opening) : turnSuggestions;
   const show = list.length > 0 && !isActive(turn.phase) && !ui.viewPlay.hidden;
   const shown = [...ui.suggestionsList.children].map((b) => b.textContent);
   if (shown.join('\n') !== list.join('\n')) {
@@ -1133,11 +1241,13 @@ function renderSuggestions() {
 }
 
 /** Put words in the action input (never send them): a suggestion, or those of a turn before. A draft the player typed can be brought back. */
-function fillAction(text) {
+function fillAction(text, turnId = null) {
   const current = ui.actionInput.value;
-  const isOwnDraft = current.trim() !== '' && current !== text && current !== filled && ![...ui.suggestionsList.children].some((b) => b.textContent === current);
-  if (isOwnDraft) draftBeforeFill = current;
-  ui.actionInput.value = filled = text;
+  const isOwnDraft = current.trim() !== '' && current !== text && current !== filled?.text && ![...ui.suggestionsList.children].some((b) => b.textContent === current);
+  if (isOwnDraft) draftBeforeFill = { text: current, send: returnedSend };
+  returnedSend = null;
+  filled = { text, turnId };
+  ui.actionInput.value = text;
   ui.actionError.textContent = '';
   ui.actionInput.setAttribute('aria-invalid', 'false');
   updateActionCount();
@@ -1148,20 +1258,26 @@ function fillAction(text) {
 
 function undoFill() {
   if (draftBeforeFill === null) return;
-  ui.actionInput.value = draftBeforeFill;
+  ui.actionInput.value = draftBeforeFill.text;
+  returnedSend = draftBeforeFill.send;
   forgetDraft();
   updateActionCount();
   ui.actionInput.focus();
 }
 
 function forgetDraft() {
-  draftBeforeFill = filled = null;
+  filled = null;
+  dropUndo();
+}
+
+function dropUndo() {
+  draftBeforeFill = null;
   ui.btnUndoFill.hidden = true;
 }
 
 // ───────────────────────────────── the 3D scene of the zone, where there is one (clients/shell)
 
-let scenes = [];                 // { id, zone } of the site's own list; none where the shell is not deployed
+let scenes = [];                 // { zone, query } of the site's own list, one for each zone a scene shows; none where the shell is not deployed
 
 async function loadScenes() {
   let list = null;
@@ -1169,8 +1285,16 @@ async function loadScenes() {
     const response = await window.fetch('/clients/shell/scenes.json', { cache: 'no-cache', credentials: 'omit', redirect: 'error' });
     if (response.ok) list = await response.json();
   } catch { /* not there, or not a list: no link */ }
-  scenes = Object.entries(list?.scenes ?? {}).filter(([id, s]) => /^[\w-]+$/.test(id) && typeof s?.zone === 'string' && s.closed !== true)
-    .map(([id, s]) => ({ id, zone: s.zone }));
+  const code = (x) => /^[\w-]+$/.test(x);
+  scenes = Object.entries(list?.scenes ?? {}).filter(([id, s]) => code(id) && s && s.closed !== true)
+    .flatMap(([id, s]) => {
+      const query = `scene=${encodeURIComponent(id)}`;
+      if (!s.areas) return [{ zone: s.zone, query }];
+      const areas = Object.entries(s.areas);
+      return areas.filter(([area]) => code(area)).map(([area, a]) => ({
+        zone: a?.zone, query: areas.length === 1 ? query : `${query}&area=${encodeURIComponent(area)}`,
+      }));
+    }).filter(({ zone }) => typeof zone === 'string');
   renderSceneLink();
 }
 
@@ -1179,7 +1303,7 @@ function renderSceneLink() {
   const zone = me?.location?.zone;
   const scene = ui.viewPlay.hidden ? null : scenes.find((s) => s.zone === zone);
   ui.linkScene.hidden = !scene;
-  if (scene) ui.linkScene.setAttribute('href', `/clients/shell/?scene=${encodeURIComponent(scene.id)}`);
+  if (scene) ui.linkScene.setAttribute('href', `/clients/shell/?${scene.query}`);
 }
 
 // ───────────────────────────────── travel between zones
@@ -1200,22 +1324,31 @@ function renderTravel() {
   ui.travelPanel.hidden = !travel;
   if (!travel) { hideTravelConfirm(); return; }
   if (travelPending && !travel.destinations.some((d) => d.zoneId === travelPending.zoneId && d.direct === travelPending.direct)) hideTravelConfirm();
-  const items = travel.destinations.map((d) => {
+  const item = (d) => {
     const kind = d.direct ? t('travel.direct') : d.visited ? t('travel.visited') : t('travel.new');
     return h('li', {}, h('button', { type: 'button', class: 'btn btn-small travel-dest', dataset: { zone: d.zoneId },
       'aria-label': t('travel.goAria', { name: d.name, kind }), onclick: () => askTravel(d) },
     h('span', { class: 'travel-name', text: d.name }),
     h('span', { class: `tag ${d.visited ? 'tag-visited' : 'tag-new'}`, text: kind })));
-  });
-  setChildren(ui.travelList, items.length ? items : h('li', { class: 'hint', text: t('travel.empty') }));
+  };
+  // What is one step away comes first, the rest behind a line that opens; who has been somewhere already has it open
+  const near = travel.destinations.filter((d) => d.near);
+  const far = near.length ? travel.destinations.filter((d) => !d.near) : [];
+  const first = near.length ? near : travel.destinations;
+  ui.travelNear.hidden = !near.length;
+  setChildren(ui.travelList, first.length ? first.map(item) : h('li', { class: 'hint', text: t('travel.empty') }));
+  if (ui.travelFar.hidden) ui.travelFar.open = travel.destinations.some((d) => d.visited);
+  ui.travelFar.hidden = !far.length;
+  ui.travelFarHeading.textContent = t('travel.far', { count: far.length });
+  setChildren(ui.travelFarList, far.map(item));
   renderTravelAvailability();
 }
 
 /** No travel while a turn is going on (the server says 409 turn_in_progress) or while a move is under way. */
 function renderTravelAvailability() {
   if (!ui.travelPanel || ui.travelPanel.hidden) return;
-  const blocked = isActive(turn.phase) || lookedInto !== null;
-  for (const b of ui.travelList.querySelectorAll('button')) b.disabled = blocked || travelBusy;
+  const blocked = isActive(turn.phase);
+  for (const b of ui.travelPanel.querySelectorAll('.travel-dest')) b.disabled = blocked || travelBusy;
   ui.btnTravelGo.disabled = blocked || travelBusy;
   ui.travelBusy.hidden = !blocked;
 }
@@ -1233,12 +1366,12 @@ function hideTravelConfirm(refocus = false) {
   const zone = travelPending?.zoneId;
   travelPending = null;
   ui.travelConfirm.hidden = true;
-  if (refocus && zone) ui.travelList.querySelector(`button[data-zone="${CSS.escape(zone)}"]`)?.focus();
+  if (refocus && zone) ui.travelPanel.querySelector(`button[data-zone="${CSS.escape(zone)}"]`)?.focus();
 }
 
 async function confirmTravel() {
   const dest = travelPending;
-  if (!dest || travelBusy || lookedInto !== null || isActive(turn.phase)) return;
+  if (!dest || travelBusy || isActive(turn.phase)) return;
   const mine = life;
   travelBusy = true;
   renderTurnControls();
@@ -1253,7 +1386,6 @@ async function confirmTravel() {
     if (next == null) { if (!await refreshMe()) return; }
     else if (!takeMe(next, revision)) return;
     if (life !== mine) return;
-    renderMe();
     showNotice(t('travel.done', { name: dest.name }));
     if (ui.viewPlay.classList.contains('panel-open')) togglePanel();       // narrow screens: back to the story
     ui.actionInput.focus();
@@ -1278,11 +1410,10 @@ async function confirmTravel() {
 
 /** The header entry says support is closed when the session says so; an older server without it keeps the entry. */
 function applySupportAvailability() {
-  if (session?.support?.available === false) {
-    ui.btnSupport.textContent = t('header.supportUnavailable');
-    ui.btnSupport.disabled = true;
-    ui.btnSupport.setAttribute('aria-label', t('header.supportUnavailable'));
-  }
+  const closed = session?.support?.available === false;
+  ui.btnSupport.disabled = closed;
+  ui.btnSupport.textContent = t(closed ? 'header.supportUnavailable' : 'header.support');
+  ui.btnSupport.setAttribute('aria-label', t(closed ? 'header.supportUnavailable' : 'header.supportAria'));
 }
 
 /** The support's display name from /session (`support.display_name`), or the generic one. */
@@ -1353,14 +1484,17 @@ async function sendSupport() {
   supportRead += 1;
   supportBusy = true;
   ui.supportSend.disabled = true;
-  let result;
+  let result, sent;
   try {
-    result = await supportSender.submit(v.text);
+    sent = supportSends.press(v.text);
+    supportDraftId = sent.id;
+    result = await supportSends.run(sent, { signal: life.signal, post: (how) => api.postSupport(sent.id, v.text, how) });
   } catch (err) {
     if (handleAuthError(err)) return;
     supportBusy = false;
     ui.supportSend.disabled = false;
-    ui.supportError.textContent = err instanceof ApiError && err.code === 'support_unavailable' ? t('support.unavailable') : errorText(err);
+    ui.supportError.textContent = err instanceof ApiError && err.code === 'support_unavailable' ? t('support.unavailable')
+      : err?.code === 'aged' ? t('support.aged') : errorText(err);
     ui.supportError.hidden = false;
     return;
   }
@@ -1373,7 +1507,7 @@ async function sendSupport() {
     await loadSupport();
     return;
   }
-  if (ui.supportInput.value === draft) ui.supportInput.value = '';
+  if (supportDraftId === sent.id && ui.supportInput.value === draft) ui.supportInput.value = '';
   const view = renderSupportMessage({ text: v.text, status: 'pending' });
   ui.supportLog.scrollTop = ui.supportLog.scrollHeight;
   await followSupport(result.turn.id, view);
@@ -1505,7 +1639,6 @@ function newConsentChoices() {
 }
 
 function setConsentBusy(busy) {
-  busy ||= consentSaving;
   consentBusy = busy;
   ui.btnConsentAgree.disabled = busy;
   ui.btnConsentDecline.disabled = busy;
@@ -1524,13 +1657,14 @@ function endConsent(answered) {
 async function answerConsent(collect) {
   if (consentBusy || !ui.consentDialog.open || (collect && ui.btnConsentAgree.hidden)) return;
   ui.consentError.hidden = true;
-  consentSaving = true;
-  const mine = life;
   setConsentBusy(true);
-  const answered = consentShown;
+  const answered = consentShown, client = api;
+  const choice = latestChoice = {};
   try {
-    const { data } = await api.setConsent(collect, consentShown);
+    const { data } = await writeConsent(() => client.setConsent(collect, answered));
+    if (client !== api || life.signal.aborted) return;
     if (data?.me === null) {
+      if (choice !== latestChoice) return;
       if (ui.view_create.hidden || collect) { startOver(); return; }
       endConsent(true);
       showNotice(t('consent.saved.declined'));
@@ -1538,20 +1672,20 @@ async function answerConsent(collect) {
     }
     const next = data?.me ?? data;
     const stale = olderMe(next);
-    if (!takeMe(next, null)) return;
+    if (!takeMe(next, null) || choice !== latestChoice) return;
     if (stale) {
       const revision = consentRevision;
-      const { data: fresh } = await api.getMe();
-      if (!takeMe(fresh?.me, revision)) return;
+      const { data: fresh } = await client.getMe();
+      if (choice !== latestChoice || !takeMe(fresh?.me, revision)) return;
     }
-    if (mustAsk(readConsent(me?.consent))) { consentSaving = false; openConsent(true); return; }
+    if (choice !== latestChoice) return;
+    if (mustAsk(readConsent(me?.consent))) { openConsent(true); return; }
     endConsent(true);
-    if (!ui.viewPlay.hidden) renderMe();
     const current = readConsent(me?.consent);
     showNotice(t(!current ? 'consent.gone' : current.state === (collect ? 'granted' : 'declined')
       ? `consent.saved.${current.state}` : consentStateKey(current)));
   } catch (err) {
-    if (handleAuthError(err)) return;
+    if (client !== api || handleAuthError(err) || choice !== latestChoice) return;
     if (err instanceof ApiError && err.code === 'not_found') {
       // The server does not ask any more (its deployment turned it off): nothing to answer.
       consentRevision += 1;
@@ -1562,24 +1696,25 @@ async function answerConsent(collect) {
       return;
     }
     if (err instanceof ApiError && err.code === 'consent_changed') {     // nothing was recorded: they read another notice
-      consentSaving = false;
       try {
         const revision = consentRevision;
         const { data } = await api.getMe();
-        if (!takeMe(data?.me, revision)) return;
+        if (!data?.me) throw new ApiError({ network: true });
+        if (choice !== latestChoice || !takeMe(data.me, revision)) return;
         const must = mustAsk(readConsent(me?.consent));        // what they read is no answer to this one
         if (consentWaiter && !must) { endConsent(true); showNotice(t('consent.elsewhere')); return; }      // answered elsewhere: on with the game
         if (!openConsent(must)) { endConsent(true); return; }
       } catch (failure) { if (handleAuthError(failure)) return; }
     }
+    if (choice !== latestChoice) return;
     if (!ui.consentDialog.open) { showNotice(t('consent.saveFailed') + errorText(err), 'error'); return; }
     const consent = readConsent(me?.consent);
     ui.consentCurrent.textContent = consent ? t(consentStateKey(consent)) : '';
     ui.consentError.textContent = errorText(err);
     ui.consentError.hidden = false;
   } finally {
-    if (life === mine) {
-      consentSaving = false;
+    if (choice === latestChoice) {
+      latestChoice = null;
       if (consentShown === answered) setConsentBusy(false);        // (another one has its own wait)
       ui.consentCurrent.textContent = me?.consent ? t(consentStateKey(readConsent(me.consent)) ?? 'consent.current.unanswered') : '';
     }
@@ -1593,7 +1728,7 @@ async function logout() {
   try {
     await api.logout();
   } catch (err) {
-    if (err?.name === 'AbortError' || err?.code === 'view_changed') return;    // another view by then: not signed out
+    if (err?.name === 'AbortError' || (err?.code === 'view_changed' && !err.renewed)) return;    // another view by then: not signed out
     if (err.code === 'logged_out_unsaved') { startOver(err.code); return; }
     if (!(err instanceof ApiError && err.status === 401)) {
       if (ui.consentDialog.open) {                  // the notice is behind the dialog: say it in the dialog
@@ -1632,7 +1767,7 @@ function togglePanel() {
 
 function bind() {
   const ids = {
-    topbar: 'topbar', worldInfo: 'world-info', notice: 'notice', btnSupport: 'btn-support', btnLogout: 'btn-logout',
+    topbar: 'topbar', worldInfo: 'world-info', place: 'place', notice: 'notice', btnSupport: 'btn-support', btnLogout: 'btn-logout',
     linkScene: 'link-scene', travelHeading: 'travel-heading', btnTheme: 'btn-theme', btnPanel: 'btn-panel', panelBadge: 'panel-badge',
     view_loading: 'view-loading', loadingBox: 'loading-box', view_login: 'view-login', view_create: 'view-create',
     view_play: 'view-play', viewPlay: 'view-play', loginError: 'login-error', loginLink: 'login-link',
@@ -1640,7 +1775,7 @@ function bind() {
     createNameCount: 'create-name-count', createAppearance: 'create-appearance',
     createAppearanceError: 'create-appearance-error', createAppearanceCount: 'create-appearance-count',
     createError: 'create-error', createSubmit: 'create-submit',
-    storyScroll: 'story-scroll', storyLog: 'story-log', emptyLog: 'empty-log', btnOlder: 'btn-older',
+    storyScroll: 'story-scroll', storyLog: 'story-log', btnOlder: 'btn-older',
     olderStatus: 'older-status', olderSentinel: 'older-sentinel',
     actionForm: 'action-form', actionInput: 'action-input', actionError: 'action-error', actionCount: 'action-count',
     btnSend: 'btn-send', btnCancelTurn: 'btn-cancel-turn', turnStatus: 'turn-status',
@@ -1649,7 +1784,8 @@ function bind() {
     openingCard: 'opening-card', openingTitle: 'opening-title', openingIntro: 'opening-intro',
     openingQuests: 'opening-quests', openingQuestsBox: 'opening-quests-box', openingNoQuests: 'opening-no-quests',
     suggestions: 'suggestions', suggestionsList: 'suggestions-list', btnUndoFill: 'btn-undo-fill',
-    travelPanel: 'travel-panel', travelList: 'travel-list', travelBusy: 'travel-busy', travelConfirm: 'travel-confirm',
+    bagPanel: 'bag-panel', bagMoney: 'bag-money', bagList: 'bag-list', travelPanel: 'travel-panel', travelNear: 'travel-near', travelList: 'travel-list', travelFar: 'travel-far', travelFarHeading: 'travel-far-heading',
+    travelFarList: 'travel-far-list', travelBusy: 'travel-busy', travelConfirm: 'travel-confirm',
     travelConfirmText: 'travel-confirm-text', btnTravelGo: 'btn-travel-go', btnTravelCancel: 'btn-travel-cancel',
     travelError: 'travel-error',
     supportDialog: 'support-dialog', supportLog: 'support-log', supportError: 'support-error',
@@ -1670,7 +1806,7 @@ function bind() {
 
   ui.actionForm.addEventListener('submit', (e) => { e.preventDefault(); submitAction(ui.actionInput.value); });
   ui.actionInput.addEventListener('keydown', (e) => enterSends(e, () => submitAction(ui.actionInput.value)));
-  ui.actionInput.addEventListener('input', () => { updateActionCount(); ui.actionError.textContent = ''; forgetDraft(); });
+  ui.actionInput.addEventListener('input', () => { returnedSend = null; updateActionCount(); ui.actionError.textContent = ''; forgetDraft(); });
   ui.btnUndoFill.addEventListener('click', undoFill);
   ui.btnTravelGo.addEventListener('click', confirmTravel);
   ui.btnTravelCancel.addEventListener('click', () => hideTravelConfirm(true));
@@ -1686,6 +1822,7 @@ function bind() {
   ui.btnSupport.addEventListener('click', openSupport);
   ui.btnSupportClose.addEventListener('click', () => ui.supportDialog.close());
   ui.supportForm.addEventListener('submit', (e) => { e.preventDefault(); sendSupport(); });
+  ui.supportInput.addEventListener('input', () => { supportDraftId = null; });
   ui.supportInput.addEventListener('keydown', (e) => enterSends(e, sendSupport));
 
   ui.btnConsent.addEventListener('click', () => openConsent(false));

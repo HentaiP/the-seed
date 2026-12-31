@@ -6,7 +6,7 @@ writable directory (the token, the play API's records and its shared world), `--
 templates and specs are served.
 
 `play` (RFC-0004) is one object of its own keys (`PLAY_KEYS`, `RATE_LIMIT_KEYS`, `AUTH_KEYS`, `SUPPORT_KEYS`, `TRAVEL_KEYS`,
-`CONSENT_KEYS`; any other is refused):
+`CONSENT_KEYS`, `PRESENCE_KEYS`; any other is refused):
 off unless `enabled`. It holds no secret: the Discord client secret and bot token come from the environment or from
 files below `<data>/secrets/` (`theseed_server.play_discord`), the model's key from the environment (the models file,
 `--models` or `<config-dir>/models.json`, names the variable, as `seed play --models` does).
@@ -28,6 +28,7 @@ from theseed.core.numeric import finite_number
 from theseed.core.text import json_nesting_exceeds
 
 from .play_names import plain_text
+from .play_pace import LEAST_A_MINUTE
 from .play_outside import has_file_name
 
 DEFAULT_HOST = "127.0.0.1"
@@ -105,6 +106,8 @@ DEFAULT_CONSENT_NOTICE = (
     "同意後，我們會用這些資料改善敘事、NPC 和任務：你送出的行動、得到的敘事、你和客服的對話。\n"
     "不同意或沒回答就不會用，照樣能玩。隨時可以改；撤回後，從下一輪整理起不再使用。\n"
     "\n"
+    "不論是否同意，遊戲都會把你的行動和前面的內容交給模型處理，才能接著演下去。\n"
+    "\n"
     "不論是否同意，伺服器都會保存：\n"
     "・行動和敘事：{actions} 天，讓你能接著玩。客服對話：{support} 天。\n"
     "・你對 NPC 說過的話：保存到你要求刪除。\n"
@@ -114,6 +117,9 @@ DEFAULT_CONSENT_NOTICE = (
     "・模型用量、你的 Discord ID 和暱稱，以及你在哪一區行動過（不含你說的話）。\n"
     "・角色、故事進度和你見過誰。這三項可以另外要求重置。\n"
     "・備份：依營運者的備份保存期保存，到期輪替後才消失；要求刪除不涵蓋備份。")
+#: ... and with `play.presence` on, what follows it; a deployment with a notice of its own says it there
+PRESENCE_NOTICE = ("在 3D 場景打開「看見其他玩家」時，附近的玩家看得到你的位置和動作。位置不會保存。\n"
+                   "你擋了誰會保存，重置角色或刪除紀錄時一起刪掉。")
 CONSENT_QUESTION_MAX = 300
 CONSENT_NOTICE_MAX = 2000
 CONSENT_VERSION_MAX = 1_000_000
@@ -142,20 +148,64 @@ LEAST_PER_HOUR = {"voided_turns_per_hour": 10, "refunds_per_hour": 1}
 MAX_ZONE_QUEUE = 999
 
 
+#: the most days of the world a memory pace may say (`theseed.session.engine.MAX_PACE_DAYS`, which a test holds it to)
+MAX_PACE_DAYS = 365
+#: ... and what a weather pace may say (`theseed.world.state`, likewise)
+MAX_WEATHER_MIN, MAX_STAY_PERCENT = 7 * 24 * 60, 90
+
+#: what `play.fight_written` may say
+FIGHT_WRITTEN = ("turns", "ends", "none")
 #: what `play.npc_memory_tier` may say: the tiers of NPCs that remember players (one that does not is no default to set,
 #: and WORLD_UNIQUE is for the few a persona names)
 NPC_MEMORY_TIERS = ("COMPANION", "VENDOR")
 
 
+#: what `play.presence` may hold at most, and how a scene of it is called
+MAX_PRESENCE_PEOPLE, MAX_PRESENCE_SCENES, MAX_PRESENCE_SHOWN = 500, 64, 50
+PRESENCE_CODE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}")
+
+
+@dataclass(frozen=True)
+class PresenceScene:
+    """One scene players may see each other in: the zones it shows (two in different ones do not see each other), and the part
+    of its own coordinates a player may say they are in (metres: least x, least z, most x, most z)."""
+
+    zones: tuple[str, ...]
+    bounds: tuple[float, float, float, float]
+
+
+@dataclass(frozen=True)
+class PlayPresence:
+    """Players see each other walk in a 3D scene (`play_presence`): off by default. Only in the `scenes` named here, at most
+    `max_people` at once, each shown the `shown_max` nearest within `radius_m`. `names`: a player who agrees to it is
+    named to whoever stands beside them. Where anybody is, is a picture: it is kept nowhere and told to no engine. Whom a
+    player blocked is kept (`play_store.Blocks`), also while this is off."""
+
+    enabled: bool = False
+    scenes: tuple[tuple[str, PresenceScene], ...] = ()
+    max_people: int = 40
+    shown_max: int = 20
+    radius_m: float = 60.0
+    names: bool = False
+
+
 @dataclass(frozen=True)
 class PlaySettings:
     """RFC-0004 §2.13, and two keys of the world clock the server moves (RFC-0003: the clock is the server's):
-    `world_clock_seconds` (how often) and `world_clock_minutes` (by how many world minutes; 0 leaves it still)."""
+    `world_clock_seconds` (how often) and `world_clock_minutes` (by how many world minutes; 0 leaves it still), with what has
+    to go by the players' time however fast that clock runs (`memory_half_life_days`, `memory_consolidate_days`,
+    `weather_minutes`, `weather_stay_percent`)."""
 
     enabled: bool = False
     max_body_bytes: int = 8192
     max_running_turns: int = 4
+    #: how many of them may be in one zone (RFC-0003 §2.6). 1: a zone's turns run one after another. More: they run beside
+    #: each other, and one whose world changed meanwhile is played once more
+    zone_running_max: int = 1
     model_call_factor: int = 2
+    #: how many texts all turns together ask of the model provider in any minute (`play_pace`); 0: no number of our own. A refusal
+    #: (429) slows them down whatever it says
+    model_calls_per_minute: int = 0
     zone_queue_max: int = 32
     queue_timeout_seconds: float = 120.0
     turn_timeout_seconds: float = 90.0
@@ -171,16 +221,37 @@ class PlaySettings:
     trusted_proxies: tuple[str, ...] = ()
     world_clock_seconds: float = 60.0
     world_clock_minutes: int = 1
+    #: how fast what NPCs remember goes by, in days of the world (RFC-0003 §2.3, `theseed.session.MemoryPace`): the days after
+    #: which a memory weighs half, and those between two consolidations. A world whose day is shorter than a day of its
+    #: players' gives more
+    memory_half_life_days: int = 1
+    memory_consolidate_days: int = 1
+    #: how often the weather may change (`theseed.world.WeatherPace`): every so many minutes of the world one is drawn, and
+    #: so many of a hundred draws leave it as it is
+    weather_minutes: int = 30
+    weather_stay_percent: int = 0
     #: read for the configurations that still hold it, and without effect: what a turn says is compared with no
     #: player's name (RFC-0003 §2.4); a start says so
     name_guard_window: int | None = None
     #: the memory tier of every NPC of the pack that has no persona file (a persona's own tier stands): NPC_MEMORY_TIERS,
     #: or None: such an NPC is AMBIENT and remembers nothing (systems/CORE_MECHANICS_SPEC.md §3)
     npc_memory_tier: str | None = None
+    #: whether a flag is asked of once more, of the decision model, before a turn establishes it (`Session.check_flags`)
+    check_flags: bool = False
+    #: which turns of a fight a writer tells (`theseed.session.engine.Session.fight_written`), and how many a minute of all players' together
+    fight_written: str = "turns"
+    fight_texts_per_minute: int = 10
+    #: whether a foe beaten in the 3D scene leaves the player what the pack says (`POST /play/v1/hunts`): off, there is no such route, and `/me` says nothing of it
+    hunts: bool = False
+    #: whether a 3D scene is told what a player has with them, and what is drunk, learned and slept there counts (`/me.loop`, `POST /play/v1/drinks`, `/fell`,
+    #: `/learned`, and what others hold in `play.presence`): off, there are no such routes, and nothing says any of it
+    loop: bool = False
     #: RFC-0004 §2.5, §2.12: the file, outside <data> and its backups, where each completed deletion and character
     #: reset, and each consent to data collection withdrawn (RFC-0004 §2.18), is noted (player id, kind, time) for a
     #: manual rollback to redo (`seed-server --after-restore`)
     erasure_log: str | None = None
+    #: RFC-0004 §2.19: the scenes.json of the 3D page, read at the start: what the spots of its characters are called
+    scenes_file: str | None = None
     #: RFC-0004 §2.5, always on: how many turns of one player may be voided an hour (and as many support messages fail)
     #: before no more are taken, and how many of them give back what the rate limits counted
     voided_turns_per_hour: int = 60
@@ -190,6 +261,12 @@ class PlaySettings:
     support: PlaySupport = field(default_factory=PlaySupport)
     travel: PlayTravel = field(default_factory=PlayTravel)
     consent: PlayConsent = field(default_factory=PlayConsent)
+    presence: PlayPresence = field(default_factory=PlayPresence)
+
+    @property
+    def clock_rate(self) -> float:
+        """How many minutes of the world go by in one of the players'; 0 for a clock that stands still."""
+        return self.world_clock_minutes * 60 / self.world_clock_seconds
 
     @property
     def max_model_calls(self) -> int:
@@ -201,10 +278,11 @@ class PlaySettings:
         """The notice a player reads: the deployment's own, or the default one with the days that are kept here."""
         if self.consent.notice is not None:
             return self.consent.notice
-        return DEFAULT_CONSENT_NOTICE.format(actions=self.action_retention_days, support=self.support_retention_days, usage=self.usage_retention_days)
+        text = DEFAULT_CONSENT_NOTICE.format(actions=self.action_retention_days, support=self.support_retention_days, usage=self.usage_retention_days)
+        return f"{text}\n\n{PRESENCE_NOTICE}" if self.presence.enabled else text
 
     def check(self) -> "PlaySettings":
-        for name in ("max_body_bytes", "max_running_turns", "zone_queue_max", "max_streams", "max_streams_per_player",
+        for name in ("max_body_bytes", "max_running_turns", "zone_running_max", "zone_queue_max", "max_streams", "max_streams_per_player",
                      "action_retention_days", "support_retention_days", "usage_retention_days"):
             if getattr(self, name) < 1:
                 raise ValueError(f"play.{name} must be at least 1")
@@ -216,12 +294,18 @@ class PlaySettings:
         for name, least in LEAST_PER_HOUR.items():
             if getattr(self, name) < least:
                 raise ValueError(f"play.{name} must be at least {least}")
+        if self.model_calls_per_minute and self.model_calls_per_minute < LEAST_A_MINUTE or self.model_calls_per_minute < 0:
+            raise ValueError(f"play.model_calls_per_minute is 0 (no number of our own) or at least {LEAST_A_MINUTE}")
         if not 1 <= self.model_call_factor <= MAX_MODEL_CALL_FACTOR:
             raise ValueError(f"play.model_call_factor must be from 1 to {MAX_MODEL_CALL_FACTOR}")
         for name in TRAVEL_KEYS:
             zones = getattr(self.travel, name)
             if not isinstance(zones, tuple) or not all(isinstance(z, str) and z.strip() for z in zones):
                 raise ValueError(f"play.travel.{name} is a list of zone ids")
+        if self.fight_written not in FIGHT_WRITTEN:
+            raise ValueError(f"play.fight_written is {' or '.join(FIGHT_WRITTEN)}")
+        if not 0 <= self.fight_texts_per_minute <= 1000:
+            raise ValueError("play.fight_texts_per_minute must be from 0 (the engine tells every fight) to 1000")
         if self.npc_memory_tier is not None and self.npc_memory_tier not in NPC_MEMORY_TIERS:
             raise ValueError(f"play.npc_memory_tier is {' or '.join(NPC_MEMORY_TIERS)} (leave it out: an NPC without a "
                              "persona file remembers nothing)")
@@ -248,12 +332,38 @@ class PlaySettings:
         if isinstance(consent.version, bool) or not isinstance(consent.version, int) \
                 or not 1 <= consent.version <= CONSENT_VERSION_MAX:
             raise ValueError(f"play.consent.version must be from 1 to {CONSENT_VERSION_MAX}")
+        presence = self.presence
+        if not isinstance(presence, PlayPresence) or not isinstance(presence.enabled, bool) or not isinstance(presence.names, bool):
+            raise ValueError("play.presence is the presence settings")
+        for name, most in (("max_people", MAX_PRESENCE_PEOPLE), ("shown_max", MAX_PRESENCE_SHOWN)):
+            if not 1 <= getattr(presence, name) <= most:
+                raise ValueError(f"play.presence.{name} must be from 1 to {most}")
+        if not finite_number(presence.radius_m) or not 5 <= presence.radius_m <= 500:
+            raise ValueError("play.presence.radius_m must be from 5 to 500 (metres)")
+        if len(presence.scenes) > MAX_PRESENCE_SCENES or presence.enabled and not presence.scenes:
+            raise ValueError(f"play.presence.scenes names 1 to {MAX_PRESENCE_SCENES} scenes when play.presence is enabled")
+        for code, scene in presence.scenes:
+            low_x, low_z, high_x, high_z = scene.bounds
+            if not PRESENCE_CODE.fullmatch(code) or not scene.zones or not all(zone.strip() for zone in scene.zones):
+                raise ValueError("play.presence.scenes: a scene has a code and its zones")
+            if not all(finite_number(v) and abs(v) <= 10_000 for v in scene.bounds) or low_x >= high_x or low_z >= high_z:
+                raise ValueError(f"play.presence.scenes.{code}.bounds is [least x, least z, most x, most z] in metres, within 10000")
         log = self.erasure_log
         if log is not None and (not isinstance(log, str) or not log.strip() or "\x00" in log
                                 or not Path(log).is_absolute() or not has_file_name(log)):
             raise ValueError("play.erasure_log is an absolute path of a file outside <data> and its backups")
+        scenes = self.scenes_file
+        if scenes is not None and (not scenes.strip() or "\x00" in scenes or not Path(scenes).is_absolute()):
+            raise ValueError("play.scenes_file is the absolute path of the 3D page's scenes.json")
         if self.world_clock_minutes < 0:
             raise ValueError("play.world_clock_minutes must not be negative")
+        if not 1 <= self.weather_minutes <= MAX_WEATHER_MIN:
+            raise ValueError(f"play.weather_minutes must be from 1 to {MAX_WEATHER_MIN} (minutes of the world)")
+        if not 0 <= self.weather_stay_percent <= MAX_STAY_PERCENT:
+            raise ValueError(f"play.weather_stay_percent must be from 0 to {MAX_STAY_PERCENT}")
+        for name in ("memory_half_life_days", "memory_consolidate_days"):
+            if not 1 <= getattr(self, name) <= MAX_PACE_DAYS:
+                raise ValueError(f"play.{name} must be from 1 to {MAX_PACE_DAYS} (days of the world)")
         if self.session_idle_seconds > self.session_max_seconds:
             raise ValueError("play.session_idle_seconds must be at most play.session_max_seconds")
         for name in self.reserved_names:
@@ -346,15 +456,16 @@ def http_url(uri: str) -> urllib.parse.SplitResult | None:
 
 
 #: What `play` may hold, and the type of each value (a number of seconds may be an integer or a fraction).
-PLAY_KEYS = {"enabled": bool, "max_body_bytes": int, "max_running_turns": int, "zone_queue_max": int,
+PLAY_KEYS = {"enabled": bool, "max_body_bytes": int, "max_running_turns": int, "zone_running_max": int, "model_calls_per_minute": int, "zone_queue_max": int,
              "queue_timeout_seconds": (int, float), "turn_timeout_seconds": (int, float), "max_streams": int,
              "max_streams_per_player": int, "model_call_factor": int, "travel": dict, "session_idle_seconds": (int, float), "session_max_seconds": (int, float),
              "member_recheck_seconds": (int, float), "action_retention_days": int, "support_retention_days": int,
              "usage_retention_days": int,
              "reserved_names": list, "trusted_proxies": list, "world_clock_seconds": (int, float),
-             "world_clock_minutes": int, "name_guard_window": int, "npc_memory_tier": str, "erasure_log": str,
+             "world_clock_minutes": int, "memory_half_life_days": int, "memory_consolidate_days": int,
+             "weather_minutes": int, "weather_stay_percent": int, "name_guard_window": int, "npc_memory_tier": str, "check_flags": bool, "fight_written": str, "fight_texts_per_minute": int, "hunts": bool, "loop": bool, "erasure_log": str, "scenes_file": str,
              "voided_turns_per_hour": int, "refunds_per_hour": int, "rate_limits": dict, "auth": dict,
-             "support": dict, "consent": dict}
+             "support": dict, "consent": dict, "presence": dict}
 RATE_LIMIT_KEYS = {"enabled": bool, "turns_per_minute": int, "turns_per_day": int, "daily_reset_timezone": str,
                    "reads_per_minute": int, "support_per_minute": int, "support_per_day": int,
                    "characters_per_hour": int, "auth_failures_per_minute": int}
@@ -362,6 +473,8 @@ AUTH_KEYS = {"discord_client_id": str, "discord_guild_id": str, "redirect_uri": 
 SUPPORT_KEYS = {"persona_file": str, "display_name": str}
 TRAVEL_KEYS = {"closed_zones": list, "open_zones": list}
 CONSENT_KEYS = {"enabled": bool, "question": str, "notice": str, "version": int}
+PRESENCE_KEYS = {"enabled": bool, "scenes": dict, "max_people": int, "shown_max": int, "radius_m": (int, float), "names": bool}
+PRESENCE_SCENE_KEYS = {"zones": list, "bounds": list}
 #: Keys a play object never holds: secrets belong to the deployment's secret mechanism (RFC-0004 §2.13).
 SECRET_KEYS = {"discord_client_secret", "client_secret", "discord_bot_token", "bot_token", "token", "secret"}
 
@@ -406,12 +519,27 @@ def play_from_config(data: dict) -> PlaySettings:
             if key in consent:
                 consent[key] = unicodedata.normalize("NFC", consent[key]).replace("\r\n", "\n").strip()
         values["consent"] = PlayConsent(**consent)
+    if "presence" in values:
+        presence = _typed("play.presence.", values["presence"], PRESENCE_KEYS)
+        if "scenes" in presence:
+            presence["scenes"] = tuple((code, _presence_scene(code, scene)) for code, scene in presence["scenes"].items())
+        values["presence"] = PlayPresence(**presence)
     for key in ("reserved_names", "trusted_proxies"):
         if key in values:
             if not all(isinstance(v, str) for v in values[key]):
                 raise ValueError(f"play.{key} is a list of strings")
             values[key] = tuple(values[key])
     return PlaySettings(**values)
+
+
+def _presence_scene(code: str, value) -> PresenceScene:
+    where = f"play.presence.scenes.{code}"
+    scene = _typed(f"{where}.", value, PRESENCE_SCENE_KEYS) if isinstance(value, dict) else {}
+    bounds, zones = scene.get("bounds", []), scene.get("zones", [])
+    if set(scene) != set(PRESENCE_SCENE_KEYS) or len(bounds) != 4 or not all(isinstance(zone, str) for zone in zones) \
+            or not all(finite_number(v) for v in bounds):
+        raise ValueError(f"{where} is an object with its zones (a list) and its bounds (four numbers)")
+    return PresenceScene(tuple(zones), tuple(float(v) for v in bounds))
 
 
 @dataclass(frozen=True)
@@ -475,6 +603,10 @@ class Settings:
             if self.play.max_streams >= self.max_connections:
                 raise ValueError("play.max_streams must be less than max_connections: streams would take every "
                                  "connection of the server")
+            if self.play.presence.enabled \
+                    and self.play.max_streams + self.play.presence.max_people >= self.max_connections:
+                raise ValueError("play.max_streams and play.presence.max_people together must be less than "
+                                 "max_connections: each of them holds a connection")
         if self.play.erasure_log is not None:
             log, data = Path(self.play.erasure_log).resolve(), Path(self.data).resolve()
             if log == data or data in log.parents:

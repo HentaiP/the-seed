@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
-import { playApi } from '../../web/tests/play-api.js';
+import { originLocks, playApi } from '../../web/tests/play-api.js';
 import { event } from '../../web/tests/mini-dom.js';
 import { t } from '../../web/src/strings.js';
 import { KIT, SHELL, input, list, lose, meet, open, pass, read, say, steal } from './page.js';
@@ -104,6 +104,24 @@ test('opened by itself, a scene has no shell: connectShell is null and nothing i
   }
 });
 
+test('what a scene says before the shell has answered is said once it has: also that it cannot be built', async () => {
+  for (const [name, says, heard] of [
+    ['failed at once', (l) => l.failed(), [{ type: 'failed' }]],
+    ['failed on the way', (l) => { l.progress(0.4); l.failed(); }, [{ type: 'progress', done: 0.4 }, { type: 'failed' }]],
+    ['got further all the same', (l) => { l.progress(0.4); l.failed(); l.progress(1); }, [{ type: 'progress', done: 1 }]],
+    ['no failure', (l) => l.progress(0.4), [{ type: 'progress', done: 0.4 }]]]) {
+    const on = {}, w = { addEventListener: (type, fn) => { on[type] = fn; }, parent: { postMessage() {} } };
+    const context = vm.createContext({ window: w, location: { search: `?shell=${encodeURIComponent(SHELL)}` }, URL, URLSearchParams, document: { createElement: () => ({ getContext: () => ({ getExtension: () => null }) }) } });
+    vm.runInContext(`${KIT.replace('export function', 'function')}; globalThis.link = connectShell({ progress: true })`, context);
+    says(context.link);
+    const { port1, port2 } = new MessageChannel(), got = [];
+    port1.onmessage = (e) => got.push(e.data);
+    on.message({ source: w.parent, origin: SHELL, data: { seed: 'shell', type: 'hello', version: 1 }, ports: [port2] });
+    await pass();
+    port1.close();
+    assert.deepEqual(got, heard, name);
+  }
+});
 
 test('the kit answers to the shell alone: a hello from another window or origin changes nothing', async () => {
   const p = await inside();
@@ -172,7 +190,7 @@ const theirs = (p, what) => { assert.equal(p.shell.keys.holder, 'scene', what); 
 const OPEN = {
   進門: () => open({ now: later() }), 對話: () => talking({ now: later() }), 回看: async () => { const p = await talking({ now: later() }); await p.press('talk', '回看'); return p; },
   選單: async () => { const p = await inside({ now: later() }); await menu(p); return p; },
-  資料使用: async () => { const api = playApi({ ids: true }); api.signIn('p_a').consent = { ...ask(), state: 'declined', version: 1 }; const p = await inside({ api, who: null, now: later() }); await menu(p); p.$('menu').querySelectorAll('.item').find((b) => b.textContent === '資料使用').click(); await pass(); assert.ok(p.$('consent-dialog').open); return p; },
+  資料使用: async () => { const api = playApi({ ids: true }); api.signIn('p_a').consent = { ...ask(), state: 'declined', version: 1 }; const p = await inside({ api, who: null, now: later() }); await menu(p); await p.press('menu', '設定'); await p.press('menu', '資料使用'); await pass(); assert.ok(p.$('consent-dialog').open); return p; },
 };
 test('the first table: whose the keyboard is', async () => {
   assert.deepEqual(holders.map(([what]) => what), [`${Object.keys(OPEN).join('、')}，任何一樣`, '都沒有', '都沒有，玩家按了疊在畫面上的選單鈕、對話鈕或提示']);
@@ -334,26 +352,26 @@ test('a scene whose sign-in is elsewhere keeps what is written as well when the 
 
 // ───────────────────────────────── what became of the words
 
-test('a send without an answer: that it is not known is said, and the same words are the same turn', async () => {
+test('a send without an answer: that it is not known is said, and the same words only check the original send', async () => {
   const p = await talking({ scenes: HERE });
   const lost = p.api.rule('POST /turns', { before: 'network', times: 1e6 });
   await say(p, '只說一次'); await pass(200);
   assert.ok(text(p, 'foot').includes(t('turn.uncertain')));
-  assert.equal(input(p).value, '只說一次');
-  lost.stop(); input(p).key('Enter'); await pass(200);
-  assert.equal(p.api.turnsOf('p_a').length, 1);
+  assert.equal(input(p).value, '');
+  lost.stop(); await say(p, '只說一次'); await pass(200);
+  assert.equal(p.api.turnsOf('p_a').length, 0);
   assert.equal(new Set(p.api.posts().map((r) => r.body.client_turn_id)).size, 1);
 });
 
-test('moved elsewhere while an old turn is looked at: nothing is sent, that is said, and the words stay', async () => {
+test('moved elsewhere while an old turn is looked at: nothing is sent, that is said, and the words stay out of the input', async () => {
   const p = await talking();
   await say(p, '在嗎'); p.api.void('t_1', 'server_restarted'); p.api.streams.at(-1).now(); await pass(120);
   const late = p.api.rule('GET /turns/t_1', { hold: true });
   input(p).key('Enter'); await pass();
   p.api.player('p_a').zone = 'z-2'; p.api.player('p_a').version += 1; await look(p); late.release(); await pass(160);
   assert.equal(p.api.posts().length, 1);
-  assert.ok((text(p, 'foot') + p.told.join()).includes(t('error.zone_changed')));
-  assert.equal(p.shell.book.draft('守門人').text, '在嗎');
+  assert.equal(p.shell.book.draft('守門人').text, '');
+  assert.equal(p.shell.book.lines('守門人').at(-1).note.type, 'void');
 });
 
 test('other words are written by the time a send comes to nothing: where the first are is said, and they are in the record', async () => {
@@ -401,6 +419,43 @@ test('somebody else signs in while an answer is under way: nothing of it is said
 test('the way here without the way there: what it does not do is said', async () => {
   const at = async (direct) => { const api = playApi({ ids: true }); api.signIn('p_a').zone = 'z-2'; if (direct) api.direct.add('z-1'); const p = await open({ api, who: null }); main(p).click(); await pass(); return p.$('door').querySelectorAll('.small').length; };
   assert.equal(await at(true), await at(false) + 1);
+  const p = await open({ api: Object.assign(playApi({ ids: true }), {}), who: null }); p.api.signIn('p_a').zone = 'z-2'; for (const z of ['z-1', 'z-2', 'z-3']) p.api.unseen.add(z); p.api.direct.add('z-1');
+  p.shell.bridge.connect(); await pass(200); main(p).click(); await pass(); assert.match(p.$('door').textContent, /直達/); assert.equal(p.$('door').querySelectorAll('.small').length, await at(false));          // (somebody new has climbed nothing yet)
+});
+
+test('reopening the shell notice cannot let withdrawal overtake an earlier grant', async () => {
+  const p = await OPEN.資料使用();
+  const late = p.api.rule('PUT /me/consent', { hold: true });
+  p.$('btn-consent-agree').click(); await pass();
+  p.$('btn-consent-close').click(); await pass(); await menu(p);
+  await p.press('menu', '設定'); await p.press('menu', '資料使用'); await pass();
+  p.$('btn-consent-decline').click(); await pass();
+  const early = p.api.count('PUT /me/consent');
+  late.release(); await pass(300);
+  assert.equal(early, 1);
+  assert.equal(p.api.count('PUT /me/consent'), 2);
+  assert.equal(p.api.player('p_a').consent.state, 'declined');
+});
+
+test('a second tab using the bridge withdraws after both shell clicks, not between them', async () => {
+  const p = await OPEN.資料使用(), locks = originLocks();
+  p.window.navigator = { locks };
+  const { createBridge } = await import('../../bridge3d/src/bridge.js');
+  const other = createBridge({ fetchImpl: p.api.fetch });
+  try {
+    await other.connect();
+    const first = p.api.rule('PUT /me/consent', { hold: true });
+    p.$('btn-consent-decline').click(); await pass();
+    p.$('btn-consent-close').click(); await pass(); await menu(p);
+    await p.press('menu', '設定'); await p.press('menu', '資料使用'); await pass();
+    p.$('btn-consent-agree').click();
+    const last = other.answerConsent(false, { version: 1 });
+    const calls = locks.names.length;
+    first.release(); await last; await pass(300);
+    assert.deepEqual(p.api.requests.filter((r) => r.line === 'PUT /me/consent').map((r) => r.body.collect), [false, true, false]);
+    assert.equal(calls, 3);
+    assert.equal(p.api.player('p_a').consent.state, 'declined');
+  } finally { other.close(); }
 });
 
 test('answers from two openings of the notice reach the server in order', async () => {
@@ -408,7 +463,7 @@ test('answers from two openings of the notice reach the server in order', async 
   const late = p.api.rule('PUT /me/consent', { hold: true });
   p.$('btn-consent-agree').click(); await pass();
   p.$('btn-consent-close').click(); await pass(); await menu(p);
-  p.$('menu').querySelectorAll('.item').find((b) => b.textContent === '資料使用').click(); await pass();
+  await p.press('menu', '設定'); await p.press('menu', '資料使用'); await pass();
   p.$('btn-consent-decline').click(); await pass();
   const early = p.api.count('PUT /me/consent');
   late.release(); await pass(240);
@@ -423,8 +478,9 @@ test('a failed consent write after the dialog closes is still reported', async (
   p.told.length = 0;
   p.$('btn-consent-decline').click(); await pass();
   p.$('btn-consent-close').click(); await pass();
+  p.$('ground').click(); await pass();
   late.release(); await pass(100);
-  assert.ok(p.told.length);
+  assert.ok(p.told.some((x) => x.includes(t('consent.saveFailed'))));
 });
 
 test('a failed withdrawal follows the same notice when reopened unless answered again', async () => {
@@ -434,7 +490,7 @@ test('a failed withdrawal follows the same notice when reopened unless answered 
     const late = p.api.rule('PUT /me/consent', { hold: true, before: [503, 'server_busy'] });
     p.$('btn-consent-decline').click(); await pass();
     p.$('btn-consent-close').click(); await pass(); await menu(p);
-    p.$('menu').querySelectorAll('.item').find((b) => b.textContent === '資料使用').click(); await pass();
+    await p.press('menu', '設定'); await p.press('menu', '資料使用'); await pass();
     const second = p.api.rule('PUT /me/consent', { hold: true });
     if (again) { p.$('btn-consent-decline').click(); await pass(); }
     late.release(); await pass(100);

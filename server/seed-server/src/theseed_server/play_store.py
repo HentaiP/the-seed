@@ -11,6 +11,7 @@
     announcements.json   world events (without who caused them) and operator notices, in one numbered log (bounded)
     quota.json           the daily counts of the rate limits, when they are on (they survive a restart), and what was
                          counted whose outcome is not settled yet (`Daily`)
+    blocks.json          whom a player does not want to see in a 3D scene, by player id (`play.presence`; made with the first)
     usage/<day>.jsonl    what the model calls of each turn and each message to support used: counts, the hour and the
                          zone, no id and no text (`play_usage`)
     state.json           what an operator set that outlives a restart (the pause)
@@ -38,8 +39,10 @@ import json
 import math
 import re
 import secrets
+import threading
 import time
 
+from theseed.core.numeric import finite_number
 from theseed.core.text import json_nesting_exceeds
 from theseed.fs import NotPrivate, PackRoot, SaveRoot, kind_beneath
 from theseed.fs.saves import TEMP_PREFIX
@@ -55,6 +58,8 @@ RESTORE = "restore.json"
 RESTORED = "restored.json"                  # the last restore that was done whole (`PlayService._restore_wanted`)
 CONFLICTS = "conflicts.json"                # the support files a start is setting aside together (`PlayService._read_messages`)
 GENERATION = "generation.json"
+BLOCKS_FILE = "blocks.json"
+BLOCKS_KEPT = 500                           # players one player may block
 #: what an atomic write that stopped leaves (`SaveRoot.write_atomic`), and where the play API writes
 TEMP_NAME_RE = re.compile(r"\A" + re.escape(TEMP_PREFIX) + r"[0-9a-f]{12}\.tmp\Z")
 TEMP_PLACES = ("", "turns", "support", QUARANTINE)
@@ -168,7 +173,9 @@ class Files:
             text = data.decode("utf-8")
             if json_nesting_exceeds(text):
                 raise ValueError("too deep")
-            value = json.loads(text, object_pairs_hook=_unique, parse_constant=_not_json, parse_float=_finite)
+            # Quarantine is read for ownership only. An overflow must not hide the message ids.
+            number = float if rel.startswith(QUARANTINE + "/") else _finite
+            value = json.loads(text, object_pairs_hook=_unique, parse_constant=_not_json, parse_float=number)
         except OSError as failure:
             if failure.errno != errno.EFBIG:          # (EFBIG is `read_bytes`' word for larger than `limit`)
                 raise
@@ -255,6 +262,102 @@ def encode(value: dict) -> bytes:
     return (json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
 
 
+class Blocks:
+    """Whom players do not want to see in a 3D scene, and are not seen by: BLOCKS_FILE, player id -> player ids, and when it was
+    written. It is of the account: a new character does not end it, and what somebody blocked goes with a reset or a deletion
+    of theirs (`forget`; that others blocked them is the others' and stays). Kept whether players are shown now or not, and no
+    file is made before the first.
+
+    A server of before this record knows nothing of it, and may have reset or deleted somebody meanwhile. So when it is read,
+    whatever is of somebody `erased(player id, when it was written)` says that of, goes. With `load` False (nobody is shown to
+    anybody) it is read by the first `forget` and not before: a damaged one then keeps no server from starting, and still no
+    deletion is reported done over it.
+
+    `lock` is held over the write: the hub's thread, an operator's command and the stop all come here. Nothing is taken while
+    holding it."""
+
+    def __init__(self, files: Files, *, erased, now, load: bool = True):
+        self.files, self.erased, self.now, self.lock = files, erased, now, threading.Lock()
+        self.held: dict[str, frozenset[str]] = {}
+        self.written, self.unsaved, self.loaded, self.over = 0.0, False, False, False
+        if load:
+            self._load()
+
+    def _load(self) -> None:
+        record = self.files.read(BLOCKS_FILE, {"blocks": {}, "at": 0})
+        held, at = record.get("blocks"), record.get("at")
+        if not isinstance(held, dict) or not finite_number(at) or not all(
+                FILE_ID_RE.match(pid) and isinstance(whom, list) and all(isinstance(x, str) and FILE_ID_RE.match(x) for x in whom)
+                for pid, whom in held.items()):
+            raise StoreError(f"<data>/{PLAY_DIR}/{BLOCKS_FILE} is not the play API's record")
+        self.held = {pid: frozenset(whom) for pid, whom in held.items() if not self.erased(pid, at)}
+        self.written, self.unsaved, self.loaded = at, len(self.held) < len(held), True
+
+    def of(self, pid: str) -> frozenset[str]:
+        return self.held.get(pid, frozenset())
+
+    def add(self, pid: str, other: str) -> bool:
+        """Whether it holds now; `save` writes it. Nobody has more than BLOCKS_KEPT: one more is not taken."""
+        with self.lock:
+            mine = self.of(pid)
+            if other in mine:
+                return True
+            if self.over or len(mine) >= BLOCKS_KEPT:
+                return False
+            self.held[pid], self.unsaved = mine | {other}, True
+            return True
+
+    def clear(self, pid: str) -> None:
+        with self.lock:
+            if self.held.pop(pid, None) is not None:
+                self.unsaved = True
+
+    def save(self) -> None:
+        with self.lock:
+            if self.unsaved and not self.over:
+                self._write()
+
+    def settle(self) -> bool:
+        """The stop: False while a write is under way (ask again); else what is not on the disk is written, and nothing after it,
+        whoever is still running. Raises what the write raises: it was tried."""
+        if not self.lock.acquire(blocking=False):
+            return False
+        try:
+            if self.unsaved and not self.over:
+                self.over = True
+                self._write()
+            self.over = True
+            return True
+        finally:
+            self.lock.release()
+
+    def look(self) -> None:
+        """Raises unless the record can be read (or is read already), so that nothing is begun that would stop at it."""
+        with self.lock:
+            if not self.loaded:
+                self._load()
+
+    def forget(self, pid: str) -> None:
+        """Whom they blocked goes, and is off the disk when this returns; raises what the write raises, with nothing changed."""
+        with self.lock:
+            if not self.loaded:
+                self._load()
+            gone = self.held.pop(pid, None)
+            if gone is None and not self.unsaved:
+                return                            # (one taken back a moment ago may be on the disk still: written then)
+            try:
+                self._write()
+            except BaseException:
+                if gone is not None:
+                    self.held[pid] = gone
+                raise
+
+    def _write(self) -> None:
+        at = max(self.written, self.now())
+        self.files.write(BLOCKS_FILE, {"blocks": {pid: sorted(whom) for pid, whom in self.held.items()}, "at": at})
+        self.written, self.unsaved = at, False
+
+
 class Window:
     """A sliding window of `limit` events per `seconds`, in memory (a restart empties it)."""
 
@@ -273,7 +376,7 @@ class Window:
         q = self._trim(key, now)
         if len(q) < self.limit:
             return None
-        return max(1, math.ceil(q[0] + self.seconds - now))
+        return max(1, math.ceil((q[0] if q else now) + self.seconds - now))      # (a limit of 0: never one)
 
     def take(self, key: str, now: float) -> float:
         self._trim(key, now).append(now)
@@ -357,9 +460,14 @@ class Daily:
         return max(1, math.ceil(midnight.timestamp() - now))
 
     def count(self, player: str, kind: str, now: float) -> int:
+        return self.count_on(player, kind, self.day(now))
+
+    def count_on(self, player: str, kind: str, day: str) -> int:
         entry = self.counts.get(player)
-        if not isinstance(entry, dict) or entry.get("day") != self.day(now):
+        if not isinstance(entry, dict):
             return 0
+        if entry.get("day") != day:
+            return entry.get(f"turn_refunds:{day}", 0) if kind == "turn_refunds" else 0
         value = entry.get(kind)
         return value if isinstance(value, int) else 0
 
@@ -376,6 +484,11 @@ class Daily:
         entry = dict(before) if isinstance(before, dict) else None
         if entry is None or entry.get("day") != day:
             entry = {"day": day}
+            # Support can start a new day while a turn still needs its original refund cap.
+            if before is not None:
+                for owner, what, charged in self.open.values():
+                    if owner == player and what == "turns":
+                        entry[f"turn_refunds:{charged}"] = self.count_on(player, "turn_refunds", charged)
         entry[kind] = entry.get(kind, 0) + 1
         self.counts[player], self.open[ident], self.unsaved = entry, [player, kind, day], True
         try:
@@ -390,7 +503,7 @@ class Daily:
             raise
         return day
 
-    def undo(self, player: str, kind: str, day: str, ident: str) -> None:
+    def undo(self, player: str, kind: str, day: str, ident: str, *, refund: bool = False) -> None:
         """What `ident` took is given back (nothing on another day), here alone until the next write; once: an `ident` that
         is not open any more took nothing that is still to be given back."""
         if self.keeps_open and ident not in self.open:
@@ -398,13 +511,19 @@ class Daily:
         entry = self.counts.get(player)
         if isinstance(entry, dict) and entry.get("day") == day and entry.get(kind, 0) > 0:
             entry[kind] -= 1
+            if refund:                            # an accepted turn, not a failed submission or a free fight
+                entry["turn_refunds"] = entry.get("turn_refunds", 0) + 1
             self.unsaved = True
         self.settle(ident)
 
     def settle(self, ident: str) -> None:
         """The outcome of `ident` is recorded: what it took stays taken, or was given back. Here alone until the next
         write: its record says the same to a start that comes before it."""
-        if self.open.pop(ident, None) is not None:
+        held = self.open.pop(ident, None)
+        if held is not None:
+            player, kind, day = held
+            if kind == "turns":
+                self.counts.get(player, {}).pop(f"turn_refunds:{day}", None)
             self.unsaved = True
 
     def close(self, player: str, kinds=KINDS) -> None:

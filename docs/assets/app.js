@@ -179,10 +179,10 @@ const NEXUS_PROFILES = {
     magic_system: 'arcane_enabled',
     currency_action: 'vaulted_in_origin (origin_vault_ref)',
     skills: [
-      ['one_handed_sword', 'melee_blade', 820, 1.0],
-      ['parry_deflection', 'parry_deflection', 640, 1.0],
-      ['blacksmithing', 'runic_forging', 500, 1.0],
-      ['tracking_scouting', 'recon_navigation', 420, 1.0]
+      ['one_handed_sword', 'melee_blade', 820, 0.95],
+      ['parry_deflection', 'aerial_parry', 640, 0.90],
+      ['blacksmithing', 'rune_forging', 500, 0.90],
+      ['tracking_scouting', 'wind_navigation', 420, 1.0]
     ]
   },
   ballistic_frontier: {
@@ -191,10 +191,10 @@ const NEXUS_PROFILES = {
     magic_system: 'none',
     currency_action: 'vaulted_in_origin (origin_vault_ref)',
     skills: [
-      ['one_handed_sword', 'energy_blade', 820, 0.85],
-      ['parry_deflection', 'reflex_evasion', 640, 0.90],
-      ['blacksmithing', 'gear_engineering', 500, 0.85],
-      ['tracking_scouting', 'recon_navigation', 420, 1.0]
+      ['one_handed_sword', 'photon_melee_blade', 820, 0.85],
+      ['parry_deflection', 'bullet_line_evasion', 640, 0.90],
+      ['blacksmithing', 'weapon_engineering', 500, 0.85],
+      ['tracking_scouting', 'tactical_recon', 420, 1.0]
     ]
   },
   social_crafting_v1: {
@@ -203,10 +203,10 @@ const NEXUS_PROFILES = {
     magic_system: 'none',
     currency_action: 'settlement_tokens (receiving_world_rate)',
     skills: [
-      ['one_handed_sword', 'reputation_tier_only', 820, 0.85],
-      ['parry_deflection', 'proficiency_scaled', 640, 0.85],
-      ['blacksmithing', 'crafting_mastery', 500, 0.85],
-      ['tracking_scouting', 'exploration_survey', 420, 0.85]
+      ['one_handed_sword', 'one_handed_sword', 820, 0.85],
+      ['parry_deflection', 'parry_deflection', 640, 0.85],
+      ['blacksmithing', 'blacksmithing', 500, 0.85],
+      ['tracking_scouting', 'tracking_scouting', 420, 0.85]
     ]
   }
 };

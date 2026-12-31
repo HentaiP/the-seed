@@ -24,10 +24,10 @@ from .client import (DECODE_ERRORS, DEFAULT_MAX_TOKENS, KEY_VARIABLE, MAX_AUDIO_
                      USER_AGENT, VERSION, Endpoint, EndpointAdapter, OpenAICompatible, TransportFailure, bind_session,
                      check_extra_body, check_headers, check_user_agent, decode_json_response, encode_multipart, error_category,
                      new_session_id, parse_extra_body, parse_header_options, request_parameters, resolve_api_key,
-                     sanitize_endpoint)
-from .contracts import (Capability, CloneSpeech, Decision, Embedding, EmbeddingCapability, NotConfigured, Speech,
+                     sanitize_endpoint, telling_refusals, told_of_refusals, too_many)
+from .contracts import (Capability, CloneSpeech, Decision, Embedding, EmbeddingCapability, NoRoom, NotConfigured, Speech,
                         TextGeneration, Transcription, UnconfiguredDecision, UnconfiguredEmbedding, UnconfiguredSpeech,
-                        UnconfiguredText, UnconfiguredTranscription, is_configured)
+                        UnconfiguredText, UnconfiguredTranscription, is_configured, needed, spared)
 from .decision import (MAX_CRITERIA, MAX_DECISION_BYTES, Answer, DecisionHTTP, DecisionInputError, DecisionResult,
                        FakeDecision, Question, TextBackedDecision, TypedQuestionsHTTP, check_request, check_result,
                        criteria_keys, criteria_pairs, decision_schema, read_typed_answers)
@@ -40,13 +40,13 @@ __all__ = ["Answer", "CAPABILITIES", "CallUsage", "Capability", "CloneSpeech", "
            "DecisionHTTP", "DecisionInputError", "DecisionResult", "Embedding", "EmbeddingCapability", "Endpoint",
            "EndpointAdapter", "FakeDecision", "FakeEmbedding", "FakeSpeech", "FakeText", "FakeTranscription",
            "KEY_VARIABLE", "MAX_AUDIO_BYTES", "MAX_CRITERIA", "MAX_DECISION_BYTES", "MAX_HEADERS", "MAX_HEADER_BYTES",
-           "MAX_RESPONSE_BYTES", "MAX_RESPONSE_DEPTH", "MAX_WRAPPING", "ModelSet", "NotConfigured", "OpenAICompatible",
+           "MAX_RESPONSE_BYTES", "MAX_RESPONSE_DEPTH", "MAX_WRAPPING", "ModelSet", "NoRoom", "NotConfigured", "OpenAICompatible",
            "OpenAIEmbedding", "OpenAISpeech", "OpenAITranscription", "Question", "RESERVED_BODY_KEYS",
            "RESERVED_HEADERS", "SESSION_PLACEHOLDER", "ScriptError", "Speech", "TRANSPORT_ERRORS", "TextBackedDecision",
            "TextGeneration", "Transcription", "TransportFailure", "TypedQuestionsHTTP", "USER_AGENT", "UnconfiguredDecision",
            "UnconfiguredEmbedding", "UnconfiguredSpeech", "UnconfiguredText", "UnconfiguredTranscription", "VERSION",
            "bind_session", "check_decoded_json", "check_extra_body", "check_headers", "check_request", "check_result",
            "check_user_agent", "criteria_keys", "criteria_pairs", "decision_schema", "decode_json_response",
-           "encode_multipart", "error_category", "is_configured", "judged", "new_session_id", "parse_config", "parse_extra_body",
+           "encode_multipart", "error_category", "is_configured", "judged", "needed", "new_session_id", "parse_config", "parse_extra_body",
            "parse_header_options", "parse_model_json", "parse_script", "read_typed_answers", "read_usage", "recording", "reply_object",
-           "request_parameters", "resolve_api_key", "sanitize_endpoint", "silent_wav", "unwrap"]
+           "request_parameters", "resolve_api_key", "sanitize_endpoint", "silent_wav", "spared", "unwrap", "telling_refusals", "told_of_refusals", "too_many"]

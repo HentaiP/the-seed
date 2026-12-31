@@ -10,6 +10,9 @@ A configuration object (strict: unknown keys are refused, numbers are finite):
      "user_agent": "my-game/1.0",                     default User-Agent (otherwise the-seed/<version>)
      "text":          {"model": "...", "temperature": 0.8, "max_tokens": 1200, "extra_body": {...},
                        "headers": {"X-Example-Session": "{session}"}},
+                       (and "extra_body_by_call": {"turn_plan": {...}, "turn": {...}}: see `TEXT_CALLS`)
+                       ("temperature": null for a model that takes none; "schema_limits": false for an endpoint
+                       that refuses maxItems and the like: see `without_limits`)
      "decision":      {"via": "text"}  or  {"model": "..."}           (a dedicated service: POST <base>/decide)
                       or  {"model": "...", "endpoint": "https://host/path"}   (a typed-questions service at that URL)
      "embedding":     {"model": "...", "dimensions": 256}     (POST <base>/embeddings; or "endpoint": its whole URL)
@@ -47,7 +50,11 @@ CAPABILITIES = ("text", "decision", "embedding", "speech", "transcription")
 _STAND_INS = {"text": UnconfiguredText, "decision": UnconfiguredDecision, "embedding": UnconfiguredEmbedding,
               "speech": UnconfiguredSpeech, "transcription": UnconfiguredTranscription}
 _COMMON = {"model", "base_url", "api_key_env", "timeout", "user_agent", "headers"}       # headers: never at the top
-_SECTION_KEYS = {"text": _COMMON | {"temperature", "max_tokens", "extra_body"},
+#: the text calls a configuration may give request fields of their own (`extra_body_by_call`), by the name each is asked
+#: with: a turn's plan and its narration, a decision answered `via: text`, a server's support reply. Any other is refused:
+#: a name misspelt would otherwise change nothing and say nothing
+TEXT_CALLS = ("turn_plan", "turn", "decision", "support_reply")
+_SECTION_KEYS = {"text": _COMMON | {"temperature", "max_tokens", "extra_body", "extra_body_by_call", "schema_limits"},
                  "decision": _COMMON | {"via", "temperature", "endpoint"},
                  "embedding": _COMMON | {"dimensions", "endpoint"},
                  "speech": _COMMON | {"voice"},
@@ -206,15 +213,24 @@ def _make(name: str, section: Mapping, environ: Mapping):
             raise ValueError("headers must be an object of names and values")
         agent["headers"] = check_headers(dict(section["headers"]))
     if name == "text":
-        extra = section.get("extra_body", {})
+        extra, by_call = section.get("extra_body", {}), section.get("extra_body_by_call", {})
         if not isinstance(extra, dict):
             raise ValueError("extra_body must be an object")
-        check_extra_body(extra)
-        if any(isinstance(n, float) and not math.isfinite(n) for n in decoded_nodes(extra)):
-            raise ValueError("extra_body may not hold NaN or Infinity")
-        return OpenAICompatible(base_url, model, key, _number(section.get("temperature", 0.8), "temperature", 0, 2),
+        if not isinstance(by_call, dict) or not all(isinstance(fields, dict) for fields in by_call.values()):
+            raise ValueError("extra_body_by_call must be an object of objects, one for each call it names")
+        if set(by_call) - set(TEXT_CALLS):
+            raise ValueError(f"extra_body_by_call names a call that is none of {list(TEXT_CALLS)}")
+        for fields in (extra, *by_call.values()):
+            check_extra_body(fields)
+            if any(isinstance(n, float) and not math.isfinite(n) for n in decoded_nodes(fields)):
+                raise ValueError("extra_body may not hold NaN or Infinity")
+        temperature, limits = section.get("temperature", 0.8), section.get("schema_limits", True)
+        if not isinstance(limits, bool):
+            raise ValueError("schema_limits is true or false")
+        return OpenAICompatible(base_url, model, key,
+                                None if temperature is None else _number(temperature, "temperature", 0, 2),
                                 _number(section.get("max_tokens", DEFAULT_MAX_TOKENS), "max_tokens", 1, 1_000_000, True),
-                                extra=extra, timeout=timeout, **agent)
+                                extra=extra, extra_by_call=by_call, schema_limits=limits, timeout=timeout, **agent)
     if name == "decision":
         if where == "endpoint":
             return TypedQuestionsHTTP(base_url, model, api_key=key, timeout=timeout, **agent)

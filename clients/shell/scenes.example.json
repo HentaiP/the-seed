@@ -17,6 +17,7 @@
       "zone": "zone-001",
       "talkKey": "E",
       "signInHere": false,
+      "hud": "full",
       "npcs": {
         "musician": {
           "name": "老樂師",
@@ -36,11 +37,53 @@
               "act": "tune",
               "text": "他調了調琴弦。"
             }
-          ]
+          ],
+          "spots": {
+            "bench": "坐在碼頭邊的長椅上，抱著琴",
+            "pier": "站在棧橋盡頭，望著海"
+          }
         },
         "guard": {
           "name": "守門人",
           "role": "北門衛兵"
+        }
+      }
+    },
+    "river": {
+      "number": "第 2 區",
+      "title": "沿河的路",
+      "author": "阿海",
+      "url": "https://scenes.example/river/fedcba9876543210/index.html",
+      "reviewed": "fedcba9876543210",
+      "talkKey": "E",
+      "areas": {
+        "quay": {
+          "zone": "zone-002",
+          "place": "渡口",
+          "query": "part=quay",
+          "npcs": {
+            "ferryman": {
+              "name": "船夫",
+              "role": "擺渡的人",
+              "spots": {
+                "boat": "站在船上，扶著繩子"
+              }
+            }
+          }
+        },
+        "mill": {
+          "zone": "zone-003",
+          "place": "水車",
+          "query": "part=mill",
+          "npcs": {
+            "miller": {
+              "name": "磨坊主",
+              "role": "磨坊主人",
+              "spots": {
+                "door": "靠在磨坊門邊"
+              }
+            }
+          }
         }
       }
     }

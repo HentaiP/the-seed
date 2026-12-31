@@ -11,11 +11,12 @@
   <title>The Seed</title>
   <link rel="stylesheet" href="fonts.css">
   <link rel="stylesheet" href="shell.css">
+  <link rel="stylesheet" href="window.css">
   <script type="module" src="src/main.js"></script>
 </head>
 <body data-state="door">
   <noscript><p class="noscript">請啟用 JavaScript。</p></noscript>
-  <a id="boot" class="btn boot" href="/">到文字版</a>
+  <a id="boot" class="btn boot" href="/">文字版</a>
   <!-- From the bottom up: the scene, walking, the talk, what was said, the menu, the door, a word at the top, the dialog -->
   <div id="scene-place" class="scene-place"></div>
   <img id="cover" class="cover" alt="">
@@ -24,11 +25,15 @@
 
   <div id="arrive" class="arrive" hidden></div>
   <button type="button" id="btn-menu" class="round" aria-label="選單" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"></path></svg></button>
+  <button type="button" id="btn-sit" class="wave" aria-label="坐下" aria-pressed="false" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8.5 3a2 2 0 1 0 .01 0M8.5 10v8l6-6 3 7M8.5 12.5l4 1.5M4 21h16"></path></svg><kbd aria-hidden="true">X</kbd></button>
+  <button type="button" id="btn-wave" class="wave" aria-label="揮手" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 13V6a1.5 1.5 0 0 1 3 0v5M11 11V4.5a1.5 1.5 0 0 1 3 0V11M14 11.5V6a1.5 1.5 0 0 1 3 0v8c0 4-2 7-6 7-3 0-4.5-1.5-6-4l-2-3.5a1.5 1.5 0 0 1 2.5-1.5L8 14.5M19.5 4.5q1.5 1.5 1.5 3.5"></path></svg><kbd aria-hidden="true">G</kbd></button>
+  <div id="lesson" class="lesson" hidden></div>
   <button type="button" id="cue" class="cue" hidden></button>
 
   <section id="talk" class="talk" role="region" aria-label="對話" tabindex="-1" hidden>
     <div class="talk-in">
-      <header class="plate-name"><b id="who"></b><span id="role"></span><span class="btns"><button type="button" id="btn-log" class="quiet">回看</button><button type="button" id="btn-leave" class="quiet">離開</button></span></header>
+      <header class="plate-name"><b id="who"></b><span id="role"></span></header>
+      <div class="btns"><button type="button" id="btn-log" class="quiet">回看</button><button type="button" id="btn-leave" class="quiet">離開</button></div>
       <div id="line" class="line"></div>
       <div id="foot" class="foot"></div>
       <div id="reply" class="reply"></div>
@@ -36,10 +41,14 @@
     <p id="live" class="sr" aria-live="polite"></p>
   </section>
 
-  <section id="log" class="log" aria-label="對話紀錄" hidden></section>
-  <aside id="menu" class="menu" aria-label="選單" hidden></aside>
+  <section id="log" class="log over middle" role="dialog" aria-modal="true" aria-label="對話紀錄" hidden></section>
+  <section id="menu" class="menu over side" role="dialog" aria-modal="true" aria-label="選單" hidden></section>
+  <div id="going" inert aria-hidden="true"></div>
   <main id="door" class="door" hidden></main>
-  <button type="button" id="toast" class="toast" role="status" title="關閉" hidden></button>
+  <button type="button" id="toast" class="toast" title="關閉" hidden></button>
+  <!-- For who cannot see it: what comes over the scene by itself. It is here from the beginning, as one that comes with its words is not read out -->
+  <div id="loot" aria-hidden="true"></div>
+  <div id="aloud" class="sr" aria-live="polite"></div>
 
   <dialog id="consent-dialog" class="consent" aria-labelledby="consent-heading" aria-describedby="consent-lead">
     <h2 id="consent-heading" tabindex="-1" data-i18n="consent.heading"></h2>
@@ -55,5 +64,42 @@
     </div>
     <button type="button" id="btn-consent-close" class="quiet" data-i18n="common.close"></button>
   </dialog>
+  <!-- The signs, copied from here (view.js `icon`) -->
+  <div id="icons" hidden>
+    <svg class="icon" data-icon="menu" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h18M3 19h18M3 12h5M16 12h5M12 9l3 3-3 3-3-3Z"></path></svg>
+    <svg class="icon" data-icon="close" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5l14 14M5 19L19 5"></path></svg>
+    <svg class="icon" data-icon="back" viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7"></path></svg>
+    <svg class="icon" data-icon="map" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 5l7-3 6 3 7-3v17l-7 3-6-3-7 3ZM9 2v17M15 5v17"></path></svg>
+    <svg class="icon" data-icon="quests" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h12v18l-6-4-6 4ZM9.5 8h5M9.5 12h5"></path></svg>
+    <svg class="icon" data-icon="guide" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 6Q7 3 2 5v14q5-2 10 1 5-3 10-1V5q-5-2-10 1v14M5.5 9.5l3 .6M15.5 10.1l3-.6"></path></svg>
+    <svg class="icon" data-icon="walk" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v18M3 12h18M9 6l3-3 3 3M9 18l3 3 3-3M6 9l-3 3 3 3M18 9l3 3-3 3"></path></svg>
+    <svg class="icon" data-icon="look" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9q8-6 16 0M20 4v5h-5M7 16a5 3 0 0 0 10 0 5 3 0 0 0-10 0"></path></svg>
+    <svg class="icon" data-icon="talk" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h18v13h-9l-6 4v-4H3ZM8 10.5h.1M12 10.5h.1M16 10.5h.1"></path></svg>
+    <svg class="icon" data-icon="act" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l2.4 6.6L21 12l-6.6 2.4L12 21l-2.4-6.6L3 12l6.6-2.4Z"></path></svg>
+    <svg class="icon" data-icon="settings" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h5M14 7h7M3 17h9M18 17h3M14 7a3 3 0 1 1-6 0 3 3 0 1 1 6 0M18 17a3 3 0 1 1-6 0 3 3 0 1 1 6 0"></path></svg>
+    <svg class="icon" data-icon="coins" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10v8c0 4 15 4 15 0v-4M3 14c0 3 9 4 14 1M3 10c0-4 15-4 15 0s-15 4-15 0ZM10 7c4-6 11-6 11-2v7l-3 2"></path></svg>
+    <svg class="icon" data-icon="hide" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 2h6l1 3 5-1 1 4c-5 3-5 6 0 9l-3 4-5-2-2 3-2-3-5 2-3-4c5-3 5-6 0-9l1-4 5 1ZM10 8l1 5m3-6-1 9"></path></svg>
+    <svg class="icon" data-icon="bag" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 9h14l1.5 12h-17ZM8.5 9V7a3.5 3.5 0 0 1 7 0v2M9 14h6"></path></svg>
+    <svg class="icon" data-icon="skills" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20L15 9M13 5l6 6M15 9l5-6-6 5M4 16l4 4"></path></svg>
+    <svg class="icon" data-icon="places" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12Q12 1 22 12 12 23 2 12ZM15.5 12a3.5 3.5 0 1 1-7 0 3.5 3.5 0 1 1 7 0"></path></svg>
+    <svg class="icon" data-icon="weather" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 18h10a4 4 0 0 0 .6-8A6 6 0 0 0 6 9.2 4.5 4.5 0 0 0 7 18ZM9 21.5h.1M13 21.5h.1"></path></svg>
+    <svg class="icon" data-icon="log" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h18v13h-9l-6 4v-4H3ZM8 9h8M8 12.5h5"></path></svg>
+    <svg class="icon" data-icon="notices" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 10v4l3 .5V9.5ZM7 9.5l12-5v15l-12-5M9 15v5h3v-4"></path></svg>
+    <svg class="icon" data-icon="person" viewBox="0 0 24 24" aria-hidden="true"><path d="M16 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0M4 21q1-7 8-7t8 7"></path></svg>
+    <svg class="icon" data-icon="sit" viewBox="0 0 24 24" aria-hidden="true"><path d="M8.5 3a2 2 0 1 0 .01 0M8.5 10v8l6-6 3 7M8.5 12.5l4 1.5M4 21h16"></path></svg>
+    <svg class="icon" data-icon="wave" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 13V6a1.5 1.5 0 0 1 3 0v5M11 11V4.5a1.5 1.5 0 0 1 3 0V11M14 11.5V6a1.5 1.5 0 0 1 3 0v8c0 4-2 7-6 7-3 0-4.5-1.5-6-4l-2-3.5a1.5 1.5 0 0 1 2.5-1.5L8 14.5M19.5 4.5q1.5 1.5 1.5 3.5"></path></svg>
+    <svg class="icon" data-icon="text" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3h10l4 4v14H5ZM15 3v4h4M8.5 12h7M8.5 16h7"></path></svg>
+    <svg class="icon" data-icon="author" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20l1-4L16 5l3 3L8 19ZM13.5 7.5l3 3"></path></svg>
+    <svg class="icon" data-icon="out" viewBox="0 0 24 24" aria-hidden="true"><path d="M10 4H4v16h6M9 12h12M17 8l4 4-4 4"></path></svg>
+    <svg class="icon" data-icon="voice" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9.5v5h4l5 4v-13l-5 4ZM15.5 9q2 3 0 6M18.5 6.5q4 5.5 0 11"></path></svg>
+    <svg class="icon" data-icon="mute" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9.5v5h4l5 4v-13l-5 4ZM16 9.5l5 5M21 9.5l-5 5"></path></svg>
+    <svg class="icon" data-icon="data" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2.5l8 3v6q0 7-8 10-8-3-8-10v-6ZM8.5 12l2.5 2.5 4.5-5"></path></svg>
+    <svg class="icon" data-icon="full" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9V3h6M21 9V3h-6M3 15v6h6M21 15v6h-6"></path></svg>
+    <svg class="icon" data-icon="rich" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 4h20v16H2ZM10 10a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0M12.5 9H19M12.5 12.5H17"></path></svg>
+    <svg class="icon" data-icon="lean" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 4h20v16H2ZM5 9h7"></path></svg>
+    <svg class="icon" data-icon="life" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20.5C5 15.5 2.5 12 2.5 8.5a4.7 4.7 0 0 1 9.5-1.5 4.7 4.7 0 0 1 9.5 1.5C21.5 12 19 15.5 12 20.5Z"></path></svg>
+    <svg class="icon" data-icon="goal" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 1.5l8.5 10.5L12 22.5 3.5 12ZM12 8l3 4-3 4-3-4Z"></path></svg>
+    <svg class="icon" data-icon="sound" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 14v-4M8 17V7M12 20V4M16 16V8M20 13.5v-3"></path></svg>
+  </div>
 </body>
 </html>

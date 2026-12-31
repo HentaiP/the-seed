@@ -401,7 +401,7 @@ class PlayCase(unittest.TestCase):
                     continue
                 if line == "":
                     if current:
-                        event = {"id": int(current["id"]), "event": current["event"],
+                        event = {"id": int(current["id"]) if "id" in current else None, "event": current["event"],
                                  "data": json.loads(current["data"])}
                         out.append(event)
                         if on_event is not None:
@@ -495,9 +495,9 @@ class SignInTests(PlayCase):
         status, _, _, body = client.call("GET", "/play/v1/session")
         self.assertEqual(status, 200)
         self.assertTrue(body["session"]["csrf"])
-        self.assertEqual(set(body["session"]), {"player_id", "display_name", "csrf", "view", "has_character", "limits",
+        self.assertEqual(set(body["session"]), {"player_id", "display_name", "csrf", "view", "character_generation", "has_character", "limits",
                                                  "support", "accepts"})
-        self.assertEqual(body["session"]["accepts"], ["turn_zone", "consent_version"])
+        self.assertEqual(body["session"]["accepts"], ["turn_zone", "consent_version", "travel_from"])
         self.assertEqual((body["session"]["display_name"], body["session"]["has_character"],
                           body["session"]["limits"]), ("阿石", False, None))
         self.assertEqual(body["session"]["support"], {"available": False, "display_name": "客服"})
@@ -619,10 +619,10 @@ class SignInTests(PlayCase):
         self.clock[0] += DAY + 1
         self.assert_error(client.call("GET", "/play/v1/session"), 401, "unauthenticated")
         other = self.login("1002")
-        for _ in range(8):                                     # used every day, yet seven days is the most
-            self.clock[0] += DAY - 100
-            if self.clock[0] - T0 < 7 * DAY + DAY:
-                other.call("GET", "/play/v1/session")
+        for _ in range(7):                                     # used every day, yet seven days is the most
+            self.clock[0] += DAY - 1
+            self.assertEqual(other.call("GET", "/play/v1/session")[0], 200)
+        self.clock[0] += 7                                     # exactly seven days after the second login
         self.assert_error(other.call("GET", "/play/v1/session"), 401, "unauthenticated")
 
     def test_a_player_removed_from_the_guild_finishes_the_turn_in_progress_and_is_refused_afterwards(self):
@@ -999,7 +999,7 @@ class TurnTests(PlayCase):
         release.set()
         thread.join(20)
         _, _, events = box["result"]
-        self.assertEqual(events[0], {"id": 999, "event": "queued", "data": {"position": 1}})     # 1000 - position
+        self.assertEqual(events[0], {"id": 1, "event": "queued", "data": {"position": 1}})
         self.assertIn(("started", "committed"), seen)              # B started once A had committed
         self.assertEqual([e["event"] for e in events if e["event"] != "narration"],
                          ["queued", "started", "committed"])

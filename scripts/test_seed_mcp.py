@@ -397,6 +397,18 @@ class ServerTestCase(unittest.TestCase):
 
 
 class TestHelpers(unittest.TestCase):
+    def test_zone_text_escapes_each_field_only_for_display(self):
+        summary = {"ok": True, "zone_id": "城\n門", "npcs": ["a\u001b[31m"], "quests": ["q\u202e"],
+                   "flags": ["f\r"], "warnings": ["x\u2028y"]}
+        before = json.dumps(summary)
+        self.assertEqual(TOOLS.zone_text("區\u202d", summary).splitlines(), [
+            r"✓ 區\u202d：通過驗證（zone_id 城\n門）", r"- NPC 1：a\x1b[31m", r"- 任務 1：q\u202e",
+            r"- 旗標 1：f\r", r"- 警告：x\u2028y"])
+        self.assertEqual(json.dumps(summary), before)
+        failure = {"ok": False, "errors": ["bad\nfile\u202e"]}
+        self.assertEqual(TOOLS.zone_text("區\n名", failure).splitlines(),
+                         [r"✗ 區\n名：1 個錯誤", r"- bad\nfile\u202e"])
+
     def test_clip_text_keeps_short_text(self):
         text, truncated = M.clip_text("hello")
         self.assertEqual(text, "hello")
@@ -3843,6 +3855,7 @@ class TestSignalsMidCall(unittest.TestCase):
                 self.marker.unlink(missing_ok=True)
                 launch = [sys.executable, "-c", HOLD_AT, str(HERE), str(self.root), str(self.marker), target, str(passed)]
                 server = Server(self.root, env={"TMPDIR": str(self.spool)}, launch=launch)
+                self.addCleanup(server.close)
                 server.send({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": request})
                 self.wait_for(self.marker.exists, "the call to reach the point where it is held")
                 self.assertTrue(any(self.spool.glob(scratch_has)), "the scratch directory had nothing in it yet")
@@ -4779,6 +4792,7 @@ class TestStdoutAssertion(unittest.TestCase):
         tmp = Path(tempfile.mkdtemp(prefix="seed-mcp-harness-"))
         self.addCleanup(shutil.rmtree, tmp, True)
         server = Server(tmp, handshake=False)
+        self.addCleanup(server.close)
         server.send_raw(b'[{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc":"2.0","method":"x"},7,'
                         b'{"jsonrpc":"2.0","id":true,"method":"ping"},{"id":4,"result":{}}]\n')
         server.read()

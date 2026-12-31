@@ -24,6 +24,8 @@ from theseed.llm import DECODE_ERRORS, TRANSPORT_ERRORS, judged
 from .play import SUPPORT_REPLY_MAX, SupportUnavailable, segments
 from .play_outside import OthersMayChange, way_in
 
+MESSAGES_MAX_BYTES = 128 * 1024
+HISTORY_ITEM_MAX_BYTES = 16 * 1024
 PERSONA_MAX_BYTES = 64 * 1024
 REPLY_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["reply"],
                 "properties": {"reply": {"type": "string"}}}
@@ -111,40 +113,80 @@ class ModelSupport:
         self.model, self.persona, self.attempts = model, persona, attempts
         #: called as soon as the model answered, of use or not (the service sets it): a later call may outlast the message
         self.heard = lambda: None
+        #: each request goes through it (the service sets it, one for all messages): it says when one may go out, and only then calls
+        #: what it is given, which gives the request to make
+        self.paced = lambda prepare: prepare()()
 
     def messages(self, identity: dict, text: str, context) -> list[dict]:
+        def dump(value):
+            return json.dumps(value, ensure_ascii=False)
+
+        def size(value):
+            return len(dump(value).encode("utf-8"))
+
         facts = {"玩家": {"角色名": identity.get("character_name"), "語言": identity.get("locale")},
-                 "狀態": context.me, "世界": context.world, "公告": list(context.announcements),
-                 "最近的回合": list(context.turns)}
-        out = [{"role": "system", "content": self.persona + "\n\n" + RULES},
-               {"role": "user", "content": "玩家資料：\n" + json.dumps(facts, ensure_ascii=False)}]
-        for earlier in context.conversation:
-            if earlier.get("text") and earlier.get("reply"):
-                out.append({"role": "user", "content": earlier["text"]})
-                out.append({"role": "assistant", "content": json.dumps({"reply": earlier["reply"]},
-                                                                       ensure_ascii=False)})
-        out.append({"role": "user", "content": text})
-        return out
+                 "狀態": context.me, "世界": context.world, "公告": [], "最近的回合": []}
+        system = {"role": "system", "content": self.persona + "\n\n" + RULES}
+        question = {"role": "user", "content": text}
+
+        def data():
+            return {"role": "user", "content": "玩家資料：\n" + dump(facts)}
+
+        remaining = MESSAGES_MAX_BYTES - size([system, data(), question])
+        if remaining < 0:
+            raise SupportUnavailable("support input too large")
+        history = []
+        for earlier in reversed(context.conversation):
+            if not earlier.get("text") or not earlier.get("reply"):
+                continue
+            pair = [{"role": "user", "content": earlier["text"]},
+                    {"role": "assistant", "content": dump({"reply": earlier["reply"]})}]
+            cost = size(pair)  # the two brackets cost as much as the extra ", "
+            if cost > min(remaining, HISTORY_ITEM_MAX_BYTES):
+                break
+            remaining -= cost
+            history[:0] = pair
+        for key, items in (("公告", context.announcements), ("最近的回合", context.turns)):
+            for item in reversed(items):
+                cost = size(dump(item)) - 2 + (2 if facts[key] else 0)  # JSON within a message
+                if cost > HISTORY_ITEM_MAX_BYTES:
+                    continue
+                if cost > remaining:
+                    break
+                remaining -= cost
+                facts[key].insert(0, item)
+        return [system, data(), *history, question]
 
     def answer(self, identity: dict, text: str, context) -> list[str]:
         """The reply, or SupportUnavailable, which says whether the model answered at all (`answered`): an answer that is
         not what was asked for, or is no JSON, cost a call and was no outage's."""
-        messages, answered = self.messages(identity, text, context), False
-        for _ in range(self.attempts):
-            found, trouble = None, None
-            with judged() as verdict:             # (JSON without a reply in it is a call nothing came of)
-                try:
+        answered = False
+
+        def prepare():
+            """The request, of what is so right before it goes out (`SupportContext.fresh`)."""
+            now = (identity, context) if context is None or context.fresh is None else context.fresh()
+            if now is None:
+                raise SupportUnavailable("the message is over")
+            messages = self.messages(now[0], text, now[1])
+
+            def request():
+                with judged() as verdict:  # count a refusal before pacing the next request
                     found = self.model.chat_json(messages, REPLY_SCHEMA, "support_reply")
-                except Exception as failure:      # noqa: BLE001 - the transport's failure: the message fails
-                    trouble = failure
-                reply = found.get("reply") if isinstance(found, dict) else None
-                verdict.failed = not isinstance(reply, str) or not reply.strip()
-            # only now that the call is told is the service, whose lock a stop may hold as it writes what calls used
-            if trouble is None or isinstance(trouble, DECODE_ERRORS) and not isinstance(trouble, TRANSPORT_ERRORS):
-                answered = True
-                self.heard()
-            if trouble is not None:
-                raise SupportUnavailable(type(trouble).__name__, answered=answered)
-            if not verdict.failed:
-                return segments(reply.strip()[:SUPPORT_REPLY_MAX])
+                    reply = found.get("reply") if isinstance(found, dict) else None
+                    verdict.failed = not isinstance(reply, str) or not reply.strip()
+                    return None if verdict.failed else reply.strip()
+            return request
+
+        for _ in range(self.attempts):
+            try:
+                reply = self.paced(prepare)
+            except Exception as failure:      # noqa: BLE001 - the transport's failure: the message fails
+                if isinstance(failure, DECODE_ERRORS) and not isinstance(failure, TRANSPORT_ERRORS):
+                    answered = True
+                    self.heard()
+                raise SupportUnavailable(type(failure).__name__, answered=answered) from None
+            answered = True
+            self.heard()
+            if reply:
+                return segments(reply[:SUPPORT_REPLY_MAX])
         raise SupportUnavailable("no reply", answered=answered)

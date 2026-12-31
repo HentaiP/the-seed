@@ -416,6 +416,20 @@ class OutputThenRecordTests(CommandLineSetup):
     """N2: import prints the character first and records it only once printed; if printing fails, nothing is recorded
     and the same packet imports later. N3: whatever fails is one line and exit 3."""
 
+    def test_a_release_that_cannot_print_reports_what_changed(self):
+        packet = json.loads(self.packet.read_text(encoding="utf-8"))
+        output = FailingOutput(OSError(errno.ENOSPC, "No space left on device"))
+        code, err = seed_with(output, "nexus", "release", packet["avatar_id"], "--ledger", str(self.ledger),
+                              "--deployment", "mw-main")
+        self.assert_one_line_exit_3(code, err)
+        self.assertIn(packet["packet_id"], err)
+        self.assertIn("snapshot", err)
+        self.assertIn("cannot be restored", err)
+        self.assertIn(f"valid until {packet['expires_at']}", err)
+        code, out, err = seed("nexus", "status", packet["avatar_id"], "--ledger", str(self.ledger))
+        self.assertEqual(code, 0, err)
+        self.assertFalse(json.loads(out)["away"])
+
     def test_a_closed_output_records_nothing_and_the_packet_imports_again(self):
         code, err = seed_with(FailingOutput(BrokenPipeError(errno.EPIPE, "Broken pipe")), *self.import_argv())
         self.assert_one_line_exit_3(code, err)

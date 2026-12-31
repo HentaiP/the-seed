@@ -7,6 +7,8 @@ Routes:
     GET    /mcp        405: this server opens no event stream
     GET    /health     200 "ok" when the pack root audits cleanly (strict), else 503 "fail"; nothing else is said but the
                        answer's Age (seconds since that audit) when there is one
+    GET    /health/services   (with the token) how the services the players' turns ask went lately, in numbers: 503 while one is failing.
+                       Apart from /health, which says whether this server is well: a restart puts no service of others right
     /play, /assets     501: reserved for APIs that are still open RFCs; with `play.enabled`, /play is the play API of
                        RFC-0004 (`theseed_server.play_http`: /play/v1/*, its own cookie sessions, never the token)
 
@@ -87,6 +89,7 @@ MCP_PATH = "/mcp"
 #: there as no Origin (each is judged by its state, the state's cookie binding and PKCE); nowhere else
 SIGN_IN_PATHS = ("/play/v1/auth/login", "/play/v1/auth/callback")
 HEALTH_PATH = "/health"
+SERVICES_PATH = "/health/services"        # how the services the players' turns ask went lately: for whoever runs the server, with the token
 RESERVED = {"/play": "the play API (sessions, turns, cancelling) is an open RFC; see rfcs/",
             "/assets": "the asset catalogue and its sources are an open RFC; see rfcs/"}
 STOP_SIGNALS = ("SIGTERM", "SIGINT", "SIGHUP", "SIGBREAK")
@@ -94,7 +97,7 @@ LENGTH_RE = re.compile(r"\A[0-9]{1,15}\Z")         # a Content-Length: ASCII dig
 MAX_HEADER_BYTES = 64 * 1024        # a request's header block in all: every line after the request line, its empty one too
 FIELD_NAME_RE = re.compile(r"\A[!#$%&'*+.^_`|~0-9A-Za-z-]+\Z")     # a header's name: an RFC 9110 token
 FIELD_VALUE_RE = re.compile(r"\A[\t\x20-\x7e\x80-\xff]*\Z")         # its value: no CR, LF or other control character
-BODYLESS = {(HEALTH_PATH, "GET"), (HEALTH_PATH, "HEAD"), (MCP_PATH, "DELETE")}     # served without reading a body
+BODYLESS = {(HEALTH_PATH, "GET"), (HEALTH_PATH, "HEAD"), (SERVICES_PATH, "GET"), (SERVICES_PATH, "HEAD"), (MCP_PATH, "DELETE")}     # served without reading a body
 TEXT = "text/plain; charset=utf-8"
 JSON = "application/json"
 
@@ -231,6 +234,8 @@ class App:
             del self.sessions[sid]
 
     def close(self) -> None:
+        if self.play_routes is not None:
+            self.play_routes.close()
         if self.play is not None:
             self.play.close()
         self.work.shutdown(wait=True)
@@ -293,7 +298,7 @@ class App:
 def accepts_json(value: str | None) -> bool:
     """Whether an Accept header allows an application/json answer (no header allows anything)."""
     from .play_http import accepts
-    return accepts(value, "application/json")
+    return accepts(value, JSON, match_charset=False)        # MCP declares no charset
 
 
 class DeadlineReader:
@@ -346,6 +351,12 @@ class DeadlineReader:
         del self.buffer[:take]
         return out
 
+    def taken(self) -> bytes:
+        """What came after the request that was read, for whoever goes on reading the connection in its place."""
+        out = bytes(self.buffer)
+        self.buffer.clear()
+        return out
+
     def close(self) -> None:
         self.buffer.clear()
 
@@ -368,11 +379,9 @@ def header_line_problem(line: bytes) -> str | None:
     a token name, a colon, and a value of tab and visible bytes, not folded into another line."""
     if not line:
         return "the header block ends at the end of the file, without its empty line"
-    if not line.endswith(b"\n"):
-        return "a header line does not end with a line feed"
-    line = line[:-1]
-    if line.endswith(b"\r"):
-        line = line[:-1]
+    if not line.endswith(b"\r\n"):
+        return "a header line does not end with CRLF"
+    line = line[:-2]
     if b"\r" in line:
         return "a header line holds a carriage return"
     if not line:
@@ -395,10 +404,13 @@ class HeaderLines:
     each line and however few they are. The lines read are the lines the parser would have read: one too long for it
     is left to it to refuse."""
 
-    def __init__(self, stream, limit: int = MAX_HEADER_BYTES):
+    def __init__(self, stream, request_line: bytes, limit: int = MAX_HEADER_BYTES):
+        self.bad_request_line = not request_line.endswith(b"\r\n") or b"\r" in request_line[:-2]
         self.stream, self.limit, self.left = stream, limit, limit
 
     def readline(self, limit: int = -1) -> bytes:
+        if self.bad_request_line:
+            raise HeaderLineError("the request line must end with CRLF and contain no other carriage return")
         room = self.left + 1                 # one byte more than is left: a line that takes it goes past the cap
         line = self.stream.readline(room if limit < 0 else min(limit, room))
         self.left -= len(line)
@@ -515,7 +527,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         nothing that frames it: refused as well. Expect: 100-continue is only noted here (`handle_expect_100`); the
         route answers it when it reads the body (`read_body`)."""
         self.expects_continue = False
-        lines = HeaderLines(self.rfile)
+        lines = HeaderLines(self.rfile, self.raw_requestline)
         self.rfile = lines
         try:
             if not super().parse_request():
@@ -551,7 +563,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         """The route a request was for, as the log names it: one of the server's own, never the request target as sent
         (a query string or a path can carry a token someone put there by mistake)."""
         path = (getattr(self, "path", "") or "").split("?", 1)[0]
-        if path in (MCP_PATH, HEALTH_PATH):
+        if path in (MCP_PATH, HEALTH_PATH, SERVICES_PATH):
             return path
         for prefix in RESERVED:
             if path == prefix or path.startswith(prefix + "/"):
@@ -596,7 +608,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.close_connection = True
             self.send_header("Connection", "close")
         self.end_headers()
-        if body and not head:
+        if body and not head and self.command != "HEAD":
             self.wfile.write(body)
 
     def rpc_reply(self, code: int, payload, *, omit_null_id: bool = False, headers: dict | None = None) -> None:
@@ -675,6 +687,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.delete_session()
             return self.reply(405, b"405 method not allowed: POST JSON-RPC here (this server opens no event stream)\n",
                               headers={"Allow": "POST, DELETE"})
+        if path == SERVICES_PATH:
+            if method not in ("GET", "HEAD"):
+                return self.reply(405, b"405 method not allowed\n", headers={"Allow": "GET, HEAD"})
+            services = self.app.play.services() if self.app.play is not None else {}
+            failing = any(one is not None and one["failing"] for one in services.values())
+            return self.reply(503 if failing else 200, json.dumps(services).encode() + b"\n", content_type=JSON, head=method == "HEAD")
         for prefix, note in RESERVED.items():
             if path == prefix or path.startswith(prefix + "/"):
                 return self.reply(501, f"501 not implemented: {note}\n".encode())
@@ -752,6 +770,7 @@ class Server(http.server.ThreadingHTTPServer):
     """A threading HTTP server that holds at most `max_connections` connections (more are closed at once)."""
 
     daemon_threads = True
+    request_queue_size = 128                    # who comes at the same moment (everybody, after a restart) waits a little: with 5 some are cut off
 
     def __init__(self, app: App):
         self.app = app
@@ -812,6 +831,11 @@ def open_play(settings: Settings, app: App, play: dict | None = None):
                 raise ValueError("the models file is not UTF-8") from None
         else:
             models = None
+        if settings.play.check_flags:
+            from theseed.llm import is_configured
+            if getattr(models, "decision", None) is None or not is_configured(models.decision):
+                raise ValueError("play.check_flags asks the decision model of the models file, which has none: no flag would ever be "
+                                 "established")
         if "support" in given:
             support = given["support"]
         else:
@@ -826,12 +850,17 @@ def open_play(settings: Settings, app: App, play: dict | None = None):
                     support = ModelSupport(text_model, persona)
                 else:
                     app.log("support is not offered: play.support.persona_file is given but no text model is")
-        service = PlayService(settings, data, discord=discord, models=models, support=support,
+        scenes = {}
+        if settings.play.scenes_file is not None:
+            from .play_scenes import load_scenes
+            scenes = load_scenes(settings.play.scenes_file)
+        service = PlayService(settings, data, discord=discord, models=models, support=support, scenes=scenes,
                               now=given.get("now", time.time), background=given.get("background", True), log=app.log)
     except BaseException:
         data.close()
         raise
-    app.play, app.play_routes = service, PlayRoutes(service)
+    app.play = service
+    app.play_routes = PlayRoutes(service)
     return service
 
 
@@ -849,11 +878,15 @@ def start(settings: Settings, log=None, *, play: dict | None = None) -> tuple[Se
             open_play(settings, app, play)
         server = Server(app)
     except BaseException:
+        if app is not None and app.play_routes is not None:
+            app.play_routes.close()
         if app is not None and app.play is not None:
             app.play.close()
         tools.close()
         raise
     host, port = server.server_address[:2]
+    if ":" in host:
+        host = f"[{host}]"
     app.log(f"{'made a new token' if made else 'using the token'} in <data>/{tokens.TOKEN_FILE} "
             f"(fingerprint {tokens.fingerprint(token)})")
     app.log(f"serving MCP at http://{host}:{port}{MCP_PATH} for the pack root {settings.root}")
@@ -879,6 +912,8 @@ def restore_only(settings: Settings, log=None, *, play: dict | None = None) -> N
         given["background"] = False               # no periodic work: nothing is asked of anybody, no command is taken
         open_play(replace(settings, restore_only=True), app, given)
     except BaseException:
+        if app is not None and app.play_routes is not None:
+            app.play_routes.close()
         if app is not None and app.play is not None:
             app.play.close()
         tools.close()

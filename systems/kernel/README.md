@@ -26,13 +26,12 @@
 
 ## 3. 世界包配置範例
 
-在你的 World-Pack 根目錄 `world-pack.yaml` 中即可直接調整內核行為：
+上述內核服務是設計規格，不是 `world-pack.yaml` 的設定開關。驗證器不接受根鍵 `kernel`。
+例如，無魔法世界應在 [`world-pack.yaml`](../../templates/world-pack.yaml) 的 `ruleset` 下設定 `magic_system`，保留其他既有欄位：
 
 ```yaml
-kernel:
-  anti_farm_fatigue: true
-  dynamic_economy: true
-  safe_zone_pvp_block: true
-  sensory_pain_cap: 0.0
-  emergency_logout_always_available: true
+ruleset:
+  magic_system: none
 ```
+
+可用欄位見[世界包格式](../../kernel/skills/the-seed-kernel/references/world-pack-format.md)。

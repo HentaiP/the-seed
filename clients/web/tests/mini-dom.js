@@ -26,6 +26,7 @@ class Target {
     return !event.defaultPrevented;
   }
   #tell(event, capture = null) {
+    event.currentTarget = this;
     for (const e of this.#on.get(event.type) ?? []) {
       if (capture !== null && e.capture !== capture) continue;
       if (e.once) this.removeEventListener(event.type, e.fn);
@@ -63,6 +64,7 @@ class Element extends Target {
   get hidden() { return this.attributes.has('hidden'); } set hidden(v) { if (v) this.attributes.set('hidden', ''); else this.attributes.delete('hidden'); }
   getAttribute(k) { return this.attributes.get(k) ?? null; }
   setAttribute(k, v) { this.attributes.set(k, String(v)); if (k === 'value') this.value = String(v); }
+  removeAttribute(k) { this.attributes.delete(k); }
   get children() { return this.childNodes.filter((n) => n instanceof Element); }
   get childElementCount() { return this.children.length; }
   get firstElementChild() { return this.children[0] ?? null; }

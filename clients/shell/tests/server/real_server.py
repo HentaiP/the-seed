@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """clients/bridge3d/dev/scripted_server.py (a real seed-server, a scripted model, a pretend Discord) for the tests beside
-this file, with three things more: the model takes SLOW seconds over an action that has 「#很慢」; it begins one that has
+this file, with four things more: the model takes SLOW seconds over an action that has 「#很慢」; it begins one that has
 「#停住」 only once a line comes on the standard input, one for each; and a turn whose action has 「#更正」 is told voided first
-and turns out to be committed, as when the server could not read back what it had written (RFC-0004 §2.5). Same arguments."""
+and turns out to be committed, as when the server could not read back what it had written (RFC-0004 §2.5); and an action that has
+「#在哪」 is answered with what the model was told of where the people of the scene are (§2.19). Same arguments."""
 
 import sys
 import threading
@@ -40,7 +41,13 @@ class SlowModel(scripted_server.ScriptedModel):
             time.sleep(SLOW)
         if found and "#停住" in found[-1][1] and name == "turn_plan":
             GO_ON.acquire(timeout=60)
-        return super().chat_json(messages, schema, name, temperature)
+        answer = super().chat_json(messages, schema, name, temperature)
+        if found and "#在哪" in found[-1][1] and name != "turn_plan":
+            from theseed.core.sections import SEC_STAGED
+            at = last.find(SEC_STAGED)
+            told = last[at + len(SEC_STAGED):].strip().splitlines()[0] if at >= 0 else "沒有人說"
+            answer["narration"] = f"模型讀到的位置：{''.join(c for c in told if c not in '[]{}').replace(chr(34), '')}。"
+        return answer
 
 
 def go_on() -> None:

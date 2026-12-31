@@ -9,7 +9,7 @@ import { playApi, settle } from '../../web/tests/play-api.js';
 import { startShell } from '../src/shell.js';
 import { restoreGlobals, setGlobal, useGlobals } from './globals.js';
 
-export const read = (path) => readFileSync(fileURLToPath(new URL(path, import.meta.url)), 'utf8');
+export const read = (path) => readFileSync(fileURLToPath(new URL(path, import.meta.url)), 'utf8').replaceAll('\r\n', '\n');
 export const [HTML, KIT] = [read('../index.html'), read('../kit/scene-port.js')];
 export const SHELL = 'http://127.0.0.1:8790';
 export const SCENES = 'http://localhost:8792';
@@ -24,9 +24,9 @@ afterEach(() => { for (const p of pages.splice(0)) { p.shell.dispose(); for (con
 export const pass = async (n = 60) => { for (let i = 0; i < 6; i += 1) { await settle(n / 6); await new Promise((r) => { const c = new MessageChannel(); c.port1.onmessage = () => { c.port1.close(); r(); }; c.port2.postMessage(1); }); } };
 
 /** The page, `who` signed in, with the scene's page in its frame (`kit`). Waits of the page itself end at once unless `slow`. */
-export async function open({ api = playApi({ ids: true }), who = 'p_a', scenes = list(), page = PAGE, kit = true, frame = {}, player = {}, talk = {}, tab = null, unread = false, real = false, slow = false, touch = false, supports = {},
-  popup = true, npcs = ['guard', 'smith', 'extra'], ...more } = {}) {
-  const p = { ...miniPage(HTML, page), api, slow, real, supports, npcs, toScene: [], ports: [], focus: true, spoken: [], told: [], raw: [], windows: [], went: [], load, door, clock: { now: () => performance.now() } };
+export async function open({ api = playApi({ ids: true }), who = 'p_a', scenes = list(), page = PAGE, kit = true, frame = {}, player = {}, talk = {}, tab = null, local = null, unread = false, real = false, slow = false, touch = false, supports = {},
+  popup = true, npcs = ['guard', 'smith', 'extra'], dark = null, ...more } = {}) {
+  const p = { ...miniPage(HTML, page), api, slow, real, supports, npcs, dark, toScene: [], ports: [], focus: true, spoken: [], told: [], raw: [], windows: [], went: [], srcs: [], load, door, clock: { now: () => performance.now() } };
   const { document, window } = p;
   if (who) api.signIn(who);
   useGlobals(p, { document, window, location: window.location, fetch: api.fetch });
@@ -42,6 +42,8 @@ export async function open({ api = playApi({ ids: true }), who = 'p_a', scenes =
     if (tag === 'iframe') {
       p.iframe = el;
       el.focused = 0;
+      const set = el.setAttribute.bind(el);
+      el.setAttribute = (name, value) => { if (name === 'src') p.srcs.push(value); set(name, value); };
       const focus = el.focus.bind(el);
       el.focus = () => { el.focused += 1; focus(); };
       el.contentWindow = { postMessage(data, origin, ports = []) { p.toScene.push({ data, origin }); p.deliver?.({ data: structuredClone(data), origin: SHELL, source: p.parent, ports }); } };
@@ -51,6 +53,7 @@ export async function open({ api = playApi({ ids: true }), who = 'p_a', scenes =
   /** The window around, as the scene has it: it can be posted to, and nothing else. */
   p.parent = { postMessage(data, origin) { if (origin === SHELL) p.fromWindow(structuredClone(data)); } };
   p.fromWindow = (data, { origin = 'null', source = p.iframe.contentWindow, ports = [] } = {}) => window.dispatchEvent({ type: 'message', data, origin, source, ports });
+  if (local) window.localStorage = local;                       // what this browser keeps
   if (tab) window.sessionStorage = tab;                         // the same tab as a page before
   // Every word at the top, also those gone by now; the page puts a copy of the element in its place for each person at it
   const heard = (bar) => {
@@ -63,12 +66,13 @@ export async function open({ api = playApi({ ids: true }), who = 'p_a', scenes =
   p.channel = { close() {} };
   const signIn = { go: (to) => p.went.push(to), channel: () => p.channel,
     open: (...a) => { if (!popup) return null; const w = { opener: 'the page', location: { href: '' }, args: a, focus() {} }; w.top = w; p.windows.push(w); return w; } };
-  p.shell = startShell(scenes, { page, unread, freshMs: 0, leaveMs: 0, touch: () => touch, signIn, frame: { slowMs: 9999, lostMs: 9998, ...frame }, player, talk: { letterMs: 0, fits: () => true, ...talk },
-    speech: { enabled: true, say: (text, voice) => p.spoken.push([text, voice.tone]), stop() { p.spoken.push(null); }, toggle() {} }, ...more });
+  p.shell = startShell(scenes, { page, unread, freshMs: 0, leaveMs: 0, leftMs: 0, touch: () => (typeof touch === 'function' ? touch() : touch), signIn, frame: { slowMs: 9999, lostMs: 9998, ...frame }, player, talk: { letterMs: 0, fits: () => true, ...talk },
+    speech: { enabled: true, say(text, voice, done) { p.spoken.push([text, voice.tone]); p.spoke?.(); if (p.slowly) p.spoke = done; else done(); }, stop() { p.spoken.push(null); p.spoke?.(); p.spoke = null; }, toggle() {} }, ...more });
   pages.push(p);
   p.$ = (id) => document.getElementById(id);
-  p.press = (where, text) => { const b = p.$(where).querySelectorAll('button').find((x) => x.textContent === text); if (!b) throw new Error(`no ${text} in ${where}: ${p.$(where).textContent}`); b.click(); return pass(); };
-  if (kit && p.iframe) p.load();
+  p.press = (where, text) => { const b = p.$(where).querySelectorAll('button').find((x) => x.textContent === text || (x.querySelector('small') && x.textContent.startsWith(text))); if (!b) throw new Error(`no ${text} in ${where}: ${p.$(where).textContent}`); b.click(); return pass(); };
+  if (kit && p.iframe && !p.srcs.length) await pass(120);       // (it waits for who is here)
+  if (kit && p.srcs.length) p.load();
   await pass(120);
   return p;
 }
@@ -82,13 +86,14 @@ async function door() {
 function load() {
   const p = this;
   const on = {};
-  const w = { parent: this.parent, addEventListener: (type, fn) => { (on[type] ??= []).push(fn); } };
+  const w = { innerWidth: 1280, innerHeight: 720, parent: this.parent, addEventListener: (type, fn) => { (on[type] ??= []).push(fn); } };
   p.said = [];
   const log = (name) => (...a) => p.said.push([name, ...a.map((x) => (x && typeof x === 'object' && !Array.isArray(x) ? { ...x } : x))]);
-  const context = vm.createContext({ window: w, location: { search: new URL(p.iframe.getAttribute('src')).search }, URL, URLSearchParams, performance: p.clock, document: { exitPointerLock: log('unlock') }, log });
+  const context = vm.createContext({ window: w, location: { search: new URL(p.iframe.getAttribute('src')).search }, URL, URLSearchParams, performance: p.clock, document: { exitPointerLock: log('unlock') }, dark: (on) => p.dark?.(on), log });
   p.on = (type, e = {}) => (on[type] ?? []).forEach((fn) => fn(e));
   p.deliver = (e) => { if (e.ports[0]) p.ports.push(e.ports[0]); setImmediate(() => { p.on('message', e); e.ports[0]?.addEventListener('message', (m) => p.raw.push(structuredClone(m.data))); }); };      // raw: as it came, not as the kit reads it
-  vm.runInContext(`${KIT.replace('export function', 'function')}; globalThis.link = connectShell({ npcs: ${JSON.stringify(p.npcs)}, progress: ${Boolean(p.supports.progress)}, acts: ${p.supports.acts !== false},
+  vm.runInContext(`${KIT.replace('export function', 'function')}; globalThis.link = connectShell({ npcs: ${JSON.stringify(p.npcs)}, progress: ${Boolean(p.supports.progress)}, acts: ${p.supports.acts !== false}, steps: ${Boolean(p.supports.steps)}, areas: ${Boolean(p.supports.areas)}, thumbs: ${Boolean(p.supports.thumbs)}, hails: ${Boolean(p.supports.hails)}, onGuide: ${p.supports.guide ? "log('guide')" : 'null'}, onInput: ${p.supports.input ? "log('input')" : 'null'}, onAudio: ${p.supports.audio ? "log('audio')" : 'null'}, onHud: ${p.supports.hud ? "log('hud')" : 'null'}, onHunts: ${p.supports.hunts ? "log('hunts')" : 'null'}, onPeople: ${p.supports.people ? "log('people')" : 'null'}, onWave: ${p.supports.wave ? "log('wave')" : 'null'}, onSit: ${p.supports.sit ? "log('sit')" : 'null'}, onPoint: ${p.supports.point ? "log('point')" : 'null'}, onLoop: ${p.supports.loop ? "log('loop')" : 'null'}, onDrunk: log('drunk'), onDark: dark,
+    onSettings: ${p.supports.settings ? "log('settings')" : 'null'}, onSettingsMenu: log('settingsMenu'),
     onOpen: ${p.supports.open === false ? 'null' : "log('open')"}, onThinking: log('thinking'), onSpeaking: log('speaking'), onTalk: log('talk'), onPresent: (n) => log('present')(n.join()), onTime: log('time'), onPause: log('pause') })`, context);
   p.link = context.link;
   p.sceneSaid = (name) => p.said.filter(([n]) => n === name).map(([, ...a]) => a);

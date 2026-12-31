@@ -48,13 +48,18 @@ test('the policies written in the README are those of the development server and
   const serve = readFileSync(join(root, '../bridge3d/dev/serve.py'), 'utf8');
   const said = (name) => [...serve.match(new RegExp(`${name} = \\(([\\s\\S]*?)\\)\\n`))[1].matchAll(/"([^"]*)"/g)].map((m) => m[1]).join('');
   const readme = read('README.md');
-  assert.ok(readme.includes(said('SCENE_CSP')));
+  assert.ok(readme.includes(said('SCENE_CSP').replace("connect-src 'self'", "connect-src 'self' https://〈場景站〉/…/")));
   assert.ok(readme.includes(said('SHELL_CSP').replace('{scenes}', 'https://〈場景站〉/〈版本〉/')));
+});
+
+test('nothing in it that a phone of 2022 cannot even read: one such mark, and none of the page is there', () => {
+  // A look behind in a pattern is an error of the whole file before Safari 16.4 (March 2023)
+  for (const dir of ['src', 'kit', '../bridge3d/src', '../web/src']) for (const f of readdirSync(join(root, dir))) if (f.endsWith('.js')) assert.doesNotMatch(read(`${dir}/${f}`), /\(\?<[=!]/, `${dir}/${f}`);
 });
 
 test('no world, floor or model names, no private hosts or paths', () => {
   const names = ['SA' + 'O', 'Ain' + 'crad', 'floor' + '-0', '/ho' + 'me/', 'clau' + 'de', 'gp' + 't-', 'gem' + 'ini'];
-  for (const f of [...src, ...list('kit'), ...list('tests'), ...list('tests/server'), ...list('tools'), ...list('dev/hostile'), 'README.md', 'index.html', 'signed-in.html', 'shell.css', 'fonts.css', 'scenes.example.json']) {
+  for (const f of [...src, ...list('kit'), ...list('tests'), ...list('tests/server'), ...list('tools'), ...list('dev/hostile'), 'README.md', 'index.html', 'signed-in.html', 'shell.css', 'window.css', 'fonts.css', 'scenes.example.json']) {
     for (const n of names) assert.ok(!read(f).toLowerCase().includes(n.toLowerCase()), `${f}: ${n}`);
   }
 });

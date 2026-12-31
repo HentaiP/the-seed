@@ -115,6 +115,7 @@ from theseed.core.ids import NAME_RE
 from theseed.core.text import json_nesting_exceeds
 from theseed.fs.saves import TEMP_PREFIX, SaveRoot
 
+from .ahead import EMBED_BATCH, LONGEST, TurnVectors, Wanted
 from .consolidation import (NOT_USED, Plan, cited, dependents, log_entry, merged_core, model_core, outside,
                             plan_consolidation, plan_rewind, reset_entry, shown_core, without_events)
 from .events import (AUDIENCE_RE, ConsolidationReport, MemoryConflict, MemoryEvent, MemoryRuleError, RecallBudgetSpent,
@@ -143,11 +144,11 @@ MAX_CHANGE_HEAD = 4096           # the first line of a change: which files it is
 MAX_CHANGE_BYTES = 2 * MAX_LEDGER_BYTES + MAX_CORE_BYTES + MAX_LOG_BYTES + MAX_CHANGE_HEAD       # one change of all the files
 LOG_TRIMMED = "（更早的整理紀錄已截去）\n\n"
 MAX_ENTRY_BYTES = MAX_LOG_BYTES - len(LOG_TRIMMED.encode("utf-8"))   # one entry: what a trimmed log always has room for
-EMBED_BATCH = 64
 MAX_QUERY_TOKENS = 200
 MAX_VECTOR_EVENTS = 256          # events of one recall compared by vector: the best by keyword, then the newest
 MAX_VECTOR_CELLS = 1 << 20       # numbers of vectors an NPC holds (8 MiB): fewer events are compared when they are long
-MAX_VECTOR_DIMENSIONS = 16_384   # numbers of one vector
+MAX_HELD_CELLS = 16 * MAX_VECTOR_CELLS     # ... and all of a store's NPCs together (128 MiB): those not recalled longest go first
+MAX_VECTOR_DIMENSIONS = LONGEST    # numbers of one vector
 MAX_MEMORY_ENTRIES = 4096        # entries of one directory of memory/ that are listed
 MAX_RETURN_ENTRIES = 4 * MAX_MEMORY_ENTRIES     # entries one return to a save lists in all (`_places`)
 COUNTER = "next_id"
@@ -819,27 +820,9 @@ class _StoreLogic:
         the world and of that player; without one what is no audience's, and no group), and every bound of the second lane is one recall's, both groups together.
         `prepared` (`prepare_consolidation`, not written yet) is what the NPC remembers of the memories it still fits:
         the recall is the one its commit would give."""
-        check_npc_id(npc_id)
-        if not isinstance(query, RecallQuery):
-            raise MemoryRuleError("recall takes a RecallQuery")
-        if query.audience is None and self.grouped:
-            base = self._where(npc_id)
-            self._split(base)
-            places = [self._ready(base)] if self._holds_ledger(base) else []
-        else:
-            places = self._visible(npc_id, query.audience)
-        plans = self._plans(places, prepared)
-        events = self._readable(places, query.audience, plans)
+        places, events, relevance = self._by_words(npc_id, query, prepared)
         if not events:
             return Recollection()
-        wanted = query_tokens(query.text)[:MAX_QUERY_TOKENS]
-        if not wanted:
-            relevance = {}
-        elif plans:                                   # no index knows what a consolidation not written yet keeps
-            relevance = keyword_scores(wanted, {key: event.text for key, event in events.items()})
-        else:
-            score = self._keyword_of_groups if len(places) > 1 else self._keyword
-            relevance = dict(score(places if len(places) > 1 else places[0], wanted, events))
         lanes = {key: ["keyword"] for key in relevance}
         notes: list[str] = []
         if _configured(query.embedding):
@@ -852,6 +835,8 @@ class _StoreLogic:
                 notes.append(f"（記憶：向量召回失敗（{_category(failure)}），只用關鍵字）")
                 similarity = None
             if similarity is not None:
+                if isinstance(query.embedding, TurnVectors) and (note := query.embedding.lacking(len(similarity), len(events))):
+                    notes.append(note)
                 closest = sorted(similarity, key=lambda k: similarity[k], reverse=True)[:2 * query.candidates]
                 for key in set(relevance) | {k for k in closest if similarity[k] > 0}:
                     kw = relevance.get(key, 0.0)
@@ -869,6 +854,61 @@ class _StoreLogic:
         chosen = self._chosen(ranked, events, query)
         return Recollection([Recalled(events[key], scores[key], tuple(lanes.get(key, ["keyword"]))) for key in ranked
                              if key in chosen], notes)
+
+    def _by_words(self, npc_id: str, query: RecallQuery, prepared: PreparedConsolidation | None) \
+            -> tuple[list[str], dict[str, MemoryEvent], dict[str, float]]:
+        """A recall's first lane: (the places it reads, the events the query's audience may read there, how well each of them
+        answers it by its words)."""
+        check_npc_id(npc_id)
+        if not isinstance(query, RecallQuery):
+            raise MemoryRuleError("recall takes a RecallQuery")
+        if query.audience is None and self.grouped:
+            base = self._where(npc_id)
+            self._split(base)
+            places = [self._ready(base)] if self._holds_ledger(base) else []
+        else:
+            places = self._visible(npc_id, query.audience)
+        plans = self._plans(places, prepared)
+        events = self._readable(places, query.audience, plans)
+        if not events:
+            return places, events, {}
+        wanted = query_tokens(query.text)[:MAX_QUERY_TOKENS]
+        if not wanted:
+            relevance = {}
+        elif plans:                                   # no index knows what a consolidation not written yet keeps
+            relevance = keyword_scores(wanted, {key: event.text for key, event in events.items()})
+        else:
+            score = self._keyword_of_groups if len(places) > 1 else self._keyword
+            relevance = dict(score(places if len(places) > 1 else places[0], wanted, events))
+        return places, events, relevance
+
+    def to_compare(self, npc_id: str, query: RecallQuery, *,
+                   prepared: PreparedConsolidation | None = None) -> Wanted | None:
+        """The memories `recall` would compare with the query by vector, those that answer it best first, and the vectors held of
+        them; None when there is nothing to compare. A session asks this of each NPC on stage and then for all of it at once
+        (`theseed.memory.ahead`)."""
+        if not isinstance(query, RecallQuery) or not _configured(query.embedding):
+            return None
+        places, events, relevance = self._by_words(npc_id, query, prepared)
+        if not events:
+            return None
+        info = query.embedding.capabilities()
+        dimensions = getattr(info, "dimensions", 0) or 0
+        chosen = {key: events[key] for key in self._compared(events, relevance, dimensions or 1)}
+        return Wanted(npc_id, places, chosen, self._vectors(places, (str(getattr(info, "model_id", "")), dimensions), chosen,
+                                                            list(chosen), None, None))
+
+    def keep_vectors(self, wanted: Wanted, vectors: dict[str, array], model_id: str) -> None:
+        """Hold `vectors` (event id -> its vector, of `wanted`) for the next recalls, within what a store holds."""
+        if vectors:
+            size = len(next(iter(vectors.values())))
+            self._vectors(wanted.places, (model_id, size), wanted.events, list(vectors), _Made(wanted.events, vectors), None)
+
+    @staticmethod
+    def _compared(events: dict[str, MemoryEvent], relevance: dict[str, float], dimensions: int) -> list[str]:
+        """The events a recall compares by vector: the best by their words, then the newest, as many as an NPC may hold vectors of."""
+        return sorted(events, key=lambda k: (relevance.get(k, 0.0), events[k].world_minute, event_number(k)),
+                      reverse=True)[:min(MAX_VECTOR_EVENTS, MAX_VECTOR_CELLS // dimensions)]
 
     def _plans(self, places: list[str], prepared: PreparedConsolidation | None) -> dict[str, Plan]:
         """What `prepared` makes of each of `places`, for the ones it changes and that are still as they were when it
@@ -925,15 +965,15 @@ class _StoreLogic:
         keyword relevance, then the newest), and no more than an NPC may hold of MAX_VECTOR_CELLS numbers; every
         embedding call asked of the query's budget first. RecallBudgetSpent when a budget would be passed."""
         model, budget = query.embedding, query.budget
+        if isinstance(model, TurnVectors):            # (all of the turn's were asked for already)
+            return model.similarity(_npc(places[0]), events)
         if budget is not None:
             budget.spend()
         (vector,) = model.embed([query.text])
         dimensions = len(vector)
         if not 1 <= dimensions <= MAX_VECTOR_DIMENSIONS:
             raise RecallBudgetSpent("向量維度")
-        room = min(MAX_VECTOR_EVENTS, MAX_VECTOR_CELLS // dimensions)
-        chosen = sorted(events, key=lambda k: (relevance.get(k, 0.0), events[k].world_minute, event_number(k)),
-                        reverse=True)[:room]
+        chosen = self._compared(events, relevance, dimensions)
         info = model.capabilities()
         version = (str(getattr(info, "model_id", "")), dimensions)
         vectors = self._vectors(places, version, events, chosen, model, budget)
@@ -1510,15 +1550,31 @@ def _top(events: list[MemoryEvent]) -> int:
     return max((event_number(e.id) for e in events), default=0)
 
 
+class _Made:
+    """An Embedding of vectors that were made already: those `keep_vectors` is given."""
+
+    def __init__(self, events: dict[str, MemoryEvent], vectors: dict[str, array]):
+        self._of = {events[key].text: vector for key, vector in vectors.items()}
+
+    def embed(self, texts: list[str]) -> list[array]:
+        return [self._of[text] for text in texts]
+
+
+def _cached_vectors(cache, events, keys):
+    return {key: vector for key in keys for text, vector in [cache.get(key, ("", None))]
+            if vector is not None and events[key].text == text}
+
+
 def _embedded(cache: dict, events: dict[str, MemoryEvent], keys: list[str], model, dimensions: int,
               budget) -> dict[str, array]:
     """The vectors of the events `keys` (of `events`): from `cache` (id -> (text, vector)) when it holds one made of the
     same text, else made now in batches of EMBED_BATCH, every call asked of `budget` first. The cache holds at most
     MAX_VECTOR_CELLS numbers: the vectors of other events go first, the oldest first (the caller asks for no more than
-    fit). Each vector is kept as 8-byte floats."""
-    held = {key: vector for key in keys for text, vector in [cache.get(key, ("", None))]
-            if vector is not None and events[key].text == text}
+    fit). Each vector is kept as 8-byte floats. Without a `model`: the ones that are held, and nothing is made."""
+    held = _cached_vectors(cache, events, keys)
     missing = [key for key in keys if key not in held]
+    if model is None:
+        return held
     total = sum(len(vector) for _, vector in cache.values())
     for key in [k for k in cache if k not in held]:
         if total + len(missing) * dimensions <= MAX_VECTOR_CELLS:
@@ -1534,9 +1590,15 @@ def _embedded(cache: dict, events: dict[str, MemoryEvent], keys: list[str], mode
         for key, vector in zip(batch, made):
             if len(vector) != dimensions:
                 raise ValueError("the embedding changed size between calls")
-            held[key] = array("d", vector)
+            held[key] = vector if isinstance(vector, array) else array("d", vector)
             cache[key] = (events[key].text, held[key])
     return held
+
+
+def _unsized(caches, model_id, events, keys):
+    """Read only: a fresh client may not know the size yet. TurnVectors checks it against the query."""
+    pool = {key: entry for stamp, cache in caches if stamp and stamp[0] == model_id for key, entry in cache.items()}
+    return _cached_vectors(pool, events, keys)
 
 
 def _embedded_in(caches: list[tuple[dict, set]], others: list[dict], events: dict[str, MemoryEvent], keys: list[str],
@@ -1722,6 +1784,8 @@ class InMemoryStore(_StoreLogic):
                  budget) -> dict[str, array]:
         caches = []
         with self._mutex:
+            if not version[1] and model is None:
+                return _unsized((self._vector_store[p] for p in places if p in self._vector_store), version[0], events, keys)
             for place in places:
                 held_version, cache = self._vector_store.get(place, (None, {}))
                 if held_version != version:              # another model or size: rebuilt, never mixed
@@ -2289,11 +2353,11 @@ class SqliteStore(_StoreLogic):
 
     @contextlib.contextmanager
     def _ids(self, rel: str):
-        """The directory whose counter gives the ids of the memory in `rel`, held for changing it: its own for a base
-        (the caller holds its lock), the NPC's for a group (under a lock of the counter's own, always the last one
-        taken: the groups of one NPC are written side by side)."""
+        """The directory whose counter gives the ids of the memory in `rel`, held for changing it: its own in a
+        single-player save. In a shared world even an event without an audience uses the NPC's shared counter lock,
+        always the last lock taken."""
         base, group = place_parts(rel[len("memory/"):])
-        if group is None:
+        if group is None and not self.grouped:
             yield rel
             return
         with self.root.lock(f"memory/{base}/{IDS_LOCK}"):
@@ -2677,7 +2741,7 @@ class SqliteStore(_StoreLogic):
         top = _top(before)
         with self._ids(rel) as counted:
             counter = self._counter(counted)
-            if counter is None and counted != rel:           # the counter of every group: past the ids of them all
+            if counter is None and (self.grouped or counted != rel):
                 top = max(top, self._top_of_all(counted[len("memory/"):]))
             if counter is None or counter <= top:
                 self.root.write_atomic(f"{counted}/{COUNTER}", f"{top + 1}\n".encode("ascii"))
@@ -2714,7 +2778,7 @@ class SqliteStore(_StoreLogic):
             self._check_evidence(place, event, index.ids)
             with self._ids(rel) as counted:
                 counter = self._counter(counted)
-                if counter is None and counted != rel:       # the counter of every group: past the ids of them all
+                if counter is None and (self.grouped or counted != rel):
                     counter = self._top_of_all(counted[len("memory/"):]) + 1
                 number = max(counter or 1, index.top + 1)
                 if number > MAX_EVENT_NUMBER:
@@ -2851,11 +2915,28 @@ class SqliteStore(_StoreLogic):
             base = place_parts(places[0])[0]
             others = [index.vectors for place, index in self._indexes.items()
                       if place not in places and place_parts(place)[0] == base]
+            if not version[1] and model is None:
+                return _unsized(((i.stamp, i.vectors) for i in indexes), version[0], events, keys)
             for index in indexes:
                 if index.stamp != version:
                     index.stamp, index.vectors = version, {}
             caches = [(index.vectors, index.ids) for index in indexes]
-        return _embedded_in(caches, others, events, keys, model, version[1], budget, self._mutex)
+        try:
+            return _embedded_in(caches, others, events, keys, model, version[1], budget, self._mutex)
+        finally:
+            self._hold_no_more_than(MAX_HELD_CELLS, base)
+
+    def _hold_no_more_than(self, most: int, base: str) -> None:
+        """Let go of the vectors of the NPCs not recalled longest, `base`'s never, until the store holds `most` numbers of them. They
+        are made again when they are needed: what a store holds does not grow with how many NPCs somebody ever talked to."""
+        with self._mutex:
+            sizes = {place: sum(len(vector) for _, vector in index.vectors.values()) for place, index in self._indexes.items()}
+            total = sum(sizes.values())
+            for place, size in sizes.items():               # (the one used last is last)
+                if total <= most:
+                    return
+                if size and place_parts(place)[0] != base:
+                    self._indexes[place].vectors, total = {}, total - size
 
     def _files(self, rel: str) -> tuple[bytes, bytes, bytes]:
         return (self._ledger_bytes(rel), self._read(rel, CORE, MAX_CORE_BYTES), self._read(rel, LOG, MAX_LOG_BYTES * 2))

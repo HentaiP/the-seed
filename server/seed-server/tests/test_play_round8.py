@@ -113,6 +113,24 @@ class PlayChecks(PlayCase):
         s.submit_message(pid, {"client_message_id": str(uuid.uuid4()), "text": "問題"}, "r", None, still=midnight)
         self.assertEqual(s.daily.count(pid, "support", self.now()), 1)
 
+    def test_daily_retains_refunds_only_until_the_previous_days_turn_settles(self):
+        from theseed_server.play_store import Daily
+        with SaveRoot.open(self.base) as root:
+            files = Files(root)
+            daily = Daily(files, "UTC")
+            day = daily.take("p", "turns", 0, "first")
+            daily.undo("p", "turns", day, "first", refund=True)
+            daily.take("p", "turns", 1, "second")
+            daily.take("p", "support", 86400, "message")
+            daily = Daily(files, "UTC")
+            self.assertEqual(daily.count_on("p", "turn_refunds", day), 1)
+            self.assertEqual(daily.count("p", "turn_refunds", 86400), 0)
+            daily.settle("second")
+            daily.save()
+            daily = Daily(files, "UTC")
+            self.assertEqual(daily.count_on("p", "turn_refunds", day), 0)
+            self.assertEqual(daily.count("p", "support", 86400), 1)
+
     def test_daily_record_rejects_bad_dates_and_counts(self):
         from theseed_server.play_store import Daily
         with SaveRoot.open(self.base) as root:

@@ -26,6 +26,20 @@ touch:
 smell:
   primary_notes: ["warm_stone", "fresh_grass", "hearth_bread"]
 
+# 選填：special_weather（平常輪不到的天氣，note 是告訴模型的一句說明）與 weather_days（第幾天整天是什麼天氣，every_days 是每隔幾天再來一次）。
+# special_weather:
+#   - {id: "still_clear", note: "一點風也沒有，遠處的山看得見樹"}
+# weather_days:
+#   - {day: 30, every_days: 90, weather: "still_clear"}
+
+# 選填：chimes（報時）。每隔 every_min 分鐘響一次（從每天的開頭算起），phases 不寫就是整天；鐘響之後，每位玩家的第一個回合收到一次。
+# place 要是 README 列出的地點；有好幾座鐘時必填。
+# chimes:
+#   every_min: 60
+#   phases: ["morning", "afternoon", "evening"]
+#   bells:
+#     - {id: "plaza_bell", name: "廣場大鐘", say: "廣場的大鐘響了一段短短的曲子"}
+
 # 選填：cycles（自訂時段）。沒有這一段時，一天是預設的 morning／afternoon／evening／night 四個時段。
 # 第一個 cycle 是主週期（它轉一圈就是這個世界的一天），其餘的 cycle 與它並行。
 # 時段 id 整個區域唯一，也是 NPC 卡 daily_routine 的鍵、任務 flag_rules 裡 phases 的值：改了 id，兩邊要一起改。

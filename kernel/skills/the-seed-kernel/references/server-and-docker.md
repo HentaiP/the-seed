@@ -195,8 +195,8 @@ The image (`server/Dockerfile`, built from the repository root) holds the server
 - runs as `10001:10001` (the Linux and macOS scripts run it as your own uid and gid, so the token is yours, or as
   `SEED_UID:SEED_GID`; the scripts never run it as root);
 - read-only root file system, `/tmp` a tmpfs, every capability dropped, `no-new-privileges`, memory capped at 512 MiB
-  (no swap beyond it) and processes and threads at 256 (`mem_limit`, `memswap_limit`, `pids_limit`; raise
-  `pids_limit` with `max_connections` past about 200), the port published on the host's `127.0.0.1` only;
+  (no swap beyond it) and processes and threads at 512 (`mem_limit`, `memswap_limit`, `pids_limit`; raise
+  `pids_limit` with `max_connections` past 224), the port published on the host's `127.0.0.1` only;
 - `HEALTHCHECK` asks `/health` every 30 seconds: healthy means the mounted pack root audits cleanly. It asks the
   server itself on the container's loopback (`http.client`), never a proxy the container's environment names
   (docker passes its client's proxy settings on), so a proxy can neither answer for a server that is down nor

@@ -101,9 +101,10 @@ an event supersedes, a ledger line that holds one is no event, and a line of `co
 ## Recall: what the writer is shown
 
 Recall runs for the plan-mode writer only, once per turn, for each NPC on stage that keeps memory. **The planner never
-sees memory**, and `--no-plan` sends none.
+sees memory**, and `--no-plan` sends none. When the player asks somebody to remember, the plan only says whom
+(`from_memory`): the planner's own words are then kept from the writer, who answers from the memory block.
 
-- **The query** is the player's line, the validated `beat` and the names on stage.
+- **The query** is the player's line, the validated `beat` (not when engine words stand for it) and the names on stage.
 - **Lane 1 (always):** tokens are ASCII words and every pair of neighbouring characters of other text (Chinese needs no
   spaces); a one-character CJK query token matches single characters. The keyword score is BM25 (k1 = 1.2, b = 0.75,
   as SQLite FTS5 computes it), and a memory's score is `keyword x 0.5 ** (age in world minutes / half life) x
@@ -397,8 +398,10 @@ recomputes the shared list from the pack like any other. A v2 `world.json` of th
 the same way and turned into the index and zone files on the first write, kept as `world.v2.json`.
 
 The world snapshot holds only what the engine decided (its keys, always in this order: `version`, `world_id`,
-`zone_id`, `seed`, `minute`, `flags`, `last_reply`); phase, weather, temperature and who may appear follow from it and
-the zone. Restoring checks it whole before anything changes: exactly these keys, version 1, the same world and zone
+`zone_id`, `seed`, `minute`, `flags`, `last_reply`, then the optional `living`); the last key is written only when it has state to keep,
+such as a host's weather overrides (see [living-world.md](living-world.md)). Phase, weather, temperature and who may
+appear follow from the snapshot and the zone. Restoring checks it whole before anything changes: no other keys,
+version 1, the same world and zone
 ids, integers for seed and minute, flags this zone declares (each once, no excluded pair of this zone's own flags; a
 pair with another zone's shared flag may hold, since the two may be established in either order), a last reply of at
 most 600 characters.

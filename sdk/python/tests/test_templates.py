@@ -41,7 +41,7 @@ EXAMPLE_LINE = re.compile(r"\A# (\s*(?:[A-Za-z_][A-Za-z0-9_]*:(?:\s|\Z)|-\s).*)\
 KEY = re.compile(r"\s*([A-Za-z_][A-Za-z0-9_]*)")
 
 #: The optional fields the runtime README says the templates show.
-SHOWN = {"cycles", "aliases", "appears_when", "flag_rules"}
+SHOWN = {"cycles", "aliases", "appears_when", "flag_rules", "periods", "chimes", "special_weather", "afterwards"}
 
 
 def template(name: str) -> str:
@@ -85,7 +85,7 @@ def audited(kit: dict[str, str], zone_rel: str):
 def read(zone) -> tuple:
     """What the runtime read from a zone, as plain data: the environment, every NPC card and every quest."""
     return (zone.env,
-            [(n.id, n.name, n.aliases, n.requires_flags, n.persona) for n in zone.npcs],
+            [(n.id, n.name, n.aliases, n.requires_flags, n.persona, [(p.id, p.when_flags, p.card.role, p.card.persona) for p in n.periods]) for n in zone.npcs],
             [(q.meta, q.flags, q.rules) for q in zone.quests])
 
 

@@ -25,15 +25,17 @@ jobs:
         run: python -m pip install "pyyaml==6.0.4" "markdown-it-py==4.4.0" "mdurl==0.1.2"
       - name: Generate Architect Passport Cards & Validate Seed Core
         run: |
+          python scripts/test_pages.py
           python scripts/generate_nexus_card.py
           python scripts/validate_world.py
           python scripts/nexus_convert.py --test
-      - name: Syntax Check Web3D Engine Modules
+      - name: Web3D Engine Modules (syntax and unit tests)
         run: |
           node --check engine/web3d/glb-rig-loader.js
           node --check engine/web3d/pbr-weathering.js
           node --check engine/web3d/optical-vfx.js
           node --check engine/web3d/dive-login.js
+          node --test engine/web3d/tests/*.test.mjs
       - name: GM console page (syntax, words and numbers)
         run: |
           for file in server/gm-console/src/theseed_gm/static/src/*.js; do node --check "$file"; done
@@ -53,6 +55,7 @@ jobs:
             echo "::warning::this checkout has no play API: clients/shell/tests/server was NOT run"; exit 0
           fi
           SEED_PYTHON=python node --test clients/shell/tests/server/*.js
+          python server/seed-server/tests/test_play_hunts_page.py
 
   tests:
     name: Tests (${{ matrix.os }}, Python ${{ matrix.python }})
@@ -101,6 +104,7 @@ jobs:
           python server/seed-server/tests/test_play_round5.py
           python server/seed-server/tests/test_play_round6.py
           python server/seed-server/tests/test_play_round7.py
+          python server/seed-server/tests/test_play_waiting.py
           python server/seed-server/tests/test_play_round8.py
           python server/seed-server/tests/test_play_unfinished.py
           python server/seed-server/tests/test_play_consent.py
@@ -108,8 +112,20 @@ jobs:
           python server/seed-server/tests/test_play_world.py
           python server/seed-server/tests/test_play_amend.py
           python server/seed-server/tests/test_play_security.py
+          python server/seed-server/tests/test_play_clock.py
+          python server/seed-server/tests/test_play_crowd.py
           python server/seed-server/tests/test_play_usage.py
           python server/seed-server/tests/test_play_release.py
+          python server/seed-server/tests/test_play_living.py
+          python server/seed-server/tests/test_play_flag_check.py
+          python server/seed-server/tests/test_play_newcomer.py
+          python server/seed-server/tests/test_play_pace.py
+          python server/seed-server/tests/test_play_fights.py
+          python server/seed-server/tests/test_play_bag.py
+          python server/seed-server/tests/test_play_bag_fights.py
+          python server/seed-server/tests/test_play_hunts.py
+          python server/seed-server/tests/test_play_loop.py
+          python server/seed-server/tests/test_play_presence.py
           python server/tests/test_run_scripts.py
       - name: GM console (against a real seed-server with a stand-in model)
         run: |

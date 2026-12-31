@@ -161,7 +161,8 @@ class ServeTests(unittest.TestCase):
     def test_local_three_policy_and_rewrite(self):
         self.start(three=self.three, csp=serve.SCENE_CSP)
         _, headers, body = self.call("GET", "/docs/scene/", port=self.scenes)
-        self.assertEqual(headers["Content-Security-Policy"], serve.SCENE_CSP)
+        # (its own address is written out: in a frame without an origin WebKit takes none for 'self' when a file is fetched)
+        self.assertEqual(headers["Content-Security-Policy"], serve.SCENE_CSP.replace("connect-src 'self'", f"connect-src 'self' http://localhost:{self.scenes}/s/"))
         self.assertIn('"/s/vendor/three/build/three.module.js"', body.decode())
         self.start(three=self.three, csp=serve.SCENE_CSP, rewrite=True)
         page = self.call("GET", "/docs/scene/", port=self.scenes)[2].decode()

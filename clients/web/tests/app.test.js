@@ -1,3 +1,4 @@
+import { draftCases } from './drafts.js';
 // The client's page itself (src/app.js on index.html) in a small DOM, against the player API in memory: whose content
 // is shown, what is sent and how often, and what becomes of a send without an answer.
 import { test, afterEach } from 'node:test';
@@ -5,7 +6,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { miniPage } from './mini-dom.js';
-import { LAST_TURN, playApi, settle } from './play-api.js';
+import { LAST_TURN, originLocks, playApi, settle } from './play-api.js';
 import { t } from '../src/strings.js';
 
 /** The words of `keys`, one after another: what is asked is which of them are there, not how they are put. */
@@ -16,17 +17,24 @@ const realTimeout = globalThis.setTimeout;
 let loaded = 0;
 const kept = Object.fromEntries(['document', 'window', 'fetch', 'setTimeout', 'setInterval'].map((k) => [k, globalThis[k]]));
 let pages = [];
-afterEach(() => { for (const p of pages.splice(0)) p.api.releaseAll(); Object.assign(globalThis, kept); });
+const clocks = [];
+const timeouts = [];
+afterEach(() => {
+  for (const c of clocks.splice(0)) c.stop();
+  for (const timer of timeouts.splice(0)) clearTimeout(timer);
+  for (const p of pages.splice(0)) p.api.releaseAll();
+  Object.assign(globalThis, kept);
+});
 
 /** Load the page (each time a new one, as a browser does). Waits before sending again end at once, unless `slow`. */
 async function open(api, url = 'http://test/', { scenes = async () => new Response('', { status: 404 }), ready = () => {} } = {}) {
-  const p = { ...miniPage(HTML, url), api, held: [], late: [], slow: false };
+  const p = { ...miniPage(HTML, url), api, held: [], late: [], slow: false, every: [] };
   ready(p.window);
   p.window.fetch = scenes;                                     // the only other thing asked for: the list of 3D scenes
   pages.push(p);
   const waits = (ms) => [500, 1000, 2000, 4000, 8000].includes(ms);
-  Object.assign(globalThis, { document: p.document, window: p.window, fetch: api.fetch, setInterval: () => 0,
-    setTimeout: (fn, ms, ...a) => { if (ms === 20000 || ms === 45000) { p.late.push([ms, fn]); return 0; } if (p.slow && waits(ms)) { p.held.push(fn); return 0; } if (waits(ms) || ms === 50 || ms === 2500) { setImmediate(fn); return ms; } const t = realTimeout(fn, ms, ...a); t.unref?.(); return t; } });
+  Object.assign(globalThis, { document: p.document, window: p.window, fetch: api.fetch, setInterval: (fn, ms) => p.every.push([ms, fn]),
+    setTimeout: (fn, ms, ...a) => { if (ms === 20000 || ms === 45000) { p.late.push([ms, fn]); return 0; } if (p.slow && waits(ms)) { p.held.push(fn); return 0; } if (waits(ms) || ms === 50 || ms === 2500) { setImmediate(fn); return ms; } const t = realTimeout(fn, ms, ...a); timeouts.push(t); t.unref?.(); return t; } });
   loaded += 1;
   await import(`../src/app.js?page=${loaded}`);
   await settle(80);
@@ -36,12 +44,15 @@ async function open(api, url = 'http://test/', { scenes = async () => new Respon
   p.story = () => p.document.querySelectorAll('.turn').map((e) => [e.querySelector('.turn-action-text').textContent, e.classList.contains('turn-voided') ? 'failed' : 'ok']);
   p.button = (text) => p.$('story-log').querySelectorAll('button').find((b) => b.textContent === text);
   p.end = async (text = '好。') => { const under = ['p_a', 'p_b'].filter((x) => api.player(x)).flatMap((x) => api.turnsOf(x)).find((t) => ['queued', 'running'].includes(t.status)); const s = api.streams.findLast((x) => !under || x.turnId === under.id); api.commit((under ?? s).id ?? s.turnId, text); s?.now(); await settle(80); };
+  p.minute = async () => { p.every.filter(([ms]) => ms === 60000).at(-1)[1](); await settle(80); };
   p.over = () => p.window.went.length > 0;
   return p;
 }
 /** Another notice in the dialog can be answered after a moment. */
 const fresh = () => new Promise((r) => { realTimeout(r, 760); });
-const LOST = (api, times = 4) => { api.rule('POST /turns', { after: 'network' }); api.rule('POST /turns', { times, before: 'network' }); };
+const LOST = (api) => { api.rule('POST /turns', { after: 'network' }); return UNSEEN(api); };
+/** Nor can the page look whether the server has it. */
+const UNSEEN = (api) => api.rule(/^GET \/(turns|me)/, { times: 1e6, before: 'network' });
 
 for (const ids of [false, true]) {
   const server = ids ? 'newer server' : 'server without ids';
@@ -96,10 +107,10 @@ for (const ids of [false, true]) {
     const api = playApi({ ids });
     api.signIn('p_a');
     const p = await open(api);
-    LOST(api);
+    const unseen = LOST(api);
     await p.say('只做一次');
-    assert.deepEqual(p.story(), [['只做一次', 'failed']]);
-    const retry = p.button('重試送出');
+    assert.deepEqual(p.story(), [['只做一次', 'failed']]); unseen.stop();
+    const retry = p.button(t('play.check'));
     api.rule(/^GET \/turns\/t_1$/, { before: 'network' });
     p.document.querySelector('.travel-dest').click();
     p.$('btn-travel-go').click();                                // 409 turn_in_progress: taken up
@@ -113,23 +124,40 @@ for (const ids of [false, true]) {
     assert.equal(api.turnsOf('p_a').length, 1);
     assert.equal(new Set(api.posts().map((r) => r.body.client_turn_id)).size, 1);
     if (!ids) assert.deepEqual(story, [['只做一次', 'failed'], ['只做一次', 'ok']]);   // not guessed to be the same
-    assert.deepEqual(p.story(), [['只做一次', 'ok']]);
-    assert.equal(p.button('重試送出'), undefined);
+    assert.deepEqual(p.story(), story);
+    assert.equal(p.button('重試'), undefined);
   });
 }
 
+test('no answer to a send, and the server has it: the page finds it by itself; a cancelled one is dropped there, and the words stay', async () => {
+  for (const cancelled of [false, true]) {
+    const api = playApi({ ids: true }); api.signIn('p_a');
+    const p = await open(api); p.slow = cancelled;
+    api.rule('POST /turns', { after: 'network' }); if (!cancelled) api.rule('POST /turns', { times: 4, before: 'network' });
+    await p.say('只做一次');
+    await settle(160);
+    if (cancelled) { p.$('btn-cancel-turn').click(); await settle(240); }
+    assert.equal(api.count('DELETE /turns/t_1'), cancelled ? 1 : 0);
+    assert.equal(api.streams.length, cancelled ? 0 : 1);        // it is followed, without a press; nobody waits for one that is dropped
+    if (cancelled) assert.ok(!p.$('btn-send').disabled); else await p.end();
+    assert.equal(p.$('action-input').value, cancelled ? '只做一次' : '');
+    assert.deepEqual(p.story(), [['只做一次', cancelled ? 'failed' : 'ok']]);
+    assert.equal(api.turnsOf('p_a').length, 1);
+  }
+});
+
 test('other words sent after a send without an answer: its entry stays, and its button repeats that send', async () => {
-  const api = playApi();
+  const api = playApi({ ids: true });
   api.signIn('p_a');
   const p = await open(api);
-  LOST(api);
+  const unseen = LOST(api);
   await p.say('只做一次');
   assert.match(p.document.querySelector('.turn').textContent, words('turn.uncertain'));
-  api.commit('t_1');
+  unseen.stop(); api.commit('t_1');
   await p.say('別的行動');
   await p.end();
   assert.deepEqual(p.story(), [['只做一次', 'failed'], ['別的行動', 'ok']]);
-  p.button('重試送出').click();
+  p.button(t('play.check')).click();
   await settle(80);
   assert.deepEqual(p.story(), [['只做一次', 'ok'], ['別的行動', 'ok']]);
   assert.deepEqual(api.turnsOf('p_a').map((t) => t.action), ['只做一次', '別的行動']);
@@ -144,6 +172,18 @@ test('a send refused for good is written over by the next one', async () => {
   assert.doesNotMatch(p.text(), words('turn.uncertain'));
   await p.say('再來');
   assert.deepEqual(p.story(), [['再來', 'ok']]);
+});
+
+test('done long ago, and only its record is gone: the words are not put back, nor offered to be sent anew', async () => {
+  const api = playApi();
+  api.signIn('p_a');
+  const p = await open(api);
+  api.rule('POST /turns', { before: [409, 'turn_gone'] });
+  await p.say('買燈');
+  assert.equal(p.$('action-input').value, '');
+  assert.match(p.$('story-log').textContent, words('error.turn_gone'));
+  assert.equal(p.button(t('play.retrySubmit')), undefined);
+  await p.say('走吧'); assert.deepEqual(p.story(), [['買燈', 'failed'], ['走吧', 'ok']]);
 });
 
 test('moved to another zone while a send waits to be repeated: it is not sent there, and the words stay', async () => {
@@ -233,6 +273,20 @@ test('newer server: the same player signed in again elsewhere: what is typed sta
   }
 });
 
+test('character generation: keep inputs on sign-in but clear them after a remake', async () => {
+  const api = playApi({ ids: true }); api.generations = true;
+  api.signIn('p_a');
+  const p = await open(api);
+  p.$('action-input').write('之前的草稿');
+  api.signIn('p_a');
+  await p.looked(); await settle(160);
+  assert.equal(p.$('action-input').value, '之前的草稿');
+  api.reset('p_a'); api.signIn('p_a');
+  await p.looked(); await settle(160);
+  assert.equal(p.$('action-input').value, '');
+  assert.equal(api.posts().length, 0);
+});
+
 test('newer server: the character was made anew: nothing of the one before is left on the page but the words not sent', async () => {
   for (const [name, ask] of Object.entries(ASKS)) {
     const api = playApi({ ids: true });
@@ -290,9 +344,9 @@ test('newer server: a send whose answer was lost, then the same player signs in 
   const api = playApi({ ids: true });
   api.signIn('p_a');
   const p = await open(api);
-  LOST(api);
+  const unseen = LOST(api);
   await p.say('只做一次');
-  assert.deepEqual(p.story(), [['只做一次', 'failed']]);
+  assert.deepEqual(p.story(), [['只做一次', 'failed']]); unseen.stop();
   api.commit('t_1', '做了。');
   api.signIn('p_a');
   p.looked();
@@ -302,7 +356,7 @@ test('newer server: a send whose answer was lost, then the same player signs in 
   assert.equal(api.turnsOf('p_a').length, 1);
 });
 
-test('newer server: a send is on its way when the view ends: its words come back, and are sent once, by the player', async () => {
+test('newer server: a send is on its way when the view ends: its words stay in the record only', async () => {
   for (const typed of ['', '別的字']) {
     for (const arrived of [true, false]) {
       const api = playApi({ ids: true });
@@ -320,15 +374,14 @@ test('newer server: a send is on its way when the view ends: its words come back
       assert.equal(api.posts().length, 1, name);
       if (arrived) assert.deepEqual([p.story(), p.$('action-input').value], [[['只做一次', 'ok']], typed], name);
       else {
-        assert.equal(p.$('action-input').value, typed || '只做一次', name);
-        assert.deepEqual(p.story(), typed ? [['只做一次', 'failed']] : [], name);
-        if (typed) p.button('重試送出').click(); else await p.say('只做一次');
-        await settle(80);
-        assert.deepEqual([p.story(), p.$('action-input').value], [[['只做一次', 'ok']], typed], name);
+        assert.equal(p.$('action-input').value, typed, name);
+        assert.deepEqual(p.story(), [['只做一次', 'failed']], name);
+        p.button(t('play.check')).click(); await settle(80);
+        assert.equal(p.$('action-input').value, typed);
       }
       for (const go of p.held.splice(0)) go();                                   // what waited then does nothing now
       await settle(80);
-      assert.equal(api.turnsOf('p_a').length, 1, name);
+      assert.equal(api.turnsOf('p_a').length, arrived ? 1 : 0, name);
       assert.equal(new Set(api.posts().map((r) => r.body.client_turn_id)).size, 1, name);
     }
   }
@@ -345,7 +398,7 @@ test('a send refused for good keeps its entry over a new view, when other words 
   p.looked();
   await settle(160);
   assert.deepEqual([p.story(), p.$('action-input').value], [[['太快', 'failed']], '別的字']);
-  p.button('重試送出').click();
+  p.button('重試').click();
   await settle(80);
   assert.deepEqual([p.story(), api.turnsOf('p_a').length, p.$('action-input').value], [[['太快', 'ok']], 1, '別的字']);
 });
@@ -432,10 +485,11 @@ test('here: the hour and the weather in the header are of the zone the player is
   for (const ids of [true, false]) {
     const api = playApi({ ids });
     api.signIn('p_a');
-    api.hours['z-1'] = { period: 'night', weather: 'rain' };
+    api.hours['z-1'] = { period: 'night', weather: 'rain', ahead: [{ period: 'morning', minutes: 35 }] };
     api.hours['z-2'] = { period: 'noon', weather: null };
     const p = await open(api);
     assert.match(p.$('world-info').textContent, ids ? /雨/ : /晴/);
+    assert.equal(/約 35 分鐘後天亮/.test(p.$('world-info').textContent), ids);
     const before = p.$('world-info').textContent;
     p.document.querySelector('.travel-dest').click();
     p.$('btn-travel-go').click();
@@ -443,6 +497,19 @@ test('here: the hour and the weather in the header are of the zone the player is
     if (ids) { assert.notEqual(p.$('world-info').textContent, before); assert.doesNotMatch(p.$('world-info').textContent, /雨|晴/); }
     else assert.equal(p.$('world-info').textContent, before);
   }
+});
+
+test('the header says the place too, for a page whose panel is shut, and it follows a move', async () => {
+  const api = playApi({ ids: true });
+  api.signIn('p_a');
+  const p = await open(api);
+  const first = p.$('place').textContent;
+  assert.ok(first && p.$('status-list').textContent.includes(first));
+  p.document.querySelector('.travel-dest').click();
+  p.$('btn-travel-go').click();
+  await settle(120);
+  assert.match(p.$('place').textContent, /小徑/);
+  assert.ok(!p.$('place').textContent.includes(first));
 });
 
 test('here: moved by someone else meanwhile: /me is read again, and only the hour of that zone is shown', async () => {
@@ -498,7 +565,7 @@ test('the same player looks at the page again: nothing on it changes; signed out
   assert.ok(!/打到一半/.test(p.text()));
   const next = await open(api, p.window.went.at(-1));
   assert.ok(next.$('view-login').visible);
-  assert.match(next.$('login-error').textContent, /已過期或已登出/);
+  assert.match(next.$('login-error').textContent, /登入失效，請重新登入/);
   assert.doesNotMatch(next.window.location.href, /login_error/);
 });
 
@@ -621,6 +688,10 @@ test('a way to the 3D scene: only while the player is in the zone it shows, and 
   assert.equal(p.$('link-scene').getAttribute('href'), '/clients/shell/?scene=harbor');
   assert.equal(p.$('link-scene').textContent, '3D 場景');
   for (const [list, fails] of [[{ scenes: { harbor: { zone: 'elsewhere' } } }], [{ scenes: { harbor: { zone: here, closed: true } } }], [{ scenes: { 'a b"': { zone: here } } }], [null], [{}], [null, true]]) assert.ok((await at(list, null, fails)).$('link-scene').hidden, JSON.stringify(list));
+  // A scene of several zones: the way leads into the one the player is in
+  const two = { scenes: { harbor: { areas: { quay: { zone: 'elsewhere' }, mill: { zone: here } } } } };
+  assert.equal((await at(two)).$('link-scene').getAttribute('href'), '/clients/shell/?scene=harbor&area=mill');
+  for (const areas of [{ 'a b"': { zone: here } }, { quay: null }, { quay: { zone: 7 } }, 'quay']) assert.ok((await at({ scenes: { harbor: { areas } } })).$('link-scene').hidden, JSON.stringify(areas));
 });
 
 test('opened to travel (#travel): the panel is open and has the focus, once', async () => {
@@ -633,6 +704,25 @@ test('opened to travel (#travel): the panel is open and has the focus, once', as
   const q = await open(api, 'http://test/');
   assert.ok(!q.$('view-play').classList.contains('panel-open'));
   assert.ok(q.document.activeElement === q.$('action-input'));
+});
+
+test('where the world says what is one step away: that first, the rest behind a line that opens', async () => {
+  const api = playApi({ ids: true, zones: { 'z-1': '北港', 'z-2': '小徑', 'z-3': '高塔', 'z-4': '荒野' } });
+  api.signIn('p_a');
+  const names = (p, id) => p.$(id).querySelectorAll('.travel-name').map((x) => x.textContent);
+  const plain = await open(api);
+  assert.deepEqual([names(plain, 'travel-list'), plain.$('travel-near').hidden, plain.$('travel-far').hidden], [['小徑', '高塔', '荒野'], true, true]);
+  api.near.add('z-3'); for (const z of ['z-2', 'z-3', 'z-4']) api.unseen.add(z);
+  const p = await open(api);
+  assert.deepEqual([names(p, 'travel-list'), names(p, 'travel-far-list')], [['高塔'], ['小徑', '荒野']]);
+  assert.deepEqual([p.$('travel-near').hidden, p.$('travel-far').hidden, p.$('travel-far').open], [false, false, false]);
+  assert.equal(p.$('travel-far-heading').textContent, '遠處（2）');
+  p.$('travel-far').open = true; p.$('btn-refresh-status').click(); await settle(80);
+  assert.ok(p.$('travel-far').open);                                 // as the player left it
+  p.$('travel-far-list').querySelectorAll('button')[1].click(); p.$('btn-travel-go').click(); await settle(80);
+  assert.equal(api.player('p_a').zone, 'z-4');
+  api.unseen.delete('z-2');
+  assert.ok((await open(api)).$('travel-far').open);                 // who has been about has it open
 });
 
 test('the notice changed while an answer was given from the header: the new one has to be answered, and is not closed', async () => {
@@ -689,7 +779,7 @@ test('a zone open to everyone is called that, and what it does not do is said be
   assert.match(b.textContent, /小徑直達/);
   assert.match(b.getAttribute('aria-label'), /直達/);
   b.click();
-  assert.match(p.$('travel-confirm-text').textContent, /直達「小徑」.*不算爬塔進度，不會開放後面的區域/);
+  assert.match(p.$('travel-confirm-text').textContent, /直達「小徑」？\n不算爬塔進度，也不會開放後續區域/);
   api.direct.clear();
   p.$('btn-refresh-status').click(); await settle(80);
   assert.ok(p.$('travel-confirm').hidden);                      // the question was about something else than what the list says now
@@ -793,7 +883,7 @@ test('voided for no reason of the words: said to be looked into, and the same wo
     const asked = () => api.requests.filter((r) => r.line === 'GET /turns/t_1').length, n = asked();
     await p.say('走回村子');
     assert.ok(asked() > n);
-    assert.equal(api.posts().length, stands ? 1 : 2);
+    assert.equal(api.posts().length, 1);
     if (stands) { assert.match(p.$('story-log').textContent, /你回到村子/); assert.equal(p.$('action-input').value, ''); }
   }
 });
@@ -847,7 +937,7 @@ test('the same words again: while the server is asked about the last ones nothin
   assert.equal(api.requests.filter((r) => r.line === 'GET /turns/t_1').length, 1);
   p.$('btn-travel-go').click();
   look.release(); await settle(160);
-  assert.equal(api.posts().length, 2);
+  assert.equal(api.posts().length, 1);
   assert.ok(!p.$('btn-send').disabled || api.streams.length > 1);
 });
 
@@ -864,8 +954,8 @@ test('moved to another zone while the server was asked about the last ones: the 
   p.$('btn-refresh-status').click(); await settle(80);
   look.release(); await settle(120);
   assert.equal(api.posts().length, 1);
-  assert.equal(p.$('action-input').value, '往前走');
-  assert.match(p.$('action-error').textContent, words('error.zone_changed'));
+  assert.equal(p.$('action-input').value, '');
+  assert.match(p.$('turn-status').textContent, words('error.checking'));
   assert.ok(!p.$('btn-send').disabled);
 });
 
@@ -876,7 +966,7 @@ test('on the way to another zone nothing is sent', async () => {
   const move = api.rule('POST /travel', { hold: true });
   p.$('travel-list').querySelector('button').click(); p.$('btn-travel-go').click(); await settle();
   assert.ok(p.$('btn-send').disabled);
-  assert.match(p.$('turn-status').textContent, /正在換區/);
+  assert.match(p.$('turn-status').textContent, /換區後再送出/);
   await p.say('往前走');
   assert.equal(api.posts().length, 0);
   assert.equal(p.$('action-input').value, '往前走');
@@ -884,6 +974,22 @@ test('on the way to another zone nothing is sent', async () => {
   assert.ok(!p.$('btn-send').disabled);
   await p.say('往前走');
   assert.equal(api.posts().length, 1);
+});
+
+test('a step that does not count yet is said under its own turn, now and when the page is opened again', async () => {
+  const api = playApi({ ids: true });
+  api.signIn('p_a');
+  let p = await open(api);
+  const said = () => p.$('story-log').textContent.split('這步未生效，請重做。').length - 1;
+  await p.say('把箱子搬上去');
+  api.commit('t_1', '你把箱子搬了上去。', { unconfirmed: { code: 'step_unconfirmed', message: '別的字' } }); api.streams.at(-1).now(); await settle(80);
+  assert.equal(said(), 1);
+  await p.say('再搬一次');
+  api.commit('t_2', '箱子放穩了。'); api.streams.at(-1).now(); await settle(80);
+  assert.equal(said(), 1);
+  assert.doesNotMatch(p.$('story-log').textContent, /step_unconfirmed|別的字/);
+  p = await open(api); await settle(80);
+  assert.equal(said(), 1);
 });
 
 test('a voided turn that was found to stand by itself: the same words afterwards are a new turn', async () => {
@@ -914,7 +1020,7 @@ test('a voided turn of before this page was opened is asked about too, and it is
     assert.doesNotMatch(p.$('story-log').textContent, /沒有任何改變/);
     if (stands) api.commit('t_1', '你回到村子。', { corrected: { code: 'corrected', message: '' } });
     await p.say('走回村子');
-    assert.equal(api.posts().length, stands ? 1 : 2);
+    assert.equal(api.posts().length, 1);
     if (stands) { assert.match(p.$('story-log').textContent, /你回到村子/); await p.say('走回村子'); assert.equal(api.posts().length, 2); }
   }
 });
@@ -948,14 +1054,13 @@ test('no answer about the last ones: that is said meanwhile, and after a while t
   globalThis.setTimeout = (fn, ms, ...a) => (ms === 10000 ? (later.push(fn), 0) : timeout(fn, ms, ...a));
   api.rule('GET /turns/t_1', { hold: true });
   await p.say('往前走');
-  assert.match(p.$('turn-status').textContent, /正在核對/);
-  assert.equal(later.length, 1);
-  later[0](); await settle(80);
+  assert.match(p.$('turn-status').textContent, /核對上次結果中/);
+  assert.ok(later.length > 0);
+  later.forEach((fn) => fn()); await settle(80);
   assert.ok(!p.$('btn-send').disabled);
   assert.equal(api.posts().length, 1);
-  assert.equal(p.$('action-input').value, '往前走');
-  assert.notEqual(p.$('action-error').textContent, '');
-  assert.doesNotMatch(p.$('turn-status').textContent, /正在核對/);
+  assert.equal(p.$('action-input').value, '');
+  assert.equal(p.$('turn-status').textContent, t('error.network'));
 });
 
 test('the window a scene’s page opened for the sign-in ends without one: it goes on to where that page is said, and nowhere else does', async () => {
@@ -969,6 +1074,9 @@ test('the window a scene’s page opened for the sign-in ends without one: it go
     assert.equal(p.text().includes(t('login.error.not_member')), !marked);
   }
 });
+
+/** The waits after which it is said that a turn takes long, for each time that began: 20 s and 45 s together (a quiet stream is given up after 20 s too). */
+const slowWaits = (p) => p.late.flatMap((x, i) => (x[0] === 20000 && p.late[i + 1]?.[0] === 45000 ? [[x, p.late[i + 1]]] : []));
 
 test('a sign-in that ends on the text client clears the mark left in that window', async () => {
   const api = playApi();
@@ -985,7 +1093,7 @@ test('cancelled, sent again at once, refused, taken, and slow: each time it says
   assert.equal(says(), t('turn.running'));
   p.$('btn-cancel-turn').click(); await settle();
   api.void('t_1', 'cancelled'); api.streams.at(-1).now(); await settle(80);
-  assert.equal(says(), t('void.cancelled.began'));
+  assert.equal(says(), t('turn.voided', { reason: t('void.cancelled') }));
   p.late.length = 0;
   api.rule('POST /turns', { before: LAST_TURN, times: 2 }); p.slow = true;
   await p.say('往回走');
@@ -998,8 +1106,8 @@ test('cancelled, sent again at once, refused, taken, and slow: each time it says
   const [status, put] = [p.$('turn-status'), []];
   const own = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(status), 'textContent');
   Object.defineProperty(status, 'textContent', { configurable: true, get() { return own.get.call(this); }, set(v) { put.push(v); own.set.call(this, v); } });
-  const from = p.late.findIndex(([ms]) => ms === 20000), [short, long] = p.late.slice(from);      // (a quiet stream is given up after 45 s too)
-  assert.deepEqual([p.late.filter(([ms]) => ms === 20000).length, long[0]], [1, 45000]);
+  assert.equal(slowWaits(p).length, 1);
+  const [[short, long]] = slowWaits(p);
   short[1](); await settle(); api.streams.at(-1).send(1002, 'queued', { position: 0 }); await settle(80);      // (something that changes nothing: drawn again)
   long[1](); await settle(); p.looked(); await settle(80);
   assert.deepEqual(put, [t('turn.slow.1'), t('turn.slow.2')]);   // each is written once: it is read out once
@@ -1011,9 +1119,10 @@ test('cancelled, sent again at once, refused, taken, and slow: each time it says
 test('refused each time: the words are in the input again, why is said, and one press sends them', async () => {
   const api = playApi({ ids: true }); api.signIn('p_a');
   const p = await open(api);
-  api.rule('POST /turns', { before: LAST_TURN, times: 5 });
-  await p.say('往前走');
-  assert.equal(api.posts().length, 5); assert.equal(api.turnsOf('p_a').length, 0);
+  const busy = api.rule('POST /turns', { before: LAST_TURN, times: 1e6 });
+  const clock = passing(api);
+  await p.say('往前走'); await settle(3000); busy.times = 0; clock.stop();
+  assert.ok(api.posts().length > 12); assert.equal(api.turnsOf('p_a').length, 0);
   assert.equal(p.$('action-input').value, '往前走');
   assert.ok(p.$('turn-status').textContent.startsWith(t('error.last_turn')));
   p.button(t('play.retrySubmit')).click(); await settle(80);
@@ -1021,12 +1130,60 @@ test('refused each time: the words are in the input again, why is said, and one 
   assert.equal(new Set(api.posts().map((r) => r.body.client_turn_id)).size, 1);
 });
 
+/** Eight seconds of the clock go by with every send. */
+function passing(api, ms = 8000) {
+  const { now } = Date; let more = 0;
+  Date.now = () => now() + more;
+  api.passing = () => { more += ms; };
+  const clock = { sleep(by) { more += by; }, stop() { Date.now = now; } }; clocks.push(clock);
+  return clock;
+}
+
+test('the phone was put away while it was sent again and again: awake, nothing is sent, the words are in the input, and why is said', async () => {
+  const api = playApi({ ids: true }); api.signIn('p_a');
+  const p = await open(api); p.slow = true; const clock = passing(api, 0);
+  api.rule('POST /turns', { before: LAST_TURN });
+  await p.say('往前走'); clock.sleep(180000);
+  p.held.splice(0).forEach((go) => go()); await settle(80);
+  assert.equal(api.posts().length, 1); assert.equal(api.turnsOf('p_a').length, 0);
+  assert.equal(p.$('action-input').value, '往前走'); assert.equal(p.$('turn-status').textContent, t('error.late'));
+  p.$('action-form').dispatchEvent({ type: 'submit', preventDefault() {} }); await settle(80);      // the player still wants it
+  assert.equal(api.turnsOf('p_a').length, 1);
+});
+
+test('stopped after an answer was lost: not that it was cancelled, for the server may have it', async () => {
+  const api = playApi({ ids: true }); api.signIn('p_a');
+  const p = await open(api); p.slow = true;
+  api.rule('POST /turns', { after: 'network' }); UNSEEN(api);
+  await p.say('往前走'); p.$('btn-cancel-turn').click(); await settle(80);
+  assert.equal(api.turnsOf('p_a').length, 1);
+  assert.equal(p.$('turn-status').textContent, t('error.stopped.unsure'));
+  assert.match(p.$('story-log').textContent, words('error.stopped.unsure', 'turn.uncertain')); assert.ok(!p.text().includes(t('error.stopped')));
+});
+
+test('voided for no reason of theirs, said again, and refused meanwhile: the first turns out to stand, and there is no second', async () => {
+  for (const told of [false, true]) {
+    const api = playApi({ ids: true }); api.signIn('p_a');
+    const p = await open(api);
+    await p.say('往前走'); api.void('t_1', 'internal'); api.streams.at(-1).now(); await settle(80);
+    const check = api.rule('GET /turns/t_1', { hold: true });
+    await p.say('往前走'); assert.equal(p.$('turn-status').textContent, t('turn.looking'));
+    api.commit('t_1', '你回到村子。', { corrected: { code: 'corrected', message: '' } });
+    if (told) { p.looked(); await settle(80); }
+    check.release(); await settle(80);
+    if (!told) { p.button(t('play.check'))?.click(); await settle(80); }
+    assert.equal(api.turnsOf('p_a').length, 1, String(told));
+    assert.match(p.$('story-log').textContent, /你回到村子/); assert.deepEqual(p.story(), [['往前走', 'ok']]);
+    assert.deepEqual([p.$('action-input').value, p.$('btn-send').disabled], ['', false]);
+  }
+});
+
 /** The page with a turn that is being written; `says()`: the status line; `long(n)`: so long has it been written. */
 async function writing(more = {}) {
   const api = playApi({ ids: true }); api.signIn('p_a');
   const p = await open(api);
   await p.say('往前走'); api.run('t_1'); api.streams.at(-1).send(1001, 'started'); await settle();
-  const from = p.late.findIndex(([ms]) => ms === 20000), waits = p.late.slice(from, from + 2);
+  const [waits] = slowWaits(p);
   return Object.assign(p, { says: () => p.$('turn-status').textContent, long: async (n) => { waits[n - 1][1](); await settle(80); }, ...more });
 }
 
@@ -1068,11 +1225,36 @@ test('the server knows nothing of a turn that waited in the queue: that is said 
   }
 });
 
+test('sent again and again, and the player wants no more of it: it stops there, the words are in the input, and there is no turn', async () => {
+  const api = playApi({ ids: true }); api.signIn('p_a');
+  const p = await open(api); p.slow = true;
+  api.rule('POST /turns', { before: LAST_TURN, times: 1e6 });
+  p.$('action-input').value = '往前走';
+  assert.ok(p.$('btn-cancel-turn').hidden);
+  await p.say('往前走');
+  assert.ok(!p.$('btn-cancel-turn').hidden);
+  p.$('btn-cancel-turn').click(); await settle(80);
+  assert.equal(p.$('turn-status').textContent, t('error.stopped')); assert.ok(p.$('btn-cancel-turn').hidden);
+  const posts = api.posts().length; p.held.splice(0).forEach((go) => go()); await settle(200);
+  assert.equal(api.posts().length, posts);
+  assert.deepEqual([p.$('action-input').value, p.$('btn-send').disabled, api.turnsOf('p_a').length], ['往前走', false, 0]);
+});
+
+test('cancelled while the repeat is on its way, and that one is taken: the turn is cancelled', async () => {
+  const api = playApi({ ids: true }); api.signIn('p_a');
+  const p = await open(api); p.slow = true;
+  api.rule('POST /turns', { before: LAST_TURN });
+  await p.say('往前走');
+  const late = api.rule('POST /turns', { hold: true }); p.held.splice(0).forEach((go) => go()); await settle(80);
+  p.$('btn-cancel-turn').click(); await settle(); late.release(); await settle(80);
+  assert.equal(api.count('DELETE /turns/t_1'), 1);
+});
+
 test('words that were refused while something else was written stay, with a way to send them, whatever is sent next', async () => {
   for (const how of ['refused', 'another turn']) {
     const api = playApi({ ids: true }); api.signIn('p_a');
     const p = await open(api); p.slow = true;
-    if (how === 'refused') api.rule('POST /turns', { before: LAST_TURN, times: 5 }); else api.rule('POST /turns', { before: LAST_TURN });
+    api.rule('POST /turns', { before: LAST_TURN }); if (how === 'refused') api.rule('POST /turns', { before: [422, 'invalid_action'] });
     await p.say('第一句'); p.$('action-input').write('後來寫的');
     if (how === 'another turn') api.otherTab('p_a', '別處送的');
     for (let i = 0; i < 5; i += 1) { p.held.splice(0).forEach((go) => go()); await settle(80); }
@@ -1087,23 +1269,24 @@ test('words that were refused while something else was written stay, with a way 
 });
 
 test('words that are sent again after others: the story is in the order of the server, whatever became of the first send', async () => {
-  for (const [how, order] of [['refused', ['後來寫的', '第一句', '最後的']], ['never arrived', ['後來寫的', '第一句', '最後的']], ['arrived', ['第一句', '後來寫的', '最後的']]]) {
+  for (const [how, order] of [['refused', ['後來寫的', '第一句', '最後的']], ['never arrived', ['第一句', '後來寫的', '最後的']], ['arrived', ['第一句', '後來寫的', '最後的']]]) {
     const api = playApi({ ids: true }); api.signIn('p_a');
     const p = await open(api); p.slow = true;
-    if (how === 'refused') api.rule('POST /turns', { before: LAST_TURN, times: 5 });
-    else { if (how === 'arrived') api.rule('POST /turns', { after: 'network' }); api.rule('POST /turns', { before: 'network', times: how === 'arrived' ? 4 : 5 }); }
+    let unseen = null;
+    if (how === 'refused') { api.rule('POST /turns', { before: LAST_TURN }); api.rule('POST /turns', { before: [422, 'invalid_action'] }); }
+    else { api.rule('POST /turns', how === 'arrived' ? { after: 'network' } : { before: 'network' }); unseen = UNSEEN(api); }
     await p.say('第一句'); p.$('action-input').write('後來寫的');
     for (let i = 0; i < 5; i += 1) { p.held.splice(0).forEach((go) => go()); await settle(80); }
-    p.slow = false;
+    p.slow = false; unseen?.stop();
     if (how === 'arrived') api.commit('t_1');
     await p.say('後來寫的'); await p.end();
     const held = how === 'refused' ? api.rule('POST /turns', { hold: true }) : null;
-    p.button(t('play.retrySubmit'))?.click(); await settle(80);
+    p.button(t(held ? 'play.retrySubmit' : 'play.check'))?.click(); await settle(80);
     if (held) { assert.deepEqual(p.story().map(([x]) => x), order.slice(0, 2)); held.release(); await settle(80); }     // (at the end from when it is sent)
-    await p.end();
+    if (held) await p.end();
     await p.say('最後的'); await p.end();
     assert.deepEqual(p.story().map(([x]) => x), order, how);
-    assert.deepEqual(api.turnsOf('p_a').slice().sort((a, b) => a.seq - b.seq).map((x) => x.action), order, how);
+    assert.deepEqual(api.turnsOf('p_a').slice().sort((a, b) => a.seq - b.seq).map((x) => x.action), how === 'never arrived' ? order.slice(1) : order, how);
   }
 });
 
@@ -1129,6 +1312,225 @@ test('the answer to a cancellation comes when another turn is waited for: it say
   assert.doesNotMatch(p.$('notice').textContent, words('turn.cancelRequested'));       // (hidden again at once here: what it said is still in it)
 });
 
+test('the sign-in was another one for something else, while words are on their way: what became of these is not known', async () => {
+  const api = playApi({ ids: true }); api.signIn('p_a');
+  const p = await open(api); const post = api.rule('POST /turns', { hold: true, before: 'network' });
+  await p.say('往前走');
+  p.$('btn-support').click(); await settle(); p.$('support-input').value = '在嗎'; api.rule('POST /support/messages', { before: [409, 'view_changed'] });
+  p.$('support-form').dispatchEvent({ type: 'submit', preventDefault() {} }); await settle(120);
+  assert.match(p.$('notice').textContent, words('turn.uncertain')); post.release();
+});
+
+test('a list that comes late says of a turn that it waits, and it is done: the story has its answer, also while the next one is under way', async () => {
+  const api = playApi({ ids: true }); api.signIn('p_a');
+  const p = await open(api); p.slow = true;
+  api.atOnce = true; api.rule('POST /turns', { after: 'network' });
+  await p.say('第一句'); const list = api.rule(/^GET \/turns$/, { hold: true }); const me = api.rule('GET /me', { times: 2, before: 'network' });
+  p.$('btn-cancel-turn').click(); await settle(80);
+  api.commit('t_1', '第一句的回答。'); p.$('action-input').value = '';
+  await p.say('第二句'); assert.equal(api.turnsOf('p_a').length, 2);
+  list.release(); me.stop(); await settle(200); for (let i = 0; i < 4; i += 1) { p.held.splice(0).forEach((go) => go()); await settle(80); }
+  assert.match(p.$('story-log').textContent, /第一句的回答。/); assert.doesNotMatch(p.$('story-log').querySelectorAll('.turn')[0].textContent, /排隊中|等待回覆/);
+  await p.end('第二句的回答。'); await settle(80);
+  assert.deepEqual(p.story(), [['第一句', 'ok'], ['第二句', 'ok']]);
+});
+
+test('found to be done after they cancelled: that is what the status says from then on, also after they went somewhere else', async () => {
+  const api = playApi({ ids: true }); api.signIn('p_a');
+  const p = await open(api); p.slow = true; api.rule('POST /turns', { after: 'network' });
+  await p.say('往前走'); api.commit('t_1', '你到了河邊。'); p.$('btn-cancel-turn').click(); await settle(200);
+  const says = () => p.$('turn-status').textContent; assert.equal(says(), t('turn.committed')); assert.match(p.$('story-log').textContent, /你到了河邊。/); assert.equal(p.$('action-input').value, '');
+  p.document.querySelector('.travel-dest').click(); p.$('btn-travel-go').click(); await settle(160);
+  assert.equal(api.player('p_a').zone !== 'z-1', true); assert.doesNotMatch(says(), /已取消|停止/); assert.equal(api.count('DELETE /turns/'), 0);
+});
+
+test('the list says that a turn of another tab waits, and it is over by then: its answer is there after a while', async () => {
+  const api = playApi({ ids: true }); api.signIn('p_a');
+  const list = api.rule(/^GET \/turns$/, { hold: true }); const me = api.rule('GET /me', { hold: true });
+  const p = await open(api); api.otherTab('p_a', '別處送的', 'queued'); me.release(); await settle(80);      // (sent just after /me was read)
+  api.commit('t_1', '別處的回答。'); list.release(); await settle(200);
+  assert.match(p.$('story-log').textContent, /別處的回答。/); assert.ok(!p.$('btn-send').disabled);
+});
+
+test('without a stream the turn is asked for, and its end is the same end', async () => {
+  const api = playApi({ ids: true }); api.signIn('p_a');
+  const p = await open(api); api.rule(/^GET \/turns\/t_\d+\/events$/, { times: 1e6, before: [429, 'too_many_streams'] });
+  await p.say('往前走'); const n = api.count('GET /me'); api.commit('t_1', '到了。'); await settle(200);
+  assert.match(p.$('story-log').textContent, /到了。/); assert.ok(api.count('GET /me') > n); assert.ok(p.button('再問一次') || p.$('suggestions-list').textContent.includes('再問一次'));
+});
+
+test('found to be over after nobody knew of it: one entry, also after the same player signed in again', async () => {
+  const api = playApi({ ids: true }); api.signIn('p_a');
+  const p = await open(api); const unseen = LOST(api);
+  await p.say('只做一次'); assert.deepEqual(p.story(), [['只做一次', 'failed']]); p.$('action-input').write('別的字');
+  api.commit('t_1', '做了。'); unseen.stop(); p.button(t('play.check')).click(); await settle(120); assert.deepEqual(p.story(), [['只做一次', 'ok']]);
+  api.signIn('p_a'); p.looked(); await settle(200); assert.deepEqual(p.story(), [['只做一次', 'ok']]); assert.equal(p.$('action-input').value, '別的字');
+});
+
+test('nobody answers the send, and the list has its turn: it is that one, and nothing is sent twice', async () => {
+  const api = playApi({ ids: true }); api.signIn('p_a');
+  const p = await open(api); p.late.length = 0; api.rule('POST /turns', { hold: true, times: 9 });
+  await p.say('往前走'); for (const [ms, fn] of p.late.splice(0)) if (ms === 20000) fn(); await settle(200);
+  assert.equal(api.posts().length, 1); assert.equal(api.streams.length, 1); assert.deepEqual(p.story(), [['往前走', 'ok']]);
+});
+
+test('the turn that is taken up is over by another answer before it was read, and the next is under way: the late one follows nothing', async () => {
+  const api = playApi({ ids: true }); api.signIn('p_a'); api.otherTab('p_a', '別處送的', 'queued');
+  const read = api.rule('GET /turns/t_1', { hold: true });
+  const p = await open(api); assert.ok(p.$('btn-send').disabled);
+  p.$('btn-cancel-turn').click(); await settle(80); assert.ok(!p.$('btn-send').disabled);
+  await p.say('往前走'); assert.equal(api.streams.length, 1); read.release(); await settle(80);
+  assert.deepEqual(api.streams.map((s) => s.turnId), ['t_2']); assert.ok(p.$('btn-send').disabled);
+});
+
+test('said again while the first is being cancelled: that is waited for and said; done all the same, its answer is there and nothing goes twice', async () => {
+  const api = playApi({ ids: true }); api.signIn('p_a');
+  const p = await open(api); p.slow = true; api.atOnce = true; api.rule('POST /turns', { after: 'network' });
+  const naps = []; const set = globalThis.setTimeout; globalThis.setTimeout = (fn, ms, ...a) => (ms === 2500 ? (naps.push(fn), 0) : set(fn, ms, ...a));
+  await p.say('往前走'); p.$('btn-cancel-turn').click(); await settle(200);
+  assert.equal(api.count('DELETE /turns/t_1'), 1); assert.ok(!p.$('btn-send').disabled); assert.match(p.$('story-log').textContent, words('turn.cancelRequested')); assert.doesNotMatch(p.text(), words('error.stopped'));
+  await p.say('往前走'); assert.equal(p.$('turn-status').textContent, t('error.checking')); assert.equal(api.posts().length, 1);
+  api.commit('t_1', '你到了河邊。'); for (let i = 0; i < 3; i += 1) { naps.splice(0).forEach((fn) => fn()); await settle(120); }
+  assert.equal(api.posts().length, 1); assert.deepEqual(p.story(), [['往前走', 'ok']]); assert.match(p.$('story-log').textContent, /你到了河邊。/);
+  assert.equal(p.$('action-input').value, ''); assert.ok(!p.$('btn-send').disabled);
+});
+
+test('in a fight the buttons are what the server says one may do now, whatever the turns before it offered, or though there is none of them any more', async () => {
+  for (const turns of [0, 1]) {
+    const api = playApi({ ids: true }); const who = api.signIn('p_a'), drink = '喝回復藥水（剩 2 瓶）', moves = ['攻擊', '防守', '重擊', '逃跑'];
+    if (turns) api.commit(api.otherTab('p_a', '攻擊').id, '你揮了一下。', { suggestions: moves });      // (told by a server that knew of no drink; or the record was deleted)
+    who.fight = { foe: '石蟹', moves: [...moves, drink] };
+    const p = await open(api), said = () => p.$('suggestions-list').querySelectorAll('button').map((b) => b.textContent);
+    assert.deepEqual(said(), [...moves, drink]); assert.ok(!p.$('suggestions').hidden);
+    await p.say(drink); const s = api.streams.at(-1);
+    api.commit(s.turnId, '你喝了。', { suggestions: moves, fight: { foe: '石蟹', moves } }); s.now(); await settle(80);
+    assert.deepEqual(said(), moves);
+    await p.say('逃跑'); const last = api.streams.at(-1);
+    api.commit(last.turnId, '你逃掉了。', { suggestions: ['四處看看'], fight: null }); last.now(); await settle(80);
+    assert.deepEqual(said(), ['四處看看']);
+  }
+});
+
+test('a fight that ended on another page: its buttons are gone within the minute, whatever the last turn here offered', async () => {
+  const api = playApi({ ids: true }); const who = api.signIn('p_a'), moves = ['攻擊', '防守', '重擊', '逃跑'], fight = { foe: '石蟹', moves };
+  const p = await open(api); await p.say('攻擊石蟹'); const s = api.streams.at(-1);
+  api.commit(s.turnId, '你拉開架勢。', { suggestions: moves, fight }); s.now(); await settle(80);
+  assert.equal(p.$('suggestions-list').querySelectorAll('button').length, 4);
+  api.commit(api.otherTab('p_a', '逃跑').id, '你逃掉了。', { suggestions: [], fight: null }); assert.equal(who.fight, null);
+  await p.minute(); assert.ok(p.$('suggestions').hidden);
+  const asked = api.count('GET /me'); await p.minute(); assert.equal(api.count('GET /me'), asked);       // (and nothing is asked for once it is over)
+});
+
+test('the opening card is of the moment: what an event brings or takes away is there within the minute; nothing is asked for once the card is gone', async () => {
+  const api = playApi({ ids: true }); const who = api.signIn('p_a'); who.opening = 'z-1';
+  const p = await open(api);
+  assert.match(p.$('opening-card').textContent, /找到水車/);
+  who.nowThere = { quests: ['守住石階'], suggestions: ['去石階看看'] };                      // (an event began: no state of the player's is another)
+  await p.minute();
+  assert.match(p.$('opening-card').textContent, /守住石階/); assert.doesNotMatch(p.$('opening-card').textContent, /找到水車/);
+  assert.equal(p.$('suggestions-list').textContent, '去石階看看');
+  // Two looks, and the first one's answer comes last: it is older
+  const late = api.rule('GET /me', { hold: true });
+  p.every.filter(([ms]) => ms === 60000).at(-1)[1](); await settle();
+  who.nowThere = { quests: ['石階可以走了'], suggestions: [] }; await p.minute();
+  assert.match(p.$('opening-card').textContent, /石階可以走了/);
+  late.release(); await settle(80); assert.match(p.$('opening-card').textContent, /石階可以走了/);
+  // Nothing that is the same is drawn anew under the player's fingers
+  const button = p.document.querySelector('.travel-dest'); await p.minute(); assert.equal(p.document.querySelector('.travel-dest'), button);
+  await p.say('看看四周'); await p.end();
+  assert.ok(p.$('opening-card').hidden);
+  const asked = api.count('GET /me'); await p.minute(); assert.equal(api.count('GET /me'), asked);
+});
+
+test('a day later, checking still cannot restore or repost an unknown action', async () => {
+  const api = playApi({ ids: true }); api.signIn('p_a');
+  const p = await open(api); const clock = passing(api, 0);
+  const lost = [api.rule('POST /turns', { times: 5, before: 'network' }), UNSEEN(api)]; await p.say('走回村子'); lost.forEach((r) => r.stop()); clock.sleep(25 * 3600000);
+  const sent = api.posts().length;
+  p.$('action-input').write('別的草稿');
+  p.button(t('play.check')).click(); await settle(80);
+  assert.equal(p.$('action-input').value, '別的草稿');
+  assert.ok(!p.button(t('play.retrySubmit')));
+  assert.ok(!p.button(t('play.putBack')));
+  await p.say('走回村子');
+  assert.equal(api.posts().length, sent);
+  assert.equal(p.$('action-input').value, '');
+});
+
+test('the bag: shown as the server counts it, read again after a turn, with a line for what changed hands; no such part where nobody counts', async () => {
+  const api = playApi({ ids: true });
+  api.signIn('p_a');
+  const plain = await open(api);
+  assert.ok(plain.$('bag-panel').hidden);
+  api.player('p_a').bag = { money: 1400, currency: '枚', items: [{ name: '燈油', count: 1, unit: '瓶', about: '快用完了' }] };
+  const p = await open(api);
+  const rows = () => p.$('bag-list').querySelectorAll('li').map((x) => x.textContent);
+  assert.deepEqual([p.$('bag-panel').hidden, p.$('bag-money').textContent, rows()], [false, '1,400 枚', ['燈油快用完了1 瓶']]);
+  await p.say('我買燈。');
+  api.player('p_a').bag = { money: 0, currency: '枚', items: [] };
+  api.commit(api.streams.at(-1).turnId, '他把燈遞給你。', { trade: { gave: '1400 枚、燈油 1 瓶', got: '燈 1 盞' } }); api.streams.at(-1).now(); await settle(80);
+  assert.deepEqual([p.$('bag-money').textContent, rows()], ['0 枚', ['背包是空的。']]);
+  assert.equal(p.$('story-log').querySelector('.turn-trade').textContent, '交出 1400 枚、燈油 1 瓶，拿到 燈 1 盞。');
+  assert.equal((await open(api)).$('story-log').querySelector('.turn-trade').textContent, '交出 1400 枚、燈油 1 瓶，拿到 燈 1 盞。');      // of a turn of before too
+  await p.say('我把燈賣掉。');
+  api.commit(api.streams.at(-1).turnId, '他收下燈，數了錢給你。', { no_trade: true }); api.streams.at(-1).now(); await settle(80);
+  const lines = (q) => q.$('story-log').querySelectorAll('.turn-trade').map((x) => x.textContent);
+  assert.equal(lines(p).at(-1), '未成交，背包不變。');                    // whatever the story says
+  assert.equal(lines(await open(api)).at(-1), '未成交，背包不變。');
+  await p.say('我走走。');
+  api.commit(api.streams.at(-1).turnId, '你走了一段。', { trade: { gave: '', got: '繩子 1 捆' }, made_up: '麵包 2 條' }); api.streams.at(-1).now(); await settle(80);
+  assert.equal(lines(p).at(-1), '已補發任務用品：麵包 2 條。拿到 繩子 1 捆。');
+  await p.say('我看看海。');
+  api.commit(api.streams.at(-1).turnId, '海很平。'); api.streams.at(-1).now(); await settle(80);
+  assert.equal(lines(p).length, 3);
+});
+
+test('withdrawal after reopening waits for the previous choice, even on a slow connection', async () => {
+  const api = playApi({ ids: true }), player = api.signIn('p_a');
+  player.consent = { state: 'declined', version: 1, current_version: 1, question: '可以嗎？', notice: '說明' };
+  const fetch = api.fetch;
+  let release;
+  const waiting = new Promise((go) => { release = go; });
+  api.fetch = async (url, init) => {
+    if (init.method === 'PUT' && JSON.parse(init.body).collect) await waiting;
+    return fetch(url, init);
+  };
+  const p = await open(api);
+  p.$('btn-consent').click(); p.$('btn-consent-agree').click(); await settle();
+  p.$('btn-consent-close').click(); p.$('btn-consent').click(); p.$('btn-consent-decline').click(); await settle();
+  release(); await settle(180);
+  assert.deepEqual(api.requests.filter((r) => r.line === 'PUT /me/consent').map((r) => r.body.collect), [true, false]);
+  assert.equal(player.consent.state, 'declined');
+  assert.match(p.$('notice').textContent, words('consent.saved.declined'));
+});
+
+test('a status response sent before withdrawal cannot restore the old consent', async () => {
+  const api = playApi({ ids: true }), player = api.signIn('p_a');
+  player.consent = { state: 'granted', version: 1, current_version: 1, question: '可以嗎？', notice: '說明' };
+  const p = await open(api);
+  const late = api.rule('GET /me', { hold: true });
+  p.$('btn-refresh-status').click(); await settle();
+  p.$('btn-consent').click(); p.$('btn-consent-decline').click(); await settle(100);
+  late.release(); await settle(100); p.$('btn-consent').click();
+  assert.equal(p.$('consent-current').textContent, t('consent.current.declined'));
+});
+
+test('two web tabs request the consent lock in click order, even with the first PUT still in flight', async () => {
+  const api = playApi({ ids: true }), player = api.signIn('p_a'), locks = originLocks();
+  player.consent = { state: 'granted', version: 1, current_version: 1, question: '可以嗎？', notice: '說明' };
+  const ready = (w) => { w.navigator = { locks }; };
+  const a = await open(api, undefined, { ready }), b = await open(api, undefined, { ready });
+  const first = api.rule('PUT /me/consent', { hold: true });
+  a.$('btn-consent').click(); a.$('btn-consent-decline').click(); await settle();
+  a.$('btn-consent-close').click(); a.$('btn-consent').click(); a.$('btn-consent-agree').click();
+  b.$('btn-consent').click(); b.$('btn-consent-decline').click();
+  const calls = locks.names.length;
+  first.release(); await settle(200);
+  assert.deepEqual(api.requests.filter((r) => r.line === 'PUT /me/consent').map((r) => r.body.collect), [false, true, false]);
+  assert.equal(calls, 3);
+  assert.equal(player.consent.state, 'declined');
+});
+
 test('a background view change warns when pending words return to an empty input', async () => {
   const api = playApi({ ids: true });
   api.signIn('p_a');
@@ -1138,7 +1540,7 @@ test('a background view change warns when pending words return to an empty input
   api.rule('GET /me', { before: [409, 'view_changed'] });
   p.looked(); await settle(120);
   post.release(); await settle(120);
-  assert.equal(p.$('action-input').value, '甲句');
+  assert.equal(p.$('action-input').value, '');
   assert.match(p.$('notice').textContent, words('error.view_changed.unsure', 'turn.uncertain'));
 });
 
@@ -1195,9 +1597,10 @@ test('closing and reopening the notice cannot start a second write ahead of the 
   const late = api.rule('PUT /me/consent', { hold: true });
   p.$('btn-consent').click(); p.$('btn-consent-agree').click(); await settle();
   p.$('btn-consent-close').click(); p.$('btn-consent').click();
-  assert.ok(p.$('btn-consent-decline').disabled);
-  late.release(); await settle(80);
-  p.$('btn-consent').click(); p.$('btn-consent-decline').click(); await settle(80);
+  p.$('btn-consent-decline').click(); await settle();
+  assert.equal(api.count('PUT /me/consent'), 1);
+  late.release(); await settle(120);
+  assert.deepEqual(api.requests.filter((r) => r.line === 'PUT /me/consent').map((r) => r.body.collect), [true, false]);
   assert.equal(player.consent.state, 'declined');
 });
 
@@ -1281,11 +1684,11 @@ test('the same words are checked again if a void is corrected during backoff', a
   const p = await open(api);
   await p.say('走');
   api.void('t_1', 'server_restarted'); api.streams.at(-1).now(); await settle(80);
-  const post = api.rule('POST /turns', { before: [503, 'zone_busy'], hold: true });
+  const post = api.rule('GET /turns/t_1', { hold: true });
   await p.say('走');
   assert.equal(post.held.length, 1);
   api.commit('t_1', '已經走了', { corrected: { code: 'corrected' } });
-  post.release(); await settle(160);
+  p.looked(); await settle(100); post.release(); await settle(160);
   assert.equal(api.turnsOf('p_a').length, 1);
   assert.match(p.$('story-log').textContent, /已經走了/);
   assert.ok(!p.$('btn-send').disabled);
@@ -1362,7 +1765,7 @@ test('a failed send before history arrives does not strand the active turn', asy
   assert.equal(api.streams.length, 1);
   await p.end('先前的回答');
   assert.match(p.$('story-log').textContent, /先前的回答/);
-  assert.equal(p.$('action-input').value, '下一句');
+  assert.equal(p.$('action-input').value, '');
 });
 
 test('a temporary error checking a correction leaves the next check scheduled', async () => {
@@ -1391,7 +1794,7 @@ test('a proxy 404 is no proof a voided turn is gone', async () => {
   globalThis.fetch = (url, init) => String(url).endsWith('/turns/t_1') ? new Response('proxy', { status: 404 }) : api.fetch(url, init);
   await p.say('走');
   assert.equal(api.posts().length, 1);
-  assert.equal(p.$('action-input').value, '走');
+  assert.equal(p.$('action-input').value, '');
 });
 
 test('a late withdrawal rechecks the choice after another tab moved', async () => {
@@ -1483,4 +1886,568 @@ test('a turn snapshot must belong to the turn being attached', async () => {
   const p = await open(api);
   assert.match(p.$('notice').textContent, words('error.network'));
   assert.equal(api.streams.length, 0);
+});
+
+test('the empty announcement hint stays through empty polls and leaves with the first notice', async () => {
+  const api = playApi({ ids: true }); api.signIn('p_a');
+  const p = await open(api);
+  const list = p.$('ann-list');
+  assert.equal(list.textContent, t('ann.empty'));
+  await p.minute();
+  assert.equal(list.textContent, t('ann.empty'));
+  api.announcements.push({ kind: 'notice', text: '歡迎' });
+  await p.minute();
+  assert.equal(list.children.length, 1);
+  assert.match(list.textContent, /歡迎/);
+});
+
+test('support can reopen when the same player signs in again', async () => {
+  const api = playApi({ ids: true }); api.signIn('p_a');
+  const { fetch } = api;
+  let available = false;
+  api.fetch = async (...args) => {
+    const response = await fetch(...args);
+    if (!String(args[0]).endsWith('/session')) return response;
+    const data = await response.json();
+    data.session.support = { available };
+    return Response.json(data, { headers: response.headers });
+  };
+  const p = await open(api);
+  const button = p.$('btn-support');
+  assert.ok(button.disabled);
+  assert.equal(button.textContent, t('header.supportUnavailable'));
+  available = true;
+  api.signIn('p_a'); p.looked(); await settle(160);
+  assert.ok(!button.disabled);
+  assert.equal(button.textContent, t('header.support'));
+  assert.equal(button.getAttribute('aria-label'), t('header.supportAria'));
+  button.click(); await settle();
+  assert.ok(p.$('support-dialog').open);
+});
+
+test('reloading a page of doubtful voids resumes correction checks without a new send', async () => {
+  const api = playApi({ ids: true }); api.signIn('p_a');
+  for (const code of ['internal', 'server_restarted', 'cancelled']) {
+    const tr = api.otherTab('p_a', code);
+    api.void(tr.id, code);
+  }
+  const history = api.rule('GET /turns', { hold: true });
+  const p = await open(api);
+  const later = [], timeout = globalThis.setTimeout;
+  globalThis.setTimeout = (fn, ms, ...a) => ms === 5000 ? (later.push(fn), 0) : timeout(fn, ms, ...a);
+  history.release(); await settle(160);
+  assert.deepEqual(p.story().map(([, status]) => status), ['failed', 'failed', 'failed']);
+  assert.equal(later.length, 1);
+  api.commit('t_1', '到了', { corrected: { code: 'corrected' } });
+  api.commit('t_2', '回來了', { corrected: { code: 'corrected' } });
+  await later[0](); await settle(80);
+  assert.deepEqual(p.story().map(([, status]) => status), ['ok', 'ok', 'failed']);
+  assert.match(p.$('story-log').textContent, /到了.*回來了/);
+  assert.equal(api.posts().length, 0);
+  assert.ok(!p.late.some(([ms]) => ms === 20000));
+});
+
+test('the same words committed in another tab do not clear a refused draft', async () => {
+  const api = playApi({ ids: true });
+  api.signIn('p_a');
+  const p = await open(api);
+  api.otherTab('p_a', '買燈');
+  await p.say('買燈');
+  assert.equal(api.posts()[0].status, 409);
+  await p.end();
+  assert.equal(p.$('action-input').value, '買燈');
+});
+
+test('finding a lost send does not clear the same words typed again', async () => {
+  const api = playApi({ ids: true });
+  api.signIn('p_a');
+  const p = await open(api);
+  const unseen = LOST(api);
+  await p.say('買燈');
+  assert.equal(p.$('action-input').value, '');
+  p.$('action-input').write('再買燈');
+  p.$('action-input').write('買燈');
+  api.commit('t_1', '好。');
+  unseen.stop(); api.signIn('p_a'); p.looked(); await settle(200);
+  assert.deepEqual(p.story(), [['買燈', 'ok']]);
+  assert.equal(p.$('action-input').value, '買燈');
+});
+
+test('a single named area uses the canonical scene link', async () => {
+  const api = playApi({ ids: true });
+  const { zone } = api.signIn('p_a');
+  const list = { scenes: { one: { areas: { quay: { zone } } } } };
+  const p = await open(api, 'http://test/', { scenes: async () => new Response(JSON.stringify(list)) });
+  assert.equal(p.$('link-scene').getAttribute('href'), '/clients/shell/?scene=one');
+});
+
+test('signing back in restores streamed actions and the resend button', async () => {
+  const api = playApi({ ids: true }); api.signIn('p_a');
+  const p = await open(api);
+  await p.say('走路'); await p.end('到了');
+  await p.say('買燈'); api.void('t_2', 'cancelled'); api.streams.at(-1).now(); await settle(80);
+  const story = [['走路', 'ok'], ['買燈', 'failed']];
+  assert.deepEqual(p.story(), story);
+  api.signIn('p_a'); p.looked(); await settle(200);
+  assert.deepEqual(p.story(), story);
+  p.$('action-input').write('');
+  p.button(t('play.resend')).click();
+  assert.equal(p.$('action-input').value, '買燈');
+  assert.equal(api.posts().length, 2);
+});
+
+for (const delayed of ['POST', 'stream']) {
+  test(`signing back in before the ${delayed} answer restores the action, resend and correction checks`, async () => {
+    const api = playApi({ ids: true }); api.signIn('p_a');
+    const p = await open(api);
+    const post = delayed === 'POST' && api.rule('POST /turns', { hold: true });
+    await p.say('買燈');
+    api.void('t_1', 'internal');
+    const later = [], timeout = globalThis.setTimeout;
+    globalThis.setTimeout = (fn, ms, ...a) => ms === 5000 ? (later.push(fn), 0) : timeout(fn, ms, ...a);
+    api.signIn('p_a'); p.looked(); await settle(200);
+    assert.deepEqual(p.story(), [['買燈', 'failed']]);
+    assert.ok(!p.button(t('play.resend')));
+    assert.equal(later.length, 1);
+    if (post) post.release(); else api.streams.at(-1).now();
+    await settle(80);
+    api.commit('t_1', '買到了', { corrected: { code: 'corrected' } });
+    await later[0](); await settle(80);
+    assert.deepEqual(p.story(), [['買燈', 'ok']]);
+    assert.equal(p.button(t('play.resend')), undefined);
+    assert.equal(api.posts().length, 1);
+  });
+}
+
+for (const when of ['before reload', 'between player and history reads', 'on correction']) {
+  test(`history shows the paid balance for a trade committed ${when}`, async () => {
+    const api = playApi({ ids: true }); api.signIn('p_a');
+    const bag = api.player('p_a').bag = { money: 100, currency: 'Shell', items: [] };
+    const tr = api.otherTab('p_a', '買燈');
+    function pay() {
+      bag.money = 80;
+      api.commit(tr.id, '已買燈', { trade: { gave: '20 Shell', got: '燈 1 盞' } });
+    }
+    if (when === 'before reload') pay();
+    if (when === 'between player and history reads') api.rule('GET /turns', { first: pay });
+    const correcting = when === 'on correction';
+    if (correcting) api.void(tr.id);
+    const history = correcting && api.rule('GET /turns', { hold: true });
+    const p = await open(api);
+    if (correcting) {
+      const checks = [], timeout = globalThis.setTimeout;
+      globalThis.setTimeout = (fn, ms, ...a) => ms === 5000 ? (checks.push(fn), 0) : timeout(fn, ms, ...a);
+      history.release(); await settle(80);
+      assert.equal(p.$('bag-money').textContent, '100 Shell');
+      pay();
+      await checks[0](); await settle(80);
+    }
+    assert.match(p.$('story-log').textContent, /已買燈/);
+    assert.equal(p.$('bag-money').textContent, '80 Shell');
+    assert.equal(api.requests.filter((r) => r.line === 'GET /me').length, when === 'before reload' ? 1 : 2);
+  });
+}
+
+test('one player read catches up with several newer commits on a history page', async () => {
+  const api = playApi({ ids: true }); api.signIn('p_a');
+  const bag = api.player('p_a').bag = { money: 100, currency: 'Shell', items: [] };
+  api.rule('GET /turns', { first() {
+    for (const action of ['買燈', '買燈油']) {
+      bag.money -= 20;
+      api.commit(api.otherTab('p_a', action).id);
+    }
+  } });
+  const p = await open(api);
+  assert.equal(p.$('bag-money').textContent, '60 Shell');
+  assert.equal(api.requests.filter((r) => r.line === 'GET /me').length, 2);
+});
+
+async function delayedLookup(api, p) {
+  api.rule('POST /turns', { after: 'network' });
+  api.rule('GET /me', { before: 'network', times: 4 });
+  const list = api.rule('GET /turns', { hold: true });
+  const me = api.rule('GET /me', { hold: true });
+  await p.say('買燈');
+  assert.equal(p.$('action-input').value, '');
+  return async () => { list.release(); await settle(80); me.release(); await settle(80); };
+}
+
+test('a lost send found while another is leaving is followed to its end', async () => {
+  const api = playApi({ ids: true }); api.signIn('p_a');
+  const p = await open(api);
+  const found = await delayedLookup(api, p);
+  api.commit('t_1', '已買');
+  const next = api.rule('POST /turns', { hold: true });
+  await p.say('走路'); await found();
+  next.release(); await settle(80);
+  api.commit('t_2', '到了'); api.streams.at(-1).now(); await settle(100);
+  assert.deepEqual(p.story(), [['買燈', 'ok'], ['走路', 'ok']]);
+  assert.match(p.$('story-log').textContent, /已買.*到了/);
+});
+
+test('a conflict naming the lost send replaces its retry entry only once', async () => {
+  const api = playApi({ ids: true }); api.signIn('p_a');
+  const p = await open(api);
+  const found = await delayedLookup(api, p);
+  api.rule('GET /turns/t_1', { first: () => api.commit('t_1', '已買') });
+  await p.say('走路'); await found();
+  assert.deepEqual(p.story(), [['買燈', 'ok']]);
+  assert.match(p.$('story-log').textContent, /已買/);
+  assert.equal(p.$('action-input').value, '走路');
+});
+
+test('a doubtful void found behind a newer send is checked for correction', async () => {
+  const api = playApi({ ids: true }); api.signIn('p_a');
+  const p = await open(api);
+  const later = [], timeout = globalThis.setTimeout;
+  globalThis.setTimeout = (fn, ms, ...a) => ms === 5000 ? (later.push(fn), 0) : timeout(fn, ms, ...a);
+  const found = await delayedLookup(api, p);
+  api.void('t_1');
+  await p.say('走路'); await found();
+  api.commit('t_2', '到了'); api.streams.at(-1).now(); await settle(80);
+  api.commit('t_1', '已買', { corrected: { code: 'corrected' } });
+  assert.equal(later.length, 1);
+  await later.shift()(); await settle(80);
+  assert.deepEqual(p.story(), [['買燈', 'ok'], ['走路', 'ok']]);
+  assert.match(p.$('story-log').textContent, /已買.*到了/);
+});
+
+test('retrying an earlier send finds the completed later one and takes back its untouched draft', async () => {
+  const api = playApi({ ids: true }); api.signIn('p_a');
+  const p = await open(api);
+  const missed = api.rule('POST /turns', { times: 5, before: 'network' });
+  const offline = UNSEEN(api);
+  await p.say('問路'); missed.stop(); offline.stop();
+  const unseen = LOST(api);
+  await p.say('買燈'); unseen.stop();
+  assert.deepEqual(p.story(), [['問路', 'failed'], ['買燈', 'failed']]);
+  assert.equal(p.$('action-input').value, '');
+  api.commit('t_1', '已買');
+  api.rule('POST /turns', { times: 5, before: 'network' });
+  p.button(t('play.check')).click(); await settle(160);
+  assert.deepEqual(p.story(), [['問路', 'failed'], ['買燈', 'ok']]);
+  p.$('action-form').dispatchEvent({ type: 'submit', preventDefault() {} }); await settle(80);
+  assert.equal(api.turnsOf('p_a').length, 1);
+  assert.equal(p.$('action-input').value, '');
+});
+
+// A lost the POST response. B opens the same turn. Keep the original retry even if the page removes it.
+for (const order of [
+  'login retry finish B A',
+  'retry login finish A B',
+  'finish B login retry A',
+  'retry finish A login B',
+  'finish B retry A login',
+]) test('first lost turn across tabs: ' + order, async () => {
+  const api = playApi({ ids: true }); api.signIn('p_a');
+  const a = await open(api);
+  const offline = LOST(api);
+  await a.say('買燈'); offline.stop();
+  const retry = a.button(t('play.check'));
+  const b = await open(api);
+  const other = api.streams.at(-1);
+  assert.ok(other);
+  for (const step of order.split(' ')) {
+    if (step === 'login') { api.signIn('p_a'); a.looked(); }
+    if (step === 'retry') retry.click();
+    if (step === 'finish') api.commit('t_1', '已買');
+    if (step === 'A') api.streams.findLast(s => s !== other && !s.signal.aborted)?.now();
+    if (step === 'B') other.now();
+    await settle(160);
+  }
+  for (const page of [a, b]) {
+    assert.deepEqual(page.story(), [['買燈', 'ok']]);
+    assert.match(page.$('story-log').textContent, /已買/);
+    assert.equal(page.$('action-input').value, '');
+  }
+  assert.equal(api.turnsOf('p_a').length, 1);
+});
+
+for (const draft of ['', '再看一下']) test('a correction retires the failed retry but leaves new typing: ' + draft, async () => {
+  const api = playApi({ ids: true }); api.signIn('p_a');
+  const p = await open(api);
+  const later = [], timeout = globalThis.setTimeout;
+  globalThis.setTimeout = (fn, ms, ...a) => ms === 5000 ? (later.push(fn), 0) : timeout(fn, ms, ...a);
+  await p.say('走');
+  api.void('t_1'); api.streams.at(-1).now(); await settle(80);
+  api.rule('GET /turns/t_1', { before: 'network' });
+  const sending = p.say('走');
+  if (draft) p.$('action-input').write(draft);
+  await sending;
+  assert.ok(p.button(t('play.check')));
+  assert.equal(api.posts().length, 1);
+  api.commit('t_1', '已經走了', { corrected: { code: 'corrected' } });
+  await later.shift()(); await settle(80);
+  assert.deepEqual(p.story(), [['走', 'ok']]);
+  assert.equal(p.button(t('play.retrySubmit')), undefined);
+  assert.ok(!p.$('turn-status').classList.contains('is-error'));
+  assert.equal(p.$('action-input').value, draft);
+});
+
+test('a real page timeout cannot run after teardown', async (t) => {
+  const api = playApi({ ids: true }); api.signIn('p_a');
+  await open(api);
+  let fired = false;
+  setTimeout(() => { fired = true; }, 1);
+  t.after(async () => {
+    await new Promise(resolve => realTimeout(resolve, 10));
+    assert.equal(fired, false);
+  });
+});
+
+test('a correction does not discard another action that reached the server', async () => {
+  const api = playApi({ ids: true }); api.signIn('p_a');
+  const p = await open(api);
+  await p.say('走');
+  api.void('t_1'); api.streams.at(-1).now(); await settle(80);
+  api.rule('POST /turns', { after: 'network' });
+  api.rule('GET /me', { before: 'network', times: 4 });
+  const list = api.rule(/^GET \/turns$/, { first: () => {
+    api.commit('t_1', '已經走了', { corrected: { code: 'corrected' } });
+    api.commit('t_2', '又走了');
+  }, hold: true });
+  await p.say('再走');
+  list.release(); await settle(160);
+  assert.deepEqual(p.story(), [['走', 'ok'], ['再走', 'ok']]);
+  assert.match(p.$('story-log').textContent, /已經走了.*又走了/);
+});
+
+test('stopping a retry shows the zone found by the background check even without an active turn', async () => {
+  const api = playApi({ ids: true }); api.signIn('p_a');
+  const p = await open(api);
+  p.slow = true;
+  api.rule('POST /turns', { before: 'network' });
+  await p.say('問路');
+  Object.assign(api.player('p_a'), { zone: 'z-2', version: 4 });
+  p.$('btn-cancel-turn').click(); await settle(160);
+  assert.match(p.$('place').textContent, /小徑/);
+});
+
+test('both commits stay visible when the correction check beats the repeat POST response', async () => {
+  const api = playApi({ ids: true }); api.signIn('p_a');
+  const p = await open(api);
+  const later = [], timeout = globalThis.setTimeout;
+  globalThis.setTimeout = (fn, ms, ...a) => ms === 5000 ? (later.push(fn), 0) : timeout(fn, ms, ...a);
+  await p.say('買燈');
+  api.void('t_1'); api.streams.at(-1).now(); await settle(80);
+  const repeat = api.rule('POST /turns', { hold: true });
+  await p.say('再買燈');
+  api.commit('t_1', '第一盞', { corrected: { code: 'corrected' } });
+  api.commit('t_2', '第二盞');
+  await later.shift()(); await settle(80);
+  repeat.release(); await settle(160);
+  assert.deepEqual(p.story(), [['買燈', 'ok'], ['再買燈', 'ok']]);
+  assert.match(p.$('story-log').textContent, /第一盞.*第二盞/);
+});
+
+test('R7: another sign-in with the same character changes credentials, not the live story', async () => {
+  const api = playApi({ ids: true }); api.generations = true;
+  api.signIn('p_a');
+  const p = await open(api);
+  await p.say('走');
+  const stream = api.streams.at(-1), row = p.document.querySelector('.turn');
+  api.signIn('p_a'); await p.looked(); await settle(160);
+  assert.equal(stream.signal.aborted, false);
+  assert.ok(p.document.querySelector('.turn') === row);
+  api.commit('t_1', '到了'); stream.now(); await settle(160);
+  assert.match(p.text(), /到了/);
+  assert.equal(api.requests.at(-1).view, api.view());
+});
+
+test('R7: a logout refused after another sign-in keeps the story and can be pressed again', async () => {
+  const api = playApi({ ids: true }); api.generations = true;
+  api.signIn('p_a');
+  api.commit(api.otherTab('p_a', '走').id, '到了');
+  const p = await open(api), row = p.document.querySelector('.turn');
+  api.signIn('p_a');
+  p.$('btn-logout').click(); await settle(160);
+  assert.equal(api.count('POST /auth/logout'), 1);
+  assert.ok(row && p.document.querySelector('.turn') === row);
+  assert.equal(p.$('btn-logout').disabled, false);
+  assert.match(p.$('notice').textContent, words('error.view_changed'));
+  p.$('btn-logout').click(); await settle(160);
+  assert.ok(p.over());
+});
+
+test('R7: a stale view on submit renews the character in place and keeps the submission id', async () => {
+  const api = playApi({ ids: true }); api.generations = true;
+  api.signIn('p_a');
+  api.commit(api.otherTab('p_a', '走').id, '到了');
+  const p = await open(api), row = p.document.querySelector('.turn');
+  api.signIn('p_a');
+  await p.say('買茶'); await settle(160);
+  assert.ok(row && p.document.querySelector('.turn') === row);
+  assert.deepEqual(api.posts().map(r => r.status), [409, 202]);
+  assert.equal(new Set(api.posts().map(r => r.body.client_turn_id)).size, 1);
+  assert.equal(api.posts().at(-1).view, api.view());
+});
+
+test('a refused combat order offers the available targets without sending one', async () => {
+  const api = playApi({ ids: true }); api.signIn('p_a');
+  const p = await open(api), moves = ['攻擊石蟹', '攻擊野狼'];
+  api.rule('POST /turns', { before: [422, 'fight_move', { details: { moves } }] });
+  await p.say('攻擊牠'); await settle(80);
+  const buttons = p.$('suggestions-list').querySelectorAll('button');
+  assert.deepEqual(buttons.map(b => b.textContent), moves);
+  buttons[1].click();
+  assert.equal(p.$('action-input').value, moves[1]);
+  assert.equal(api.streams.length, 0);
+});
+
+for (const edited of [false, true]) test('R8: a doubtful void never offers resend and a correction keeps new typing, edited=' + edited, async () => {
+  const api = playApi({ ids: true }); api.signIn('p_a');
+  const p = await open(api);
+  const later = [], timeout = globalThis.setTimeout;
+  globalThis.setTimeout = (fn, ms, ...a) => ms === 5000 ? (later.push(fn), 0) : timeout(fn, ms, ...a);
+  await p.say('買燈');
+  api.void('t_1'); api.streams.at(-1).now(); await settle(80);
+  assert.equal(p.button(t('play.resend')), undefined);
+  const input = p.$('action-input');
+  assert.equal(input.value, '');
+  if (edited) { input.write('買'); input.write('買燈'); }
+  api.commit('t_1', '已買', { corrected: { code: 'corrected' } });
+  await later.shift()(); await settle(80);
+  assert.deepEqual(p.story(), [['買燈', 'ok']]);
+  assert.equal(input.value, edited ? '買燈' : '');
+  if (!edited) {
+    p.$('action-form').dispatchEvent({ type: 'submit', preventDefault() {} }); await settle(80);
+    assert.equal(api.turnsOf('p_a').length, 1);
+  }
+});
+
+test('R8: retrying from the log does not consume identical new typing', async () => {
+  const api = playApi({ ids: true }); api.signIn('p_a');
+  const p = await open(api);
+  const offline = LOST(api);
+  await p.say('買燈'); offline.stop();
+  p.$('action-input').write('買燈');
+  api.commit('t_1', '已買');
+  p.button(t('play.check')).click(); await settle(160);
+  assert.deepEqual(p.story(), [['買燈', 'ok']]);
+  assert.equal(p.$('action-input').value, '買燈');
+});
+
+for (const corrected of ['t_1', 't_2']) test('R8: identical doubtful history entries cannot replace new typing: ' + corrected, async () => {
+  const api = playApi({ ids: true }); api.signIn('p_a');
+  for (let i = 0; i < 2; i += 1) api.void(api.otherTab('p_a', '買燈').id, 'internal');
+  const history = api.rule('GET /turns', { hold: true });
+  const p = await open(api);
+  const later = [], timeout = globalThis.setTimeout;
+  globalThis.setTimeout = (fn, ms, ...a) => ms === 5000 ? (later.push(fn), 0) : timeout(fn, ms, ...a);
+  history.release(); await settle(160);
+  const input = p.$('action-input');
+  input.write('問路');
+  assert.equal(p.button(t('play.resend')), undefined);
+  assert.equal(input.value, '問路');
+  api.commit(corrected, '已買', { corrected: { code: 'corrected' } });
+  await later.shift()(); await settle(80);
+  assert.equal(p.button(t('play.resend')), undefined);
+  assert.ok(p.$('btn-undo-fill').hidden);
+  assert.equal(input.value, '問路');
+});
+
+for (const edited of [false, true]) test('R8: support clears only the submitted draft, edited=' + edited, async () => {
+  const api = playApi({ ids: true }); api.signIn('p_a');
+  const p = await open(api);
+  p.$('btn-support').click(); await settle();
+  const post = api.rule('POST /support/messages', { hold: true });
+  const input = p.$('support-input');
+  input.write('第一句');
+  p.$('support-form').dispatchEvent({ type: 'submit', preventDefault() {} }); await settle();
+  assert.equal(post.held.length, 1);
+  if (edited) { input.write(''); input.write('第一句'); }
+  post.release(); await settle(80);
+  assert.equal(input.value, edited ? '第一句' : '');
+});
+
+for (const later of [false, true]) test('R9: undo cannot return a confirmed send, later=' + later, async () => {
+  const api = playApi({ ids: true }); api.signIn('p_a');
+  api.void(api.otherTab('p_a', '問路').id, 'cancelled');
+  const p = await open(api), offline = api.rule('GET /turns', { hold: true, times: Infinity });
+  api.rule('POST /turns', { after: 'network' });
+  api.rule('POST /turns', { times: 4, before: 'network' });
+  api.rule('GET /me', { times: Infinity, before: 'network' });
+  await p.say('買燈');
+  const input = p.$('action-input'), undo = p.$('btn-undo-fill');
+  assert.equal(input.value, '');
+  p.button(t('play.resend')).click();
+  assert.equal(input.value, '問路');
+  if (!later) { undo.click(); assert.equal(input.value, '問路'); }
+  api.commit('t_2', '已買'); offline.release(); await settle(200);
+  assert.deepEqual(p.story().at(-1), ['買燈', 'ok']);
+  if (later) { assert.ok(undo.hidden); undo.click(); }
+  assert.equal(input.value, '問路');
+});
+
+
+draftCases(async () => {
+  const api = playApi({ ids: true }); api.signIn('p_a');
+  const p = await open(api);
+  return { api, send: p.say, input: () => p.$('action-input').value,
+    retry: () => Boolean(p.button(t('play.retrySubmit')) || p.button(t('play.resend'))) };
+});
+
+test('R10: retrying a refused submission retires its undo before the next answer', async () => {
+  const api = playApi({ ids: true }); api.signIn('p_a');
+  api.void(api.otherTab('p_a', '問路').id, 'cancelled');
+  const p = await open(api);
+  api.rule('POST /turns', { before: [429, 'rate_limited'] });
+  await p.say('買燈');
+  p.button(t('play.resend')).click();
+  const undo = p.$('btn-undo-fill');
+  assert.equal(undo.hidden, false);
+  const post = api.rule('POST /turns', { hold: true });
+  p.button(t('play.retrySubmit')).click(); await settle(80);
+  assert.equal(post.held.length, 1);
+  assert.equal(undo.hidden, true);
+  undo.click();
+  assert.equal(p.$('action-input').value, '問路');
+  post.release(); await settle(80);
+});
+
+test('R11: holding Enter does not send a returned action into another zone', async () => {
+  const api = playApi({ ids: true });
+  const me = api.signIn('p_a');
+  const p = await open(api);
+  const input = p.$('action-input');
+  Object.assign(me, { zone: 'z-2', version: 4 });
+  input.write('買一瓶藥水');
+  input.key('Enter'); await settle(100);
+  assert.equal(input.value, '買一瓶藥水');
+  input.key('Enter', { repeat: true }); await settle(100);
+  assert.deepEqual(api.posts().map((r) => r.status), [409]);
+  assert.equal(input.value, '買一瓶藥水');
+  input.key('Enter'); await settle(100);
+  assert.deepEqual(api.posts().map((r) => r.status), [409, 202]);
+});
+
+test('R11: an expired unknown action only checks history, including on the next press', async (ctx) => {
+  const api = playApi({ ids: true });
+  api.signIn('p_a');
+  const p = await open(api);
+  api.rule('POST /turns', { before: 'network' });
+  await p.say('買一瓶藥水');
+  const later = Date.now() + 86400000;
+  ctx.mock.method(Date, 'now', () => later);
+  for (let i = 0; i < 2; i++) {
+    await p.say('買一瓶藥水');
+    assert.equal(api.posts().length, 1);
+    assert.match(p.$('turn-status').textContent, /只查詢.*不會重送/);
+  }
+});
+
+test('R11: expired support messages do not promise a turn lookup', async (ctx) => {
+  const api = playApi({ ids: true });
+  api.signIn('p_a');
+  const p = await open(api);
+  p.$('btn-support').click(); await settle();
+  const input = p.$('support-input');
+  input.write('在嗎');
+  api.rule('POST /support/messages', { times: 5, before: 'network' });
+  input.key('Enter'); await settle(200);
+  const later = Date.now() + 86400000;
+  ctx.mock.method(Date, 'now', () => later);
+  input.key('Enter'); await settle(80);
+  assert.equal(api.count('POST /support/messages'), 5);
+  assert.match(p.$('support-error').textContent, /新訊息/);
 });

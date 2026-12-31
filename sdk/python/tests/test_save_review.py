@@ -1373,7 +1373,7 @@ flag_rules:
     def test_a_refused_flag_is_said_by_what_refused_it(self):
         """A player reads the notes of a turn: not what a model wrote where a flag's name should be, nor the flag of a quest that waits."""
         w = self.make_world(memory=False)
-        for proposed, noted, told in (("白狼是兇手", "未宣告", "海風吹過堤面，遠處傳來水聲。"), ("wolf_named", "條件不符", "一隻水鳥落在木樁上，抖了抖翅膀。"),
+        for proposed, noted, told in (("白狼是兇手", "未宣告", "海風吹過堤面，遠處傳來水聲。"), ("wolf_named", "未宣告", "一隻水鳥落在木樁上，抖了抖翅膀。"),
                                       ("harbor_bell_rung", "harbor_bell_rung（已成立）", "雲層裂開一道縫，石階慢慢亮起來。")):
             with self.subTest(proposed):
                 w.layer.world_flags["zone-a"].add("harbor_bell_rung")

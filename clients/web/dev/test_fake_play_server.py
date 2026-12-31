@@ -308,6 +308,15 @@ class FakePlayServerTest(unittest.TestCase):
         self.assertIsNone(c.call("GET", "/play/v1/me")[1]["me"]["opening"],
                           "null once the zone's first turn has committed")
 
+    def test_a_step_that_does_not_count_yet_is_said_with_the_commit(self):
+        client = self.player()
+        for action, said in (("沒確認地把箱子搬上去", True), ("把箱子搬上去", False)):
+            tid, name, done = self.run_turn(client, action)
+            turn = client.call("GET", "/play/v1/turns")[1]["items"][0]
+            self.assertEqual((name, turn["status"]), ("committed", "committed"))
+            for told in (done, turn):
+                self.assertEqual(told.get("unconfirmed", {}).get("code"), "step_unconfirmed" if said else None)
+
     def test_a_turn_voided_and_corrected_to_committed(self):
         c = self.player()
         tid = c.call("POST", "/play/v1/turns", {"client_turn_id": str(uuid.uuid4()), "action": "請更正這回合"})[1]["turn"]["id"]
@@ -497,13 +506,14 @@ class FakePlayServerTest(unittest.TestCase):
         world.phantoms, world.linger = 0, 40.0                    # (0.4 s at the speed of these tests)
         c = self.player()
         send = lambda action: c.call("POST", "/play/v1/turns", {"client_turn_id": str(uuid.uuid4()), "action": action})  # noqa: E731
-        tid = send("寫得很慢")[1]["turn"]["id"]
-        while c.call("GET", f"/play/v1/turns/{tid}")[1]["turn"]["status"] != "running":
-            pass
-        self.assertEqual(c.call("DELETE", f"/play/v1/turns/{tid}")[0], 202)
-        self.assertEqual(c.events(f"/play/v1/turns/{tid}/events")[-1][2]["error"]["code"], "cancelled")     # it ends at once
+        for _ in range(2):                                        # the second is taken at once
+            tid = send("寫得很慢")[1]["turn"]["id"]
+            while c.call("GET", f"/play/v1/turns/{tid}")[1]["turn"]["status"] != "running":
+                pass
+            self.assertEqual(c.call("DELETE", f"/play/v1/turns/{tid}")[0], 202)
+            self.assertEqual(c.events(f"/play/v1/turns/{tid}/events")[-1][2]["error"]["code"], "cancelled")     # it ends at once
         status, data, _ = send("再一句")
-        self.assertEqual((status, data["error"]["code"], data["error"]["message"]), (503, "server_busy", LAST_TURN))
+        self.assertEqual((status, data["error"]["code"], data["error"]["details"]), (503, "server_busy", {"reason": "last_turn"}))
         time.sleep(0.45)
         self.assertEqual(send("再一句")[0], 202)
 

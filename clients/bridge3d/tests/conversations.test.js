@@ -1,3 +1,4 @@
+import { draftCases } from '../../web/tests/drafts.js';
 // What a scene shows and keeps, with the real bridge and the player API in memory: whose record a turn goes to, what
 // becomes of the drafts, and that nothing of one player is left for the next.
 import { test } from 'node:test';
@@ -85,7 +86,7 @@ test('5: a send that had arrived, on a server that says so: out of the input; wh
     const w = scene({ api: playApi({ ids: true }) });
     await w.bridge.connect();
     w.api.rule('POST /turns', { after: 'network' });
-    w.api.rule('POST /turns', { times: 4, before: 'network' });
+    w.api.rule('GET /turns', { times: 1, before: 'network' });
     if (typed) w.bridge.on('turn-failed', () => w.book.write('守門人', { text: typed }));
     assert.equal(await w.say('守門人', '在嗎'), 'network');
     await settle(80);
@@ -99,7 +100,7 @@ test('5: a send that had arrived, on a server that says so: out of the input; wh
   }
 });
 
-test('5: on a server that cannot say so the words stay, and sending them again only finds the turn they made', async () => {
+test('5: on a server that cannot say so unknown words stay in the record and are not sent again', async () => {
   for (const end of ['committed', 'voided']) {
     const w = scene({ recheckDelays: [], api: playApi() });
     await w.bridge.connect();
@@ -111,17 +112,16 @@ test('5: on a server that cannot say so the words stay, and sending them again o
     else { w.api.void('t_1'); w.api.streams.at(-1).now(); await settle(); }
     w.play();
     const story = w.told('守門人');
-    assert.equal(w.book.draft('守門人').text, '在嗎');
-    assert.equal(await w.say('守門人'), null);
-    w.play();
-    assert.deepEqual(w.told('守門人'), story);                 // the same record, once
-    assert.equal(w.book.draft('守門人').text, end === 'committed' ? '' : '在嗎');
+    assert.equal(w.book.draft('守門人').text, '');
+    assert.ok(story.includes('failed'));
+    assert.equal(await w.say('守門人', '在嗎'), 'checking');
+    assert.equal(w.api.posts().length, 1);
     assert.equal(w.api.turnsOf('p_a').length, 1);
     w.bridge.close();
   }
 });
 
-test('5: signed out in between, the records are gone: then the turn is shown when the words find it', async () => {
+test('5: signed out in between, an unidentified send stays in the record only', async () => {
   const w = scene({ api: playApi() });
   await w.bridge.connect();
   w.api.rule('POST /turns', { after: 'network' });
@@ -134,10 +134,9 @@ test('5: signed out in between, the records are gone: then the turn is shown whe
   w.api.signIn('p_a');
   await w.bridge.connect();
   await settle();
-  assert.deepEqual([w.told('守門人'), w.book.draft('守門人').text], [[], '在嗎']);
-  await w.say('守門人');
-  w.play();
-  assert.deepEqual(w.told('守門人'), ['在嗎', REPLY]);
+  assert.deepEqual([w.told('守門人'), w.book.draft('守門人').text], [['在嗎', 'failed'], '']);
+  assert.equal(await w.say('守門人', '在嗎'), 'checking');
+  assert.equal(w.api.posts().length, 1);
   assert.equal(w.api.turnsOf('p_a').length, 1);
 });
 
@@ -187,7 +186,7 @@ test('8: voided, then corrected: one record, without the notice and without the 
     w.api.streams[0].now();
     await settle();
     assert.deepEqual(w.told('守門人'), ['走回村子', 'void']);
-    assert.deepEqual([w.book.draft('守門人').mode, w.book.draft('守門人').text], ['act', '走回村子']);
+    assert.equal(w.book.draft('守門人').text, '');
     if (typed) w.book.write('守門人', { text: typed });
     w.api.commit('t_1', REPLY, { corrected: { code: 'corrected', message: '' } });
     await w.bridge.connect();
@@ -244,7 +243,7 @@ test('8: words given back that could not be sent again are still those of the vo
   assert.equal(w.book.draft('守門人').text, '');
 });
 
-test('2-9: given back, sent again and refused: it still belongs to the voided turn, whose correction takes it out', async () => {
+test('2-9: a doubtful void never returns to the input, in either mode', async () => {
   for (const [mode, text] of [['talk', '在嗎'], ['act', '走回村子']]) {
     const w = scene({ recheckDelays: [] });
     await w.bridge.connect();
@@ -252,11 +251,8 @@ test('2-9: given back, sent again and refused: it still belongs to the voided tu
     w.api.void('t_1');
     w.api.streams[0].now();
     await settle();
-    for (const code of ['world_paused', 'zone_full']) {
-      w.api.rule('POST /turns', { before: [503, code] });
-      assert.equal(await w.say('守門人'), code);
-      assert.deepEqual([w.book.draft('守門人').mode, w.book.draft('守門人').text], [mode, text]);
-    }
+    assert.equal(w.book.draft('守門人').text, '');
+    assert.equal(w.api.posts().length, 1);
     w.api.commit('t_1', REPLY, { corrected: { code: 'corrected', message: '' } });
     await w.bridge.connect();
     await settle();
@@ -308,7 +304,7 @@ test('the view changed: what the server said goes, words not sent stay; for anot
   }
 });
 
-test('the view changed while a send waits: its words are in the input again; it had arrived: they go when the turn says so', async () => {
+test('the view changed while a send waits: the record changes only when its turn is found', async () => {
   for (const arrived of [false, true]) {
     const w = scene();
     await w.bridge.connect();
@@ -322,12 +318,12 @@ test('the view changed while a send waits: its words are in the input again; it 
     w.holdNaps = false;
     const looked = w.bridge.connect();
     assert.equal(await sending, 'view_changed');
-    assert.equal(w.book.draft('守門人').text, '在嗎');
+    assert.equal(w.book.draft('守門人').text, '');
     await looked;
     await settle(80);
     w.play();
-    assert.equal(w.book.draft('守門人').text, arrived ? '' : '在嗎');
-    assert.deepEqual(w.told('守門人'), arrived ? ['在嗎', '他抬起頭。', '守門人：門還開著。'] : []);
+    assert.equal(w.book.draft('守門人').text, '');
+    assert.deepEqual(w.told('守門人'), arrived ? ['在嗎', '他抬起頭。', '守門人：門還開著。'] : ['在嗎', 'failed']);
     assert.equal(w.api.posts().length, 1);
   }
 });
@@ -421,7 +417,7 @@ test('left with words that could not go back, and a send nobody answered: the ne
   const [recall, kept] = JSON.parse(JSON.stringify([w.bridge.remember(), w.book.unsent()]));
   w.api.signIn('p_a');
   const v = scene({ api: w.api, who: null, recall, kept });
-  assert.deepEqual([v.told('鐵匠'), v.book.draft('鐵匠').text, v.book.draft('守門人').text], [['太快', 'failed'], '別的字', '在嗎']);
+  assert.deepEqual([v.told('鐵匠'), v.book.draft('鐵匠').text, v.book.draft('守門人').text], [['太快', 'failed'], '別的字', '']);
   await v.bridge.connect();
   await settle(80);
   await finish(v);
@@ -465,6 +461,13 @@ test('what was kept has two drafts for one character, as nobody here writes it: 
   assert.deepEqual(book.lines('鐵匠').map((l) => [l.type, l.text]), [['said', '後一句'], ['note', undefined]]);
 });
 
+test('a scene of several zones: what was said stays with whom it was said to, in their zone only', () => {
+  const book = createConversations({ names: new Map([['守門人', 'z-1'], ['磨坊主', 'z-2']]), zone: 'z-1' });
+  const turn = (id, npc, zone) => ({ submissionId: id, npc, near: null, kind: 'talk', words: `話${id}`, zone, resumed: false });
+  assert.deepEqual([['a', '守門人', 'z-1'], ['b', '磨坊主', 'z-2'], ['c', '守門人', 'z-2'], ['d', '守門人', 'z-9']].map((x) => book.event('turn-start', turn(...x))), ['守門人', '磨坊主', GENERAL, null]);
+  assert.deepEqual(['守門人', '磨坊主', GENERAL].map((name) => book.lines(name).map((l) => l.text)), [['話a'], ['話b'], ['話c']]);
+});
+
 test('older drafts and failed entries follow the scene name after whitespace folding', () => {
   const name = '林\u3000安';
   const words = { drafts: [[name, { mode: 'talk', text: '草稿', from: null }]],
@@ -476,4 +479,152 @@ test('older drafts and failed entries follow the scene name after whitespace fol
     assert.equal(book.unsent().failed[0].name, '林 安');
     assert.ok(book.lines('林 安').length);
   }
+});
+
+test('regression: conversations route a folded talk name to the original scene name', async () => {
+  const name = '林\u3000安';
+  const w = page({ npcNames: [name] });
+  const book = createConversations({ names: [name], zone: 'z-1' });
+  for (const type of TURN_EVENTS) w.bridge.on(type, (e) => book.event(type, e));
+  await w.bridge.connect();
+  await w.bridge.talk(name, '早');
+  await settle();
+  assert.equal(book.waiting.name, name);
+  assert.deepEqual(book.lines(name).map((l) => l.text), ['早']);
+  assert.deepEqual(book.lines(GENERAL), []);
+});
+
+test('regression: conversations keep an action when the guest says the same words', () => {
+  const book = createConversations({ names: ['A'], zone: 'z', guests: true });
+  book.confirm();
+  book.write('A', { mode: 'act', text: '走' });
+  book.event('identity', { reason: 'signed_out' });
+  book.write('A', { mode: 'talk', text: '走' });
+  book.confirm();
+  assert.deepEqual([book.draft('A').mode, book.draft('A').text], ['talk', '走']);
+  assert.deepEqual(book.unsent().failed.map(({ kind, words }) => [kind, words]), [['act', '走']]);
+});
+
+test('a move beside the input does not supersede words given back from an earlier turn', () => {
+  const book = createConversations({ zone: 'z' });
+  const ask = { submissionId: 'a', zone: 'z', kind: 'act', words: '門幾點開？', seq: 1 };
+  const rest = { submissionId: 'b', zone: 'z', kind: 'act', words: '住宿', seq: 2 };
+  for (const late of [false, true]) {
+    book.clear();
+    book.event('turn-start', ask);
+    if (!late) book.event('turn-void', ask);
+    book.take(GENERAL, { mode: 'act', text: rest.words });
+    book.event('turn-start', rest);
+    book.event('turn-done', { ...rest, parts: [] });
+    if (late) book.event('turn-void', ask);
+    assert.equal(book.draft(GENERAL).text, ask.words);
+  }
+});
+
+test('a move beside the input is not a draft if voided while away', async () => {
+  const w = scene();
+  await w.bridge.connect();
+  w.book.take(GENERAL, { mode: 'act', text: '住宿' });
+  await w.bridge.act('住宿', { near: GENERAL });
+  await settle();
+  const [recall, kept] = JSON.parse(JSON.stringify([w.bridge.remember(), w.book.unsent()]));
+  w.bridge.close();
+  w.api.void('t_1');
+  const v = scene({ api: w.api, recall, kept });
+  await v.bridge.connect();
+  await settle(80);
+  assert.deepEqual(v.told(GENERAL), ['住宿', 'void']);
+  assert.equal(v.book.draft(GENERAL).text, '');
+  v.bridge.close();
+});
+
+test('a legacy server corrects the zone while waiting: the record and its reply follow', async () => {
+  const w = page();
+  w.api.accepts = null;
+  const book = createConversations({ names: new Map([['守門人', 'z-1'], ['磨坊主', 'z-2']]) });
+  const waiting = [];
+  for (const type of TURN_EVENTS) w.bridge.on(type, (e) => {
+    book.event(type, e);
+    if (type === 'turn-progress' && e.zone === 'z-2') waiting.push(book.waiting?.name);
+  });
+  await w.bridge.connect();
+  Object.assign(w.api.player('p_a'), { zone: 'z-2', version: 4 });
+  await w.bridge.talk('守門人', '在嗎');
+  await settle();
+  await finish(w);
+  while (book.next()) { /* show the reply */ }
+  assert.deepEqual([...new Set(waiting)], [GENERAL]);
+  assert.deepEqual(book.lines('守門人'), []);
+  assert.deepEqual(book.lines(GENERAL).map((l) => l.text), ['在嗎', '他抬起頭。', '門還開著。']);
+  w.bridge.close();
+});
+
+test('a scene accepts an iterable cast in its zone', () => {
+  const book = createConversations({ names: new Set(['A']), zone: 'z' });
+  assert.equal(book.event('turn-start', { submissionId: 'a', npc: 'A', zone: 'z', kind: 'talk', words: 'Hi' }), 'A');
+});
+
+test('a turn corrected to a scene zone with no characters stays in general history', () => {
+  const book = createConversations({ names: new Map([['A', 'z-1']]), zones: ['z-1', 'z-2'] });
+  const turn = { submissionId: 'a', npc: 'A', zone: 'z-1', kind: 'talk', words: 'Hi' };
+  book.event('turn-start', turn);
+  book.event('turn-done', { ...turn, zone: 'z-2', parts: [
+    { kind: 'narration', text: 'He looks up.' }, { kind: 'line', who: 'A', text: 'Hello.' },
+  ] });
+  while (book.next()) { /* show the reply */ }
+  assert.deepEqual(book.lines('A'), []);
+  assert.deepEqual(book.lines(GENERAL).map((l) => l.text), ['Hi', 'He looks up.', 'Hello.']);
+  assert.equal(book.event('turn-start', { ...turn, submissionId: 'b', zone: 'z-3' }), null);
+});
+
+for (const end of ['turn-done', 'turn-void']) test('R8: a later sequence cannot consume another submission’s identical draft on ' + end, () => {
+  const book = createConversations({ zone: 'z' });
+  const first = { submissionId: 'a', zone: 'z', kind: 'act', words: '問路', seq: 1 };
+  const next = { ...first, submissionId: 'b', seq: 2, resumed: true, settled: true };
+  book.event('turn-start', first);
+  book.event('turn-void', first);
+  book.event('turn-start', next);
+  book.event(end, { ...next, parts: [] });
+  assert.equal(book.draft(GENERAL).text, first.words);
+  book.event('turn-done', { ...first, parts: [] });
+  assert.equal(book.draft(GENERAL).text, '');
+});
+
+test('R8: once offered, a replayed cancellation is a draft even across reloads', () => {
+  const book = createConversations({ zone: 'z' });
+  const first = { submissionId: 'a', zone: 'z', kind: 'act', words: '問路', seq: 1, resumed: true, settled: true };
+  book.event('turn-start', first);
+  book.event('turn-void', first);
+  assert.equal(book.draft(GENERAL).text, first.words);
+  const restored = createConversations({ zone: 'z', kept: book.unsent() });
+  for (const page of [book, restored]) {
+    const other = { ...first, submissionId: 'b', seq: 2 };
+    page.event('turn-start', other);
+    page.event('turn-done', { ...other, parts: [] });
+    assert.equal(page.draft(GENERAL).text, first.words);
+  }
+});
+
+
+draftCases(async () => {
+  const w = scene({ api: playApi({ ids: true }), recheckDelays: [] });
+  await w.bridge.connect();
+  return { api: w.api, send: (text) => w.say('守門人', text), input: () => w.book.draft('守門人').text, close: () => w.bridge.close() };
+});
+
+test('R11: a lookup-only press is not a refusal on reload', async () => {
+  const w = scene({ api: playApi({ ids: true }), recheckDelays: [] });
+  await w.bridge.connect();
+  await w.say('守門人', '買一支箭');
+  w.api.void('t_1', 'internal');
+  w.api.streams.at(-1).now(); await settle(100);
+  assert.equal(await w.say('守門人', '買一支箭'), 'checking');
+  const recall = w.bridge.remember();
+  w.bridge.close();
+  assert.equal(recall.unsettled[0].refused, false);
+  const next = scene({ api: w.api, who: null, recall });
+  await next.bridge.connect();
+  assert.equal(await next.say('守門人', '買一支箭'), 'checking');
+  assert.equal(next.api.posts().length, 1);
+  next.bridge.close();
 });

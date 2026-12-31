@@ -19,12 +19,14 @@ A problem is `(kind, what the retry asks for)`: `kind` is a code for the host's 
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Callable
 
 from theseed.core.text import visible_form
 
+from .hanzi import QUOTED_PAIRS, strays, to_traditional
 from .speech import JSON_RE
 from .speech import REPLY_FIELDS as _FIELDS
 from .speech import SENTENCE_ENDS, spoken  # noqa: F401
@@ -71,6 +73,19 @@ def length_units(text: str) -> int:
     return len(_UNIT_RE.findall(text))
 
 
+def _without_marks(text: str) -> str:
+    """For placeholders and field names only, not script checks or display."""
+    if text.isascii():
+        return text
+    composed = unicodedata.normalize("NFC", text)
+    # Keep real accents, but still see through marks interleaved in a field or decorating every letter.
+    plain = "".join(ch for ch in text if unicodedata.category(ch) not in ("Mn", "Me"))
+    if composed != text and not _leaks_schema(plain) and not _IDENTIFIER_RE.fullmatch(plain) \
+            and not any(unicodedata.category(ch) in ("Mn", "Me") for ch in composed):
+        return composed
+    return plain
+
+
 def _placeholder(text: str) -> bool:
     bare = _EDGE_RE.sub("", text)
     return bool(_PLACEHOLDER_RE.fullmatch(bare) or _IDENTIFIER_RE.fullmatch(bare))
@@ -110,8 +125,15 @@ def _simplified(ch: str) -> bool:
     return False
 
 
-#: what stands in one pair of quotation marks, the innermost first
-_QUOTED_PAIRS = tuple(map(re.compile, ("『([^『』]+)』", "「([^「」]+)」", "“([^“”]+)”", '"([^"\n]+)"')))
+def strays_put_right(texts: list[str], context: "Context", asked: str) -> tuple[list[str], int]:
+    """`texts` with the simplified characters that slipped into them written the Traditional way (`hanzi`), and how many were:
+    for a world told in Traditional Chinese alone, and never one written in the other. `asked` is what the model read (the
+    author's words, everybody's names, the player's): what stands there so stays so."""
+    if context.language != "zh-Hant" or not any(map(strays, texts)) or _written_in_simplified(context.world_text()):
+        return texts, 0
+    known = "\n".join((asked, context.world_text(), context.known_text()))
+    done = [to_traditional(text, known) for text in texts]
+    return [text for text, _ in done], sum(n for _, n in done)
 
 
 def _less_quoted(text: str, known: str) -> str:
@@ -119,7 +141,7 @@ def _less_quoted(text: str, known: str) -> str:
     letters or more, or a shorter one that stands by itself (`『龙门』`). A character or two in common with it is no
     quotation; whatever stands between two quotation marks, two letters or more, as it stands there with its own
     punctuation (`『龙、门、铁、锁』`), is."""
-    for pair in _QUOTED_PAIRS:
+    for pair in QUOTED_PAIRS:
         text = pair.sub(lambda m: " " if len(_letters(m[1])) > 1 and m[1] in known else m[0], text)
     out, at = [], 0
     while at < len(text):
@@ -155,10 +177,11 @@ def _simplified_text(text: str, known: str = "") -> bool:
 
 def _foreign_runs(pattern: re.Pattern, text: str, known: str) -> list[str]:
     """The runs of a script in `text`, less what `known` (the pack's words, the player's) already holds."""
-    allowed = sorted(set(pattern.findall(known)), key=len, reverse=True)
+    allowed = set(pattern.findall(known))
     runs = []
     for run in pattern.findall(text):
-        for word in allowed:
+        present = (word for word in allowed if word in run)
+        for word in sorted(present, key=lambda w: (-len(w), run.index(w))):
             run = run.replace(word, " ")
         runs += run.split()
     return runs
@@ -237,11 +260,12 @@ def body_problem(narration: str, body: str, context: Context = Context()) -> tup
     seen = visible_form(narration)
     if not _letters(seen):
         return "empty", "上一段的 narration 沒有內容。請寫出完整的敘事。"
-    if _placeholder(seen):
+    if _placeholder(_without_marks(seen)):
         return "placeholder", "上一段的 narration 只是佔位文字。請寫出完整的敘事。"
-    if _leaks_schema(visible_form(body)):
+    visible = visible_form(body)
+    if _leaks_schema(_without_marks(visible)):
         return "schema", "上一段的內文混進了輸出格式的欄位。請只寫故事內容，照 schema 重新輸出。"
-    return _script_problem(visible_form(body), context)
+    return _script_problem(visible, context)
 
 
 def choice_problem(choice: str, body: str = "", context: Context = Context()) -> str | None:
@@ -261,9 +285,10 @@ def _choice_problem(choice: str, context: Context, mostly_han: bool) -> str | No
         return "empty"
     if len(set(letters)) == 1 and letters[0].isascii():
         return "placeholder"
-    if _placeholder(seen):
+    plain = _without_marks(seen)
+    if _placeholder(plain):
         return "placeholder"
-    if _leaks_schema(seen):
+    if _leaks_schema(plain):
         return "schema"
     if length_units(seen) > MAX_CHOICE_UNITS:
         return "long"

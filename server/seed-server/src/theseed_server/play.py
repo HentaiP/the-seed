@@ -15,7 +15,7 @@ it) and voided `server_restarted` otherwise. The model call is given up at the t
 the zone's queue goes on; the check time leaves the turn's last `commit_reserve` seconds to the save.
 
 Stream events are not stored: they are what a turn's record says now (`turn_events`), with ids fixed by what they are
-(a queued position counts down from 1000, `started` is 1001, `commit_unknown` 1002, then the end: `voided` 1003, or
+(what a queued turn is told of its wait counts up from 1, `started` is 1001, `commit_unknown` 1002, then the end: `voided` 1003, or
 the narration segments from 1003 and `committed` after them; a turn recorded voided and then corrected to committed, the
 world holding it, sends `corrected` 1004 past the `voided` it may have sent, then its narration from 1005). The ids only grow along a turn's life, and are the same after a restart, so a
 stream resumed with `Last-Event-ID` misses nothing and repeats nothing, and a first connection gets the turn's state as
@@ -44,9 +44,12 @@ is queued.
 from __future__ import annotations
 
 import base64
+import bisect
 import contextlib
+import copy
 import errno
 import hashlib
+import heapq
 import hmac
 import ipaddress
 import json
@@ -57,31 +60,43 @@ import secrets
 import stat
 import threading
 import time
+import urllib.error
 import uuid
+from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 
-from theseed.core.text import fold_name, safe_line, tells_of
-from theseed.fs import PackRoot
-from theseed.llm import ModelSet, bind_session, is_configured
+from theseed.core.errors import BudgetSpent, MalformedResponse, UnusableResponse
+from theseed.core.text import fold_name, safe_line
+from theseed.fs import PackRoot, open_beneath
+from theseed.llm import EndpointAdapter, ModelSet, NoRoom, TextBackedDecision, bind_session, is_configured, telling_refusals, told_of_refusals, too_many, unwrap
+from theseed.llm.client import TransportFailure
 from theseed.memory import TierPolicy
 from theseed.memory.stores import check_npc_id, check_zone_id
-from theseed.pack.analysis import shared_flags_of
-from theseed.session.engine import REASON_BAD_OUTPUT
+from theseed.pack.analysis import near_of, shared_flags_of
+from theseed.session.daytime import part_of
+from theseed.session.engine import REASON_BAD_OUTPUT, MemoryPace
+from theseed.session.fighting import NO_ROUND
+from theseed.session.flagcheck import unjudged
 from theseed.session.save import PackChanged, SaveError
-from theseed.session.shared import (CAST_REVALIDATION_REFUSED, FLAGS_REVALIDATION_REFUSED, MAX_HISTORY_TURNS,
+from theseed.session.shared import (BAG_KEY, CAST_REVALIDATION_REFUSED, FLAGS_REVALIDATION_REFUSED, MAX_HISTORY_TURNS,
                                     MAX_PLAYERS, MIN_NAME_CHARS, READ_BACK_TRIES,
                                     CommitUnknown, PlayerBusy, PlayerFileUnknown, PlayerRemoving, PlayerState,
-                                    SharedSave, SharedWorld, SharedWorldError, UnknownPlayer, WorldNeedsReopen, reply_digest)
-from theseed.world import World, opening_text, zones_of_pack
-from theseed.world.state import begun_by, names_absent
+                                    EVENT_KIND, EventChanged, SharedSave, SharedWorld, SharedWorldError, UnknownPlayer, WorldNeedsReopen, reply_digest)
+from theseed.world import WeatherPace, World, opening_text, zones_of_pack
+from theseed.world.state import Reader, names_absent
 
+from . import play_sent
 from .play_discord import Discord, DiscordOverloaded, DiscordRefused, DiscordUnavailable
-from .play_names import ACTION_LINES, ACTION_MAX, APPEARANCE_MAX, MESSAGE_MAX, name_problem, normal_name, plain_text
 from .play_outside import OthersMayChange, Outside, looked_at
-from .play_store import (CONFLICTS, GENERATION, PLAY_DIR, PLAYER_FILE_BYTES, QUARANTINE, RESTORE, RESTORED, SET_ASIDE_RE, Daily, Files, StoreError, Window,
+from .play_names import (ACTION_LINES, ACTION_MAX, APPEARANCE_MAX, MESSAGE_MAX, name_problem, normal_name,
+                         plain_text)
+from .play_pace import TURN_TEXTS, Pace
+from .play_scenes import Scene, staged, staging_ok
+from .play_store import (CONFLICTS, GENERATION, PLAY_DIR, PLAYER_FILE_BYTES, QUARANTINE, RESTORE, RESTORED, SET_ASIDE_RE, Blocks, Daily, Files, StoreError, Window,
                          encode, load_key, parse_rfc3339, patiently, rfc3339, system_word)
 from .play_text import FORMAT, KEPT, kept, told, vouched
-from .play_usage import Tally, UsageLog
+from .play_usage import Counted, Tally, UsageLog
 from .settings import BUILTIN_RESERVED_NAMES, MAX_ZONE_QUEUE, Settings
 
 SESSION_COOKIE = "__Host-seed_play"
@@ -102,12 +117,15 @@ ANNOUNCEMENTS_KEPT = 1000
 IDEMPOTENCY_SECONDS = 86400
 SEGMENT_CHARS = 160
 HIGHLIGHTS = 10
+KEPT_BAGS = "kept-bags.json"               # `server/keep_bags.py` made it, and takes it away
+CHANGED = "發生了變化"                         # said of a zone when no more may be said of what happened there
 SESSION_TOUCH_SECONDS = 60
 RETENTION_EVERY_SECONDS = 3600
 #: how long NPC memory keeps a backup of what a consolidation took out (RFC-0003 §2.3, RFC-0004 §2.12): it may quote a
 #: player, so a shorter `action_retention_days` shortens it too, and a longer one never lengthens it
 MEMORY_BACKUP_DAYS = 30
 SUPPORT_REPLY_SECONDS = 180             # a reply still pending after this is failed (a support call that never returned)
+SUPPORT_WAITS_SECONDS = 60.0            # how long a reply waits for its place at the pace of the model calls
 MAX_SUPPORT_RUNNING = 8                 # support replies waited for at once, server-wide
 MAX_SUPPORT_CALLS = 24                  # ... and with those nobody waits for any more, whose calls run on
 SUPPORT_REPLY_MAX = 2000                # characters of one reply
@@ -115,8 +133,24 @@ SUPPORT_HISTORY = 20                    # earlier messages (and replies) of the 
 COMMIT_RESERVE_SECONDS = 10.0           # at most this much of a turn's time is kept for its save
 MODEL_ENDS_BEFORE = 0.3                 # ... and this share of it more, between the last model call and the commit check
 MAX_SESSIONS_PER_PLAYER = 10            # one player's sessions at most (a sign-in past it ends their least used)
+#: a foe fought in the 3D scene (`play.hunts`): how many a player may have begun at once and how many of those paid are remembered, how long one is
+#: good for (and how long it is remembered once it is paid), the least time between two that are paid, and how many may be begun a minute
+HUNTS_OPEN, HUNT_SECONDS, HUNT_EVERY_SECONDS, HUNTS_PER_MINUTE = 3, 600, 3, 30
+#: ... and how many ordinary blows' worth the quickest hand deals a second. What is sent sooner than that is only told to come again later, so a guess
+#: that is too low costs nobody anything
+HUNT_BLOWS_A_SECOND = 4
+#: a foe nobody can beat this long before its hunt is over is none
+HUNT_SPARE_SECONDS = 60
+#: a drink in a 3D scene (`play.loop`): how a page names one, and how long the player's file remembers it: far longer than a page sends one again (loop.js)
+DRINK_ID, DRINK_SECONDS = re.compile(r"[A-Za-z0-9-]{8,64}"), 3600
+LOOPS_PER_MINUTE = 40                   # ... and how many of its requests one player has a minute, all kinds together
+#: what a character has learned who was made before anybody asked, or while `play.loop` was off: all there is to learn, in a word every scene knows, and that they
+#: were here before, in one a page may greet them by
+LESSONS = ["lessons", "before"]
+LEARNED_MOST, LEARNED_RE = 24, re.compile(r"[a-z0-9][a-z0-9_-]{0,23}")
+REPLAYS_PER_MINUTE = 30
 TRAVELS_PER_MINUTE = 10                 # one player's travels a minute, whatever the rate limits say
-CANCEL_OUTAGE_SECONDS = 30.0            # a turn cancelled this long into a play nobody was answered in is the outage's doing
+CANCEL_OUTAGE_SECONDS = 30.0            # least wait for a cancellation to be evidence of an outage
 CONSENT_CHANGES_PER_MINUTE = 20         # one player's consent answers a minute (each writes players.json), always on
 NAME_FAILURES_PER_HOUR = 20             # failed character creations (invalid_name, name_taken) an hour, per player
 NOTES_LOGGED = 20                       # lines of what an open of the world did (or the pack warns of), logged at most
@@ -125,13 +159,19 @@ RECHECKS_AT_ONCE = 4                    # players Discord is asked about at once
 RECHECK_GRACE_SECONDS = 10              # how long past its time a recheck may be, the longest one question takes (RFC-0004
 RECHECK_WAIT_SECONDS = 3.0              # §2.3); after that a request waits this long for it, and is told to come again
 REVOKED_SESSIONS_KEPT = 50              # one player's sessions that ended with their membership, kept at most
-SUGGESTIONS_MAX, SUGGESTION_CHARS = 4, 40
+SUGGESTIONS_MAX, SUGGESTION_CHARS = 5, 40      # (five: the four moves of a fight, and a drink of what heals)
+FIGHT_TURNS_AT_ONCE = 8                  # ... and of all players together, under way: each writes the world, one after another
+FIGHT_TURNS_PER_MINUTE = 60             # one player's turns of a fight: most cost no model call, but each is written to the disk
+FIGHT_TEXT_SECONDS = 15.0               # how long one waits for its writer: past it the engine tells it
 OPENING_INTRO_CHARS, OPENING_QUESTS = 600, 5
-QUEUE_IDS = MAX_ZONE_QUEUE + 1          # a queued position p is event id QUEUE_IDS - p
+QUEUE_IDS = MAX_ZONE_QUEUE + 1          # the last id of a queued turn's events (`_queued_event`)
 STARTED_ID = QUEUE_IDS + 1
 UNKNOWN_ID = STARTED_ID + 1             # `commit_unknown`: the world could not tell whether the turn was committed
 END_ID = UNKNOWN_ID + 1                 # `voided`, or the first narration segment
 CORRECTED_ID = END_ID + 1               # `corrected`: a turn recorded voided that the world had committed
+FAIR_AFTER_SECONDS = 20.0                # a turn that waited this long goes before every later one, wherever it is (`_schedule`)
+USUAL_TURNS = 50                        # the last committed turns whose time says how long one takes (`_starts`)
+USUAL_LEAST = 5                         # ... and how many there have to be before a wait is told
 END_RETRY_SECONDS = 1.0                 # how often a turn's end that could not be written is written again
 REOPEN_RETRY_SECONDS = 5                # how often a world that could not be opened again is tried again
 MAX_ERASURE_LINE = 64 * 1024            # far more than one record
@@ -139,11 +179,15 @@ UNFINISHED_RETRY_SECONDS = 5            # how often what is begun of a player an
 SAVE_WAIT_AT_CLOSE = 120.0              # how long a stop waits for a save under way (the world is never closed under one)
 COMMIT_UNKNOWN = ("commit_unknown", "提交狀態未知：伺服器正在重新讀取世界存檔，確認後會更新這個回合。")
 CORRECTED = ("corrected", "這個回合先前顯示為作廢，伺服器確認世界已經寫入，現在改為已提交。")
+#: a committed turn a step of which nobody could confirm (`play.check_flags`): it can be done again, and which it was is not said
+UNCONFIRMED = ("step_unconfirmed", "這一步還沒算數，請再做一次。")
 WORLD_REOPENING = "世界正在重新開啟，請稍後再試。"
 TERMINAL = ("committed", "voided")
 #: what a request may say that an earlier server refused as unknown (`/session`'s `accepts`): the `zone` of a new turn, and
-#: the `version` of a consent answer; a client sends either only to a server that lists it
-ACCEPTS = ("turn_zone", "consent_version")
+#: the `version` of a consent answer, the `from_zone` of a move; a client sends any only to a server that lists it. With
+#: `play.scenes_file`, STAGING too: where the characters of the page's 3D scene stand
+ACCEPTS = ("turn_zone", "consent_version", "travel_from")
+STAGING = "turn_staging"
 LOGIN_ERRORS = ("denied", "state_invalid", "not_member", "unavailable")
 REFUSED_AT_COMMIT = "（伺服器：回合已取消、逾時或伺服器正在停止，本回合不提交）"
 RECORD_FAILED_AT_COMMIT = "（伺服器：回合紀錄無法寫入，本回合不提交）"
@@ -157,18 +201,37 @@ VOID_MESSAGES = {
     "revalidation_failed": "世界狀態在這個回合進行中改變了，回合已作廢，請重新送出。",
     "rule_violation": "這個回合不符合世界規則，已作廢，請換一個行動。",
     "model_unavailable": "模型服務暫時無法使用，回合已作廢，請稍後再送。",
+    "provider_busy": "現在人多，這句沒有送出去，請再送一次。",
     "server_restarted": "伺服器重新啟動，進行中的回合已作廢，請重新送出。",
     "internal": "伺服器內部錯誤，回合已作廢，請重新送出。",
 }
 #: codes of voided turns an earlier version wrote -> what a client is told
 OLD_VOID_CODES = {"other_player": "rule_violation"}
-#: void causes that are not the player's doing: the rate limits give the turn back (RFC-0004 §2.8)
-REFUNDED = {"queue_timeout", "turn_timeout", "revalidation_failed", "rule_violation", "model_unavailable",
-            "server_restarted", "internal"}
+#: `provider_busy` of a turn that had its plan and a narration, and waited to have it written again: it was sent (`details.unfinished`)
+UNFINISHED_MESSAGE = "現在人多，這句沒有寫完，請再送一次。"
+# A retry stays in the first column until a narration arrives. Both refund paths share turns_per_day.
+#                            No narration       Narration received
+TURN_REFUNDS = {
+    "provider_busy":       ("daily",            "hourly"),
+    "turn_timeout":        ("hourly",           "hourly"),
+    "model_unavailable":   ("hourly",           "hourly"),
+    "queue_timeout":       ("hourly",           "hourly"),
+    "revalidation_failed": ("hourly",           "hourly"),
+    "rule_violation":      ("hourly",           "hourly"),
+    "server_restarted":    ("daily",            "daily"),
+    "internal":            ("hourly",           "hourly"),
+    "queued_cancel":       ("daily",            "daily"),
+    "cancelled":           ("charge",           "charge"),
+    "engine_told":         ("hourly",           "hourly"),
+    "free":                ("free",             "free"),
+    "committed":           ("charge",           "charge"),
+}
 #: a client_turn_id: a UUID as it is written (RFC 9562), hex digits of either case
 UUID_RE = re.compile(r"[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}")
 #: one entry of a turn file's `withheld`: a commit mark, `<zone id>/<SHA-256>`, or a SHA-256 alone (from before)
 WITHHELD_RE = re.compile(r"[0-9a-f]{16,64}|[^\x00]+/[0-9a-f]{64}")
+#: a day as an operator names it (`give_weather`)
+DAY_RE = re.compile(r"\A(?:today|\+?[0-9]{1,9})\Z")
 LOCALE_RE = re.compile(r"\A[A-Za-z]{1,8}(-[A-Za-z0-9]{1,8}){0,4}\Z")
 #: the text of a public world-flag event (RFC-0003 §2.3: it names no player)
 WORLD_FLAG_EVENT = r"\A一位玩家在 (?P<zone>{zones}) 使世界旗標 (?P<flag>[A-Za-z0-9_-]+) 成立\Z"
@@ -184,6 +247,12 @@ class PlayError(Exception):
         super().__init__(code)
         self.status, self.code, self.message = status, code, message
         self.details, self.retry_after, self.headers = details, retry_after, headers or {}
+
+
+def busy(reason: str, message: str, retry_after: int = 5) -> PlayError:
+    """`503 server_busy` with why (RFC-0004 §2.9), where the player has a use for it: `last_turn` (a call of their own turn
+    before runs on), `full` (no room for anybody) or `maintenance` (the server stops, or opens its world again)."""
+    return PlayError(503, "server_busy", message, details={"reason": reason}, retry_after=retry_after)
 
 
 class NotStarted(PlayError):
@@ -223,71 +292,317 @@ class SupportContext:
     announcements: tuple
     turns: tuple
     conversation: tuple = field(default=())
+    #: asked right before a request goes out, for it may have waited: (`identity`, this) as things stand by then, None when the
+    #: message is over (its player's data was deleted, say) and nothing of it may be sent. None: a context nobody keeps up
+    fresh: Callable[[], "tuple[dict, SupportContext] | None"] | None = field(default=None, compare=False, repr=False)
+
+
+class _NotYet(Exception):
+    """A call that had its slot did not go out, for the provider said to wait meanwhile: it waits again (`ModelCalls.begins`)."""
+
+
+class DecisionHealth:
+    """How the turns' decision calls went lately, for whoever runs the server: how many in a row brought no answer, and since when. Numbers
+    alone. A call that was never sent for want of room, or whose turn was cancelled, says nothing of the service. `told` is given one line
+    when it begins to fail (FAILING in a row), and one when it answers again."""
+
+    FAILING = 5
+
+    def __init__(self, told=None):
+        self.told, self.lock = told or (lambda line: None), threading.Lock()
+        self.failed, self.last_answer = 0, None
+
+    def went(self, well: bool) -> None:
+        with self.lock:
+            before, self.failed = self.failed, 0 if well else self.failed + 1
+            if well:
+                self.last_answer = time.monotonic()
+        if well and before >= self.FAILING:
+            self.told(f"the decision service answers again, after {before} calls without an answer")
+        elif not well and before + 1 == self.FAILING:
+            self.told(f"the decision service gave no answer {self.FAILING} times in a row: with play.check_flags no flag is established until it does")
+
+    def says(self) -> dict:
+        with self.lock:
+            since = None if self.last_answer is None else int(time.monotonic() - self.last_answer)
+            return {"failing": self.failed >= self.FAILING, "failed_in_a_row": self.failed, "seconds_since_answer": since}
+
+
+class ProviderHeld(NoRoom):
+    """The provider said to wait, and this call is one a turn can do without."""
 
 
 class _Call:
     """One model call of a turn, from the slot it took to its return."""
 
-    __slots__ = ("player", "done", "abandoned")
+    __slots__ = ("player", "cancelled", "given_up", "asked", "kept_for")
 
-    def __init__(self, player: str):
-        self.player, self.done, self.abandoned = player, False, False
+    def __init__(self, player: str, cancelled: threading.Event):
+        self.player, self.cancelled, self.given_up = player, cancelled, False
+        self.asked: float | None = None           # when it was counted as a text asked for (`Pace.asked`)
+        self.kept_for: str | None = None          # the turn whose kept text it is (`ModelCalls.keep`)
+
+    @property
+    def left(self) -> bool:
+        """Whether its turn waits for it no more. From when the turn was cancelled, not from when its thread sees that: a
+        player who sends again in between has left it all the same."""
+        return self.given_up or self.cancelled.is_set()
 
 
 class ModelCalls:
     """The turns' model calls that run upstream now, server-wide: at most `limit` at once, whatever the rate limits
     say. A call a turn gave up on (a cancellation, its deadline) runs on in its thread until the model answers or its
-    transport times out, and holds its slot all that while; its player is `abandoned_by` until it returns, so one
-    player can never leave more than one such call running. So the threads and the upstream calls turns make are never
-    more than `limit`, a cancel loop included."""
+    transport times out, and holds its slot all that while: it is left behind (`left_by`). A player who left one can send
+    one more turn, as long as that keeps `reserve` slots for the turns that run (`room_for_another`), and none with two
+    left: so one player never holds more than two, a cancel loop included."""
 
-    def __init__(self, limit: int):
-        self.limit = limit
+    def __init__(self, limit: int, reserve: int = 0, per_minute: int = 0, waiting=None, refusal=None):
+        self.limit, self.reserve = limit, reserve
+        self.pace = Pace(per_minute)              # what the provider takes a minute, and until when it takes nothing (under `cond`)
+        self.waiting = waiting or (lambda: None)  # told, no lock held, when a turn begins or ends to wait for that
+        self.refusal = refusal or (lambda *told: None)       # ... and of the first refusal of each wait: (kind, seconds, texts a minute)
         self.cond = threading.Condition()
-        self.live = 0
-        self.answered = 0                         # calls that were answered, anyone's: a turn that saw none met an outage
-        self.abandoned: dict[str, int] = {}
+        self.running: set[_Call] = set()
+        self.answered = 0                         # responses, including support when it uses this text model
+        self.kept: dict[str, int] = {}            # turn id -> the texts kept for it and not asked for yet
+        self.blocked = 0                          # calls of turns that run and wait for the pace
+        self.turns_wait = False                   # whether turns wait to begin (the service says so)
+        #: since when the pace lets no turn begin, until when as things stand, and how long that was in all before (`shut_for`)
+        self._shut_from: float | None = None
+        self._opens_at = 0.0
+        self._shut = 0.0
+
+    @property
+    def live(self) -> int:
+        with self.cond:
+            return len(self.running)
 
     def full(self) -> bool:
-        with self.cond:
-            return self.live >= self.limit
+        return self.live >= self.limit
 
-    def abandoned_by(self, player: str) -> bool:
+    def left_by(self, player: str | None = None) -> int:
+        """How many calls the ended turns of this player (None: of everybody) left running."""
         with self.cond:
-            return self.abandoned.get(player, 0) > 0
+            return sum(call.left for call in self.running if player in (None, call.player))
 
-    def take(self, player: str, cancelled: threading.Event, deadline: float) -> _Call | None:
-        """A slot for one call, waited for until the turn is cancelled or out of time (None then)."""
+    def room_for_another(self, player: str, sent: int) -> bool:
+        """Whether this player can send a turn, for all the calls they left. `sent`: the turns under way that were taken
+        although their player had left one: each may leave another."""
+        mine = self.left_by(player)
+        return mine == 0 or (mine == 1 and self.left_by() + sent + 1 <= self.limit - self.reserve)
+
+    @contextlib.contextmanager
+    def _changing(self):
+        """Around every change of the pace or of what is kept: from when, and until when, no turn can begin is known by the moment it
+        changed, whoever changed it, and not by when somebody looks."""
         with self.cond:
-            while self.live >= self.limit:
-                if cancelled.is_set() or time.monotonic() >= deadline:
+            now = time.monotonic()
+            self._opened(now)
+            try:
+                yield now
+            finally:
+                now = time.monotonic()
+                self._opens_at = self._turn_opens(now)
+                if self._opens_at <= now:
+                    self._opened(now)
+                elif self._shut_from is None:
+                    self._shut_from = now
+
+    def _opened(self, now: float) -> None:
+        """(holding `cond`) End what is over by `now` of the time no turn could begin."""
+        if self._shut_from is not None and self._opens_at <= now:
+            self._shut += max(0.0, max(self._opens_at, self._shut_from) - self._shut_from)
+            self._shut_from = None
+
+    def _turn_opens(self, now: float) -> float:
+        return self.pace.opens(now, spare=sum(self.kept.values()) + TURN_TEXTS - 1)
+
+    def shut_for(self) -> float:
+        """For how long, in all, the pace has let no turn begin."""
+        with self.cond:
+            now = time.monotonic()
+            self._opened(now)
+            return self._shut + (0.0 if self._shut_from is None else now - self._shut_from)
+
+    def keep(self, turn_id: str) -> bool:
+        """Keep the texts a turn needs (TURN_TEXTS) for it, beside those kept for others; False when there is no room for them now."""
+        with self._changing() as now:
+            if self._turn_opens(now) > now:
+                return False
+            self.kept[turn_id] = TURN_TEXTS
+            return True
+
+    def release(self, turn_id: str) -> None:
+        """The turn asks for no more."""
+        with self._changing():
+            if self.kept.pop(turn_id, None):
+                self.cond.notify_all()
+
+    def turn_opens(self) -> float:
+        """When a turn could begin as things stand (time.monotonic; inf: when others are done)."""
+        with self.cond:
+            return self._turn_opens(time.monotonic())
+
+    def _behind_turns(self) -> int:
+        """(holding `cond`) The room whatever no turn needs has to leave: what is kept, what turns that run wait for, and a whole turn's while
+        one waits to begin."""
+        return sum(self.kept.values()) + self.blocked + (TURN_TEXTS if self.turns_wait else 0)
+
+    def _never_went(self, call: _Call) -> None:
+        """(holding `cond`, in `_changing`) The provider took nothing of this call: its count, and what was kept for it, are as before."""
+        if call.asked is not None:
+            self.pace.not_asked(call.asked)
+            call.asked = None
+        if call.kept_for in self.kept:
+            self.kept[call.kept_for] += 1
+        call.kept_for = None
+
+    def ahead(self) -> tuple[Pace, dict[str, int]]:
+        """The pace and what is kept, for whoever reckons with them (copies)."""
+        with self.cond:
+            return copy.deepcopy(self.pace), dict(self.kept)
+
+    def take(self, player: str, cancelled: threading.Event, deadline: float, *, kind: str = "embedding", waits: bool = False,
+             keeps: bool = False, box: dict | None = None) -> _Call | None:
+        """A slot for one call, waited for until the turn is cancelled or out of time (None then), or cannot come in its time: the
+        provider takes nothing before. Every call waits its pace (`play_pace`), by the kind of service it goes to. One a turn needs (`waits`) is waited for, and
+        what is kept for the turn is there for its plan and its narration alone (`keeps`); the turn's `box` says so meanwhile (`held`), and that this was why when it does not come (`busy`);
+        one it can do without is not made when it would have to wait, nor when only what is kept for others is left (`ProviderHeld`)."""
+        box = {} if box is None else box
+        turn_id, busy = box.get("turn"), False
+        room = waits and kind == "text"           # (`blocked`: who waits for the room of a text; support leaves it to them)
+        try:
+            while not cancelled.is_set() and time.monotonic() < deadline:
+                with self._changing() as now:
+                    own = keeps and self.kept.get(turn_id, 0) > 0
+                    opens = self.pace.opens_beside(now, kind, waits) if kind != "text" else self.pace.opens(
+                        now, spare=0 if own else sum(self.kept.values()) if waits else self._behind_turns())
+                    least = opens if kind != "text" else self.pace.opens(now)      # (what is kept for others may yet be let go)
+                    if opens <= now and len(self.running) < self.limit:
+                        call = _Call(player, cancelled)
+                        self.running.add(call)
+                        if kind == "text":
+                            call.asked = now
+                            self.pace.asked(now)
+                        if own:
+                            call.kept_for = turn_id
+                            self.kept[turn_id] -= 1
+                        self.blocked -= busy and room
+                        busy = False
+                        box.pop("busy", None)
+                        return call
+                    if room and busy != (opens > now):
+                        self.blocked += 1 if opens > now else -1
+                    busy = opens > now
+                if busy and not waits:
+                    raise ProviderHeld("the provider takes no more now")
+                if least >= deadline:
                     return None
-                self.cond.wait(0.05)
-            self.live += 1
-            return _Call(player)
+                if opens > now + 1 and not box.get("held"):
+                    box["held"] = True
+                    self.waiting()
+                with self.cond:
+                    self.cond.wait(0.05)
+            return None
+        finally:
+            if busy and waits:
+                if room:
+                    with self.cond:
+                        self.blocked -= 1
+                if not cancelled.is_set():
+                    box["busy"] = True
+            if box.pop("held", None):
+                self.waiting()
+
+    def begins(self, call: _Call, deadline: float, kind: str, waits: bool = True) -> bool:
+        """(right before a call goes out, in its own thread) False when nobody waits for it any more, or the provider said to wait since it
+        had its slot: it is not made, and its slot, its count and what was kept for it are as if it had never been taken."""
+        with self._changing() as now:
+            if not call.left and now < deadline and not self._held(now, kind, waits):
+                return True
+            self._never_went(call)
+            self.running.discard(call)
+            self.cond.notify_all()
+            return False
+
+    def _held(self, now: float, kind: str, waits: bool = True) -> bool:
+        return now < self.pace.opens_beside(now, kind, waits)
+
+    def refused(self, seconds: float | None, *, kind: str, call: _Call | None = None) -> None:
+        """The provider answered `call` that it takes no more for so long: nobody asks until then. Told as the answer comes, in the call's
+        own thread, whether or not anybody still waits for the call. What was kept for it is kept again: the turn asks once more for the
+        same, and its next text is not to be spent on that."""
+        with self._changing() as now:
+            first = self.pace.refused(now, seconds, kind)
+            told = self.pace.held[kind] - now, self.pace.allowed(now)
+            if call is not None:
+                self._never_went(call)
+        if first:
+            self.refusal(kind, *told)
+
+    def ask(self, fn, kind: str, call: _Call | None = None, heard=None):
+        """What `fn` gives, one request or more of a service of this `kind`: every refusal for being too many is told to the pace as it
+        comes, one an adapter makes a result of too, and then to `heard`, for whoever has to know that there was one."""
+        def told(seconds):
+            self.refused(seconds, kind=kind, call=call)
+            if heard is not None:
+                heard(seconds)
+        with told_of_refusals(told), telling_refusals():
+            return fn()
+
+    def ask_apart(self, prepare, stop: threading.Event, seconds: float):
+        """A text no turn asks for (support's), at the same pace, without a slot, behind the turns (`_behind_turns`). It waits for its place, and
+        once more after a refusal, `seconds` in all (TimeoutError then, or when `stop` is set). `prepare()` gives the request to make:
+        called only once it may go out, so that it says what is so by then, and what it raises (there is nothing to ask any more) goes on,
+        nothing asked or counted."""
+        deadline = time.monotonic() + seconds
+        while True:
+            call = None
+            with self._changing() as now:
+                if self.pace.opens(now, spare=self._behind_turns()) <= now:
+                    call = _Call("", stop)
+                    call.asked = now
+                    self.pace.asked(now)
+            if call is not None:
+                goes = False
+                try:
+                    request = prepare()
+                    with self.cond:
+                        goes = not self._held(time.monotonic(), "text")
+                finally:
+                    if not goes:
+                        with self._changing():
+                            self._never_went(call)
+                if goes:
+                    try:
+                        return self.ask(request, "text", call)
+                    except urllib.error.HTTPError as refusal:
+                        if not too_many(refusal):
+                            raise
+                        continue
+            if now >= deadline or stop.wait(0.1):
+                raise TimeoutError("the provider takes no more now")
 
     def give_up(self, call: _Call) -> None:
-        """The turn stopped waiting for this call: until it returns, its player is `abandoned_by`."""
+        """The turn stopped waiting for this call: until it returns, its player left it."""
         with self.cond:
-            if not call.done and not call.abandoned:
-                call.abandoned = True
-                self.abandoned[call.player] = self.abandoned.get(call.player, 0) + 1
+            call.given_up = True
 
     def leave(self, call: _Call, answered: bool = False) -> None:
         """The call returned (or never started): its slot is free."""
         with self.cond:
-            if call.done:
-                return
-            self.answered += answered
-            call.done = True
-            self.live -= 1
-            if call.abandoned:
-                left = self.abandoned.get(call.player, 1) - 1
-                if left > 0:
-                    self.abandoned[call.player] = left
-                else:
-                    self.abandoned.pop(call.player, None)
-            self.cond.notify_all()
+            if call in self.running:
+                self.running.remove(call)
+                self.answered += answered
+                self.cond.notify_all()
+
+
+def _never_answered(failure: BaseException) -> bool:
+    """Whether a call failed in a way that cannot have cost anything: it did not get there, or a status came back and nothing else. One whose answer was
+    cut short, or that nobody heard of again, may have been answered and paid for."""
+    if isinstance(failure, TransportFailure):
+        return failure.category.startswith("URLError")
+    return isinstance(failure, (urllib.error.URLError, ConnectionRefusedError))
 
 
 class _DeadlineModel:
@@ -295,29 +610,68 @@ class _DeadlineModel:
     as a transport failure and discards the turn; memory recall falls back to its first lane): the call is given up so
     the zone's queue goes on. The call itself runs on in a thread of its own until its transport's own timeout; what
     it answers then is dropped. Every call takes a slot of `calls` (`ModelCalls`, server-wide) first and holds it until
-    it returns, given up or not, and one given up makes its player `abandoned_by` until then: the threads and upstream
+    it returns, given up or not, and one given up is its player's (`ModelCalls.left_by`) until then: the threads and upstream
     calls a turn makes, text, decision and embedding alike, are bounded whatever the turns do."""
 
     def __init__(self, inner, deadline: float, cancelled: threading.Event, box: dict | None = None,
-                 calls: ModelCalls | None = None, player: str = ""):
-        self.inner, self.deadline, self.cancelled = inner, deadline, cancelled
+                 calls: ModelCalls | None = None, player: str = "", health: DecisionHealth | None = None):
+        self.inner, self.until, self.cancelled = inner, deadline, cancelled
         self.box = box if box is not None else {}
-        self.calls, self.player = calls, player
+        self.calls, self.player, self.health = calls, player, health
+
+    @property
+    def deadline(self) -> float:
+        """When its calls end: a turn that turned out to be a fight waits for its writer no longer than any fight (`box["fight_until"]`: `PlayService._may_ask`)."""
+        return min(self.until, self.box.get("fight_until", self.until))
+
+    @deadline.setter
+    def deadline(self, at: float) -> None:
+        self.until = at
 
     def for_session(self, session_id: str):
-        return type(self)(bind_session(self.inner, session_id), self.deadline, self.cancelled, self.box, self.calls,
-                          self.player)
+        return type(self)(bind_session(self.inner, session_id), self.until, self.cancelled, self.box, self.calls,
+                          self.player, self.health)
 
-    def _bounded(self, fn):
+    waits = False                                 # whether the turn needs it: a recall goes on without
+    spare = False                                 # whether there is something else for it already (`DeadlineText.for_spare`)
+    keeps = False                                 # whether it is what texts are kept for (`ModelCalls.keep`): the first plan, the first narration
+    kind = "text"                                 # the service it asks, as the pace tells them apart (`play_pace.KINDS`)
+
+    def _bounded(self, fn, name: str = "", heard=None):
+        """What `fn` gives. A call the turn needs that the provider refuses for being too many (`theseed.llm.too_many`), or that it said to
+        wait with before it went out, is made again when all turns' pace lets it, within the turn's time."""
+        while True:
+            try:
+                return self._once(fn, name, heard)
+            except _NotYet:
+                if not self.waits:
+                    raise ProviderHeld("the provider takes no more now") from None
+            except urllib.error.HTTPError as refusal:
+                if self.calls is not None and self.spare and too_many(refusal):
+                    raise ProviderHeld("the provider takes no more now") from None
+                if self.calls is None or not self.waits or not too_many(refusal):
+                    raise
+
+    def _once(self, fn, name: str, heard):
         box: dict = {}
         done = threading.Event()
         slot = None
 
         def call():
             try:
-                box["value"] = fn()
+                if slot is None:
+                    box["value"] = fn()
+                elif self.calls.begins(slot, self.deadline, self.kind, self.waits):
+                    box["value"] = self.calls.ask(fn, self.kind, slot, heard)
+                elif self.cancelled.is_set() or time.monotonic() >= self.deadline:
+                    raise TimeoutError("the turn was cancelled or ran out of time")
+                else:
+                    raise _NotYet
+                self.box.setdefault("went", set()).add(name)
             except BaseException as failure:          # noqa: BLE001 - handed to the caller as it is
                 box["error"] = failure
+                if not isinstance(failure, _NotYet) and not too_many(failure):
+                    self.box.setdefault("went", set()).add(name)
             finally:
                 if slot is not None:
                     self.calls.leave(slot, "value" in box)
@@ -325,21 +679,26 @@ class _DeadlineModel:
         if self.cancelled.is_set() or time.monotonic() >= self.deadline:
             raise TimeoutError("the turn was cancelled or ran out of time")
         if self.calls is not None:
-            slot = self.calls.take(self.player, self.cancelled, self.deadline)
+            slot = self.calls.take(self.player, self.cancelled, self.deadline, kind=self.kind, waits=self.waits, keeps=self.keeps,
+                                   box=self.box)
             if slot is None:
                 raise TimeoutError("the turn was cancelled or ran out of time waiting for a model call")
         try:
             threading.Thread(target=call, name="seed-play-model", daemon=True).start()
         except BaseException:
             if slot is not None:
-                self.calls.leave(slot)
+                self.calls.give_up(slot)          # (it never goes out: as if it had not been taken)
+                self.calls.begins(slot, self.deadline, self.kind)
             raise
         while not done.wait(0.02):
             if self.cancelled.is_set() or time.monotonic() >= self.deadline:
                 if slot is not None:
                     self.calls.give_up(slot)
+                self.box["left"] = True           # it is under way, and will be paid for (`PlayService._costs_nothing`)
                 raise TimeoutError("the turn was cancelled or ran out of time")
         if "error" in box:
+            if not isinstance(box["error"], _NotYet) and not _never_answered(box["error"]):      # (one that waits its turn at the pace did not go out)
+                self.box["spent"] = True          # (as `left`)
             raise box["error"]
         return box["value"]
 
@@ -347,6 +706,23 @@ class _DeadlineModel:
 class DeadlineText(_DeadlineModel):
     """The turn's text model, bounded (`_DeadlineModel`). The turn's suggestions are the choices its result offers
     (`TurnResult.choices`: judged by the turn's own gate)."""
+
+    @property
+    def waits(self) -> bool:
+        """The engine can tell a fight itself, even one recognised only after queuing."""
+        return not self.spare and "fight_until" not in self.box
+
+    @property
+    def keeps(self) -> bool:
+        """Not a plan made again, which would take what is kept for the narration; nor what a day's end asks for."""
+        return "fight_until" not in self.box and self.box.get("asks") in ("turn_plan", "turn") and self.box["first"]
+
+    def for_spare(self):
+        """For a plan there is one for already (`theseed.llm.spared`): sent when there is room at once behind all that turns wait for, else,
+        and when the provider refuses it for being too many, left out (`ProviderHeld`)."""
+        model = type(self)(self.inner, self.deadline, self.cancelled, self.box, self.calls, self.player, self.health)
+        model.spare = True
+        return model
 
     def capabilities(self):
         caps = getattr(self.inner, "capabilities", None)
@@ -356,7 +732,18 @@ class DeadlineText(_DeadlineModel):
         return caps()
 
     def chat_json(self, messages, schema, name, temperature=None):
-        return self._bounded(lambda: self.inner.chat_json(messages, schema, name, temperature))
+        self.box["first"], self.box["asks"] = name not in self.box.get("went", ()), name
+        try:
+            answer = self._bounded(lambda: self.inner.chat_json(messages, schema, name, temperature), name)
+            if name == "turn":
+                answer = unwrap(answer)
+        except (MalformedResponse, UnusableResponse) as failure:
+            if name == "turn" and failure.candidate is not None:
+                self.box["narrated"] = True
+            raise
+        if name == "turn" and isinstance(answer, dict):
+            self.box["narrated"] = True
+        return answer
 
 
 class _PassThrough(_DeadlineModel):
@@ -364,36 +751,94 @@ class _PassThrough(_DeadlineModel):
     without, as the memory store judges a model by it."""
 
     def __getattr__(self, name):
-        if name in ("inner", "deadline", "cancelled", "box", "calls", "player"):
+        if name in ("inner", "until", "deadline", "cancelled", "box", "calls", "player", "health"):
             raise AttributeError(name)
         return getattr(self.inner, name)
+
+
+def _for_check(model, seconds: float):
+    """Limit this check's transport too: after giving up the wait, the narration still needs its slot."""
+    if seconds <= 0:
+        raise TimeoutError
+    if isinstance(model, Counted):
+        return type(model)(_for_check(model.inner, seconds), model.tally)
+    if isinstance(model, TextBackedDecision):
+        check = copy.copy(model)
+        check.text = _for_check(model.text, seconds)
+        return check
+    if isinstance(model, EndpointAdapter) and model.endpoint.timeout > seconds:
+        check = copy.copy(model)
+        check.endpoint = copy.copy(model.endpoint)
+        check.endpoint.timeout = seconds
+        return check
+    return model
 
 
 class DeadlineDecision(_PassThrough):
     """Memory recall's Decision (a model of its own, or the text model through `via: text`), bounded like the turn's
     text model: its call takes a slot of the server-wide ceiling and ends by the turn's time (recall then keeps its
-    first lane's ranking)."""
+    first lane's ranking). One made `via: text` goes to the text model's service, at its pace.
+
+    A recall does without it. What is to say whether a flag is established does not (`for_need`): that call waits while the provider takes
+    nothing, and is made again when it is refused, but for no more than half of the time the turn has left, so that one that is never
+    answered costs the flag and not the turn."""
+
+    def for_need(self):
+        now = time.monotonic()
+        model = type(self)(self.inner, now + max(0.0, self.deadline - now) / 2, self.cancelled, self.box, self.calls, self.player, self.health)
+        model.waits = True
+        return model
+
+    @property
+    def kind(self) -> str:
+        return "text" if getattr(self.inner, "via_text", False) is True else "decision"
 
     def evaluate(self, state, questions):
-        return self._bounded(lambda: self.inner.evaluate(state, questions))
+        sent = threading.Event()                  # (one that never went out for want of room says nothing of the service)
+        while True:
+            refused: list = []                    # (an adapter makes a result of a refusal, and raises nothing: it is heard of here)
+
+            def asked():
+                refused.clear()
+                sent.set()
+                model = _for_check(self.inner, self.deadline - time.monotonic()) if self.waits else self.inner
+                return model.evaluate(state, questions)
+            try:
+                result = self._bounded(asked, heard=refused.append)
+            except BaseException as failure:
+                if sent.is_set() and not self.cancelled.is_set():
+                    self._went(False)
+                raise
+            answered = isinstance(result, dict) and result.get("status") == "selected"
+            if refused and not answered and self.waits and self.calls is not None:
+                continue                          # (it took nothing: its place is waited for as any other's, `ModelCalls.take`)
+            if answered or not refused:           # (a refusal is of the pace, not of the service: who does without says nothing of it)
+                self._went(answered)
+            return result
+
+    def _went(self, well: bool) -> None:
+        if self.health is not None:
+            self.health.went(well)
 
 
 class DeadlineEmbedding(_PassThrough):
     """Memory recall's Embedding, bounded like the turn's text model (recall falls back to its keyword lane when the
     call is refused or given up)."""
 
+    kind = "embedding"
+
     def embed(self, texts):
         return self._bounded(lambda: self.inner.embed(texts))
 
 
 def _with_deadline(models, deadline: float, cancelled: threading.Event, box: dict, calls: ModelCalls | None = None,
-                   player: str = ""):
+                   player: str = "", health: DecisionHealth | None = None):
     """The turn's models, each that calls upstream for the turn (text; decision and embedding, which memory recall
     asks) bounded by the turn's time and the server-wide ceiling. Speech and transcription are never called by a
     turn."""
     if isinstance(models, ModelSet):
         return ModelSet(text=DeadlineText(models.text, deadline, cancelled, box, calls, player),
-                        decision=DeadlineDecision(models.decision, deadline, cancelled, box, calls, player),
+                        decision=DeadlineDecision(models.decision, deadline, cancelled, box, calls, player, health),
                         embedding=DeadlineEmbedding(models.embedding, deadline, cancelled, box, calls, player),
                         speech=models.speech, transcription=models.transcription)
     if models is None:
@@ -483,12 +928,20 @@ def _declared_flags(zone) -> frozenset:
                      | {f"{owner}/{flag}" for flag, owner in shared_flags_of(zone).items()})
 
 
-def _tells_too_soon(quest, text: str, held: frozenset, declared: frozenset, hidden) -> bool:
-    """Whether what a quest is called (`text`) tells what comes later to somebody for whom the flags `held` hold: the quest
-    waits for a flag they have not, or the words hold a name of an NPC who does not appear to them yet (`hidden`), both as the
-    engine judges what a model may be told of (`begun_by`, `tells_of`: `World`'s `quest_waits`). The one judgement
-    of a title, for the opening card, by the player's own flags, and for what everybody reads, by none."""
-    return not begun_by(quest, held.__contains__, declared) or tells_of(hidden, text)
+def _reads(held: frozenset, declared: frozenset, hidden, during) -> Reader:
+    """Somebody for whom the flags `held` hold, to whom the NPCs called `hidden` do not appear yet."""
+    return Reader(frozenset(hidden), frozenset(), held.__contains__, declared, during)
+
+
+def _nothing_left(quest, held: frozenset) -> bool:
+    """Whether somebody for whom the flags `held` hold has done all there is of a quest: each of its flags holds, or one that
+    shuts it out does (`excludes_flags`, said by either of the two), and one of them holds."""
+    done = held.intersection(quest.flags)
+    if not done:
+        return False
+    against = {flag: quest.rules.get(flag, {}).get("excludes_flags", ()) for flag in quest.flags}
+    shut = {ref for flag in done for ref in against[flag]}
+    return all(flag in done or flag in shut or not held.isdisjoint(against[flag]) for flag in quest.flags)
 
 
 def _number(value) -> bool:
@@ -557,6 +1010,18 @@ def _note_ok(value) -> bool:
     """A record's `commit_note` (`PlayService._commit_check`), or None."""
     return value is None or isinstance(value, dict) and set(value) == {"engine_told", "planner_added"} \
         and isinstance(value["engine_told"], bool) and _whole(value["planner_added"], 0)
+
+
+def _trade_ok(value) -> bool:
+    """A record's `trade`: what changed hands in a turn, in the engine's words (`TurnResult.trade`), or None."""
+    return value is None or isinstance(value, dict) and set(value) - {"left"} == {"gave", "got"} and all(isinstance(v, str) and _encodes(v) for v in value.values())
+
+
+def _dealt(rec: dict) -> dict:
+    """What an answer says of what changed hands in a committed turn (`trade`), or that nothing did in one that was about dealing
+    (`no_trade`: true), and of what was made up for the player's quests (`made_up`); {} for any other."""
+    return {**({"trade": rec["trade"]} if rec.get("trade") else {"no_trade": True} if rec.get("no_trade") else {}),
+            **({"made_up": rec["made_up"]} if rec.get("made_up") else {})}
 
 
 def _error_ok(value) -> bool:
@@ -698,7 +1163,7 @@ def _turns_ok(data: dict, pid: str, zones) -> bool:
     """Whether a turn file is the shape `_read_turns` keeps: a whole `seq`, and records of this player each with an
     id, a known status, a whole seq, a time, a zone of the pack and the action's text."""
     records = data.get("turns")
-    if not _whole(data.get("seq"), 0) or not isinstance(records, list):
+    if not _whole(data.get("seq"), 0) or not isinstance(records, list) or data.get("player_id", pid) != pid:
         return False
     return all(isinstance(r, dict) and isinstance(r.get("id"), str) and _encodes(r["id"]) and r.get("player_id") == pid
                and r.get("status") in ("queued", "running", *TERMINAL) and _whole(r.get("seq"), 0)
@@ -710,8 +1175,10 @@ def _turns_ok(data: dict, pid: str, zones) -> bool:
                and (r.get("suggestions") is None or isinstance(r["suggestions"], list)
                     and all(isinstance(s, str) and _encodes(s) for s in r["suggestions"]))
                and all(_state_ok(r.get(k)) for k in ("state", "commit_state"))
-               and _quota_ok(r.get("quota")) and _error_ok(r.get("error")) and _note_ok(r.get("commit_note"))
+               and _quota_ok(r.get("quota")) and _error_ok(r.get("error")) and _note_ok(r.get("commit_note")) and _trade_ok(r.get("trade")) and r.get("no_trade") in (None, True)
+               and _text_or_none(r.get("made_up"))
                for r in records) and _digests_ok(data.get("withheld", [])) and _earlier_ok(data.get("earlier", [])) \
+        and play_sent.is_one(data.get("sent", {})) \
         and _storable(data)
 
 
@@ -776,10 +1243,18 @@ class Turn:
         self.deadline = math.inf
         self.check_by = math.inf
         self.model_by = math.inf                # when its model calls are given up, a little before `check_by`
+        #: "model" or "engine" for a turn that goes past the queue, by who tells it (`SharedWorld.fight_turn`); None for any other
+        self.aside: str | None = None
+        self.asks = False                       # a turn that waited as another, and asks for the text of a fight (`_may_ask`)
         self.timers: list[threading.Timer] = []
+        self.alone = False                      # it began as the turn that handles the end of a day in its zone (`_schedule`)
+        self.told: tuple[dict, int] | None = None       # what its stream said last of its wait, and the id of that event (`_queued_event`)
+        self.promised: float | None = None      # when it was said to begin (time.monotonic): never put off (`_wait`)
         self.armed = 0                          # which arming of its time the turn timer in `timers` is (`_arm`)
         self.order = 0
-        self.box: dict = {}
+        self.queued = time.monotonic()          # since when it waits (`_schedule`)
+        self.box: dict = {"turn": rec.get("id")}      # what its model calls tell of it (`ModelCalls.take`: held, busy)
+        self.stopped = 0.0                      # how long the pace had stopped the queue when it was sent (`ModelCalls.shut_for`)
         #: the turn's final record, decided and not written yet: nobody is told of it before it is (`_end`)
         self.ending: dict | None = None
         self.refund: dict | None = None         # the quota its end gives back, once written
@@ -787,6 +1262,8 @@ class Turn:
         self.began: float | None = None         # when its play began (time.monotonic), None before
         self.void_stamp: float | None = None    # what its void took of the player's hourly cap (`PlayService.voids`)
         self.usage = Tally()                    # its model calls (`play_usage`)
+        self.staged: dict[str, str] = {}        # where the characters stood when it was sent, in the operator's words (`play_scenes`)
+        self.spare = False                      # taken although a call its player left still ran (`ModelCalls.room_for_another`)
 
     @property
     def id(self) -> str:
@@ -807,6 +1284,22 @@ class Turn:
         return self.ending is not None or self.status in TERMINAL
 
 
+@dataclass
+class _Zone:
+    """One zone as `PlayService._starts` reckons with it: the turns that wait there, how many are inside, how many may be, whether
+    the next has it to itself (the end of a day), and how many of those inside keep everybody else out."""
+
+    waiting: list[Turn]
+    inside: int
+    most: int
+    owed: bool
+    shut: int = 0
+
+    @property
+    def room(self) -> bool:
+        return not self.shut and self.inside < (1 if self.owed else self.most)
+
+
 class PlayService:
     """Everything `/play/v1/*` does, over the settings, the data directory (a SaveRoot), Discord (`play_discord.Discord`),
     the text models (a ModelSet, a text model, or None: every turn is then voided `model_unavailable`) and support (a
@@ -824,15 +1317,19 @@ class PlayService:
     their writes, whole) comes after all of them; `ModelCalls.cond` is a leaf (nothing is taken while holding it)."""
 
     def __init__(self, settings: Settings, data, *, discord: Discord, models=None, support: Support | None = None,
-                 now=time.time, background: bool = True, log=None):
+                 scenes: dict[str, tuple[Scene, ...]] | None = None, now=time.time, background: bool = True, log=None):
         self.settings, self.cfg = settings, settings.play
         self.discord, self.models, self.support = discord, models, support
+        self.scenes = scenes or {}
         self.now = now
         self.log = log or (lambda line: None)
         self.lock = threading.Condition(threading.RLock())
-        self._copies_lock = threading.Lock()       # before self.lock: marking and removing set-aside copies
+        self._copies_lock = threading.RLock()  # before self.lock: identifying and deleting quarantined copies
         self.erasure_lock = threading.RLock()       # one write of the erasure log or the generation at a time
         self.consenting: set[str] = set()           # players whose withdrawal is being noted, outside the lock
+        #: player -> the foes they have begun to fight in the scene, by id (`hunt`); in memory alone: a restart ends them all
+        self.hunts: dict[str, dict[str, dict]] = {}
+        self.hunt_paid: dict[str, float] = {}       # ... and when each was last given something for one
         self.data = data
         self.key = load_key(data)
         self.root = data.sub(PLAY_DIR, create=True)
@@ -848,6 +1345,7 @@ class PlayService:
             self._server_lock = hold_server_lock(self.root)
             self.files = Files(self.root)
             self._need_no_restore_under_way()
+            self._need_the_bags_back()
             self._judge_generation()
             #: when the backup this start is to restore from began, or None: nothing to restore, or it was done already
             self.after_restore: float | None = self._restore_wanted()
@@ -866,19 +1364,35 @@ class PlayService:
                 if zones:
                     raise StoreError(f"play.travel.{name} names {len(zones)} zone(s) {why}: "
                                      + ", ".join(safe_line(z)[:80] for z in sorted(zones)[:5]))
+            if self.cfg.presence.enabled and (unknown := {z for _, scene in self.cfg.presence.scenes for z in scene.zones} - set(self.zones)):
+                raise StoreError(f"play.presence.scenes names {len(unknown)} zone(s) the world pack does not have: "
+                                 + ", ".join(safe_line(z)[:80] for z in sorted(unknown)[:5]))
             not_closed = [z for z in self.zone_order if z not in self.closed_zones]
             if not not_closed:
                 raise StoreError("play.travel.closed_zones closes every zone of the world pack")
             self.start_zone = not_closed[0]
             self._log_direct_flags()
+            self._log_scenes()
             self.npc_tiers = self._npc_tiers()
             self.reserved = self._reserved_names()
             self._zone_name = {zid: zone.name for zid, zone in self.zones.items()}
+            self._zone_names = frozenset(self._zone_name.values())
+            #: whether a turn changes what must not change twice for one that is sent again though its record is gone: what somebody
+            #: has, and how a fight stands.
+            #: (In any other world no `sent` is kept, and the files are what they were, but of who has a bag from before: `_sent_with`.)
+            self.keeps_sent = any(zone.items is not None or zone.foes for zone in self.zones.values())
+            #: zone -> the zones one step away: those its README says are, and those that say it of this one
+            self._near = {zid: {*near_of(zone), *(z for z, other in self.zones.items() if zid in near_of(other))}
+                          for zid, zone in self.zones.items()}
             #: the zones that have an NPC card with a condition (`_hidden_names`)
-            self._conditional = [zid for zid, zone in self.zones.items() if any(npc.requires_flags for npc in zone.npcs)]
-            self._flag_titles = self._flag_titles_of()
-            self._sayable = {f"{name}發生了變化" for name in self._zone_name.values()} \
-                | {self._said_of(self._zone_name[zid], flag) for zid, flag in self._flag_titles}
+            self._conditional = [zid for zid, zone in self.zones.items() if any(npc.waits_for for npc in zone.npcs)]
+            #: what is said of each world flag before any event has come (`_flag_titles_of`), and, where a quest is there only during one, by the
+            #: world layer it was looked up for last (`_titles`)
+            self._flag_titles = self._flag_titles_of(lambda zid, refs: False)
+            self._titles_kept = (None, self._flag_titles)
+            #: every sentence with a title in it that may be said by some titles, and those titles (`_sayable`)
+            self._sayable_kept: tuple = (None, frozenset())
+            self._titles_vary = any(quest.during for zone in self.zones.values() for quest in zone.quests)
             self._intros = {zid: opening_text(zone.readme_body or "", OPENING_INTRO_CHARS) for zid, zone in self.zones.items()}
             alternation = "|".join(re.escape(n) for n in sorted(set(self._zone_name.values()), key=len, reverse=True))
             self._flag_event = re.compile(WORLD_FLAG_EVENT.format(zones=alternation))
@@ -886,6 +1400,8 @@ class PlayService:
             # every record is read before the world is made or opened: one that refuses the start has changed nothing
             self.players: dict[str, dict] = self._read_players()   # a record of the wrong shape: no start
             state, announcements = self._read_service_records()   # so are these (one line, never a traceback)
+            #: whom players do not want to see (`play_presence`)
+            self.blocks = Blocks(self.files, erased=self._erased_since, now=self.now, load=self.cfg.presence.enabled)
             # Even with limits off, settle earlier charges before their records disappear.
             try:
                 self.daily = Daily(self.files, self.cfg.rate_limits.daily_reset_timezone)
@@ -968,11 +1484,18 @@ class PlayService:
         self.support_late: set[str] = set()       # messages past their time whose support has not come back
         self.usage = UsageLog(self.root, self.cfg.rate_limits.daily_reset_timezone, self.cfg.usage_retention_days,
                               self.log)
-        self.calls = ModelCalls(self.cfg.max_model_calls)     # the turns' model calls running upstream
+        self.usual: deque[float] = deque(maxlen=USUAL_TURNS)      # how long the last committed turns took to play (`_starts`)
+        self._changes, self._reckoned = 0, None                   # how often the queues changed; what `_starts` reckoned, at which of it
+        # the turns' model calls running upstream
+        self.decisions = DecisionHealth(self.log)
+        self.calls = ModelCalls(self.cfg.max_model_calls, self.cfg.max_running_turns, self.cfg.model_calls_per_minute,
+                                self._told_to_wait, self._refused_by_the_provider)
         self.announcements = announcements
         self.announcements_unsaved = False          # the last write of them failed
         # the queues
         self.queues: dict[str, list[Turn]] = {zid: [] for zid in self.zones}
+        self.fight_minute = Window(FIGHT_TURNS_PER_MINUTE, 60)        # by player; and the texts writers were asked for, of everybody's fights
+        self.fight_texts = Window(self.cfg.fight_texts_per_minute, 60)
         self.running: set[Turn] = set()
         #: the turn being saved and the world layer from before it, None when none is (`_committed_world`)
         self.before_save: tuple | None = None
@@ -984,6 +1507,8 @@ class PlayService:
         # limits
         limits = self.cfg.rate_limits
         self.limits_on = limits.enabled
+        self.silent_at = 0                       # answers at the last turn that heard nothing
+        self.replays, self.message_replays = (Window(REPLAYS_PER_MINUTE, 60) for _ in range(2))
         self.turn_minute = Window(limits.turns_per_minute, 60)
         self.support_minute = Window(limits.support_per_minute, 60)
         self.reads = Window(limits.reads_per_minute, 60)
@@ -992,6 +1517,8 @@ class PlayService:
         self.callbacks = Window(CALLBACKS_PER_ADDRESS, 60)
         self.callbacks_all = Window(CALLBACKS_PER_MINUTE, 60)
         self.travels = Window(TRAVELS_PER_MINUTE, 60)
+        self.hunt_minute = Window(HUNTS_PER_MINUTE, 60)
+        self.loop_minute = Window(LOOPS_PER_MINUTE, 60)
         self.consent_changes = Window(CONSENT_CHANGES_PER_MINUTE, 60)
         #: RFC-0004 §2.5, §2.4, §2.11: always on, whatever the rate limits say (in memory: a restart empties them)
         self.voids, self.support_failures = (Window(self.cfg.voided_turns_per_hour, 3600) for _ in range(2))
@@ -1022,12 +1549,18 @@ class PlayService:
         if not self.cfg.rate_limits.enabled:
             self.log("play.rate_limits is off: every member may send one turn after another, and each of them is asked of the model "
                      "you pay for; set play.rate_limits.enabled and turns_per_day")
+        if self.cfg.check_flags:
+            for zid in self.zone_order:
+                if flags := unjudged(World(self.zones[zid])):
+                    self.log(f"play.check_flags does not look at {len(flags)} flags of zone {zid}, whose quests do not say what brings them "
+                             f"about: {', '.join(flags)}")
         if self.after_restore is not None:
             self._after_restore(self.after_restore)
         elif self.cfg.erasure_log is None:
             self.log("play.erasure_log is not set: a manual rollback could not do again the deletions and resets made "
                      "after its backup (RFC-0004 §2.5)")
         self._finish_unfinished()                   # what the process that ended was in the middle of, before anybody is back
+        self._log_hours_passed_over()
         self._next_generation()
         from .play_admin import Inbox
         self.inbox = Inbox(self.root)
@@ -1107,6 +1640,14 @@ class PlayService:
         if not isinstance(value, dict) or not _whole(value.get("generation"), 0):
             raise ValueError("no generation")
         return value["generation"]
+
+    def _need_the_bags_back(self) -> None:
+        """(before anything else is read) StoreError while what players have is put by for a server that knows no bag
+        (`server/keep_bags.py aside`): with everybody's bag opened anew there would be no place to give theirs back to."""
+        if self._at_start(f"<data>/{PLAY_DIR}/{KEPT_BAGS}", lambda: self.files.there(KEPT_BAGS)) is not None:
+            raise StoreError(f"what players have was put by for an older server and not given back (<data>/{PLAY_DIR}/{KEPT_BAGS}): "
+                             "run `python3 server/keep_bags.py back DATA` before this start, or remove the file to have "
+                             "everybody begin with what somebody new has; nothing was changed")
 
     def _judge_generation(self) -> None:
         """(before anything else is read) StoreError when <data> is older than what was written beside the erasure log, and
@@ -1245,25 +1786,54 @@ class PlayService:
                 os.close(fd)
             self.outside.replace(".generation.new", ".generation")
 
+    def _erased_since(self, pid: str, at: float) -> bool:
+        """Whether what was kept of a player beside their record `at` is of before a reset or a deletion of theirs, also one done
+        by a server that knew nothing of it: they have no character, a newer one, or had their data deleted since."""
+        rec = self.players.get(pid)
+        character = rec.get("character") if rec is not None else None
+        return character is None or character["created_at"] > at or (rec.get("actions_deleted_at") or 0) > at
+
+    def _settle_blocks(self) -> bool:
+        """False while the hub is writing whom players blocked (`Blocks.settle`)."""
+        try:
+            return self.blocks.settle()
+        except Exception as failure:              # noqa: BLE001 - the stop goes on
+            self.log(f"whom players blocked could not be written at the stop: {type(failure).__name__}")
+            return True
+
     def _sweep_temps_now(self) -> None:
         """(holding the lock) `Files.sweep_temps`, whatever it raises; not while the generation is being written, whose own
         write leaves a file meanwhile: that may be a slow disk, so the service lock is let go of until it is done (the
         caller's player is held, and nothing of theirs is half written here)."""
-        while not self.erasure_lock.acquire(blocking=False):
-            self.lock.wait(0.05)
+        held = []
         try:
+            for lock in (self._copies_lock, self.erasure_lock, self.blocks.lock):       # (the hub writes its record without the service lock)
+                while not lock.acquire(blocking=False):
+                    self.lock.wait(0.05)
+                held.append(lock)
             self.files.sweep_temps()
         finally:
-            self.erasure_lock.release()
+            for lock in held:
+                lock.release()
 
     def _sweep_temps(self) -> None:
         """What writes that stopped left among the records goes (`Files.sweep_temps`); logged when it cannot all go: the
-        next sweep tries again, as it does when the generation is being written right now."""
+        next sweep tries again, as it does when the generation or whom players blocked is being written right now."""
         with self.lock:
             if not self.erasure_lock.acquire(blocking=False):
                 return
             try:
-                self.files.sweep_temps()
+                if not self.blocks.lock.acquire(blocking=False):
+                    return
+                try:
+                    if not self._copies_lock.acquire(blocking=False):
+                        return
+                    try:
+                        self.files.sweep_temps()
+                    finally:
+                        self._copies_lock.release()
+                finally:
+                    self.blocks.lock.release()
             except OSError as failure:
                 self.log(f"files left by writes that stopped could not all be removed: {type(failure).__name__}")
             finally:
@@ -1315,12 +1885,33 @@ class PlayService:
                 names.update(n for n in (npc.name, npc.id, *npc.aliases) if isinstance(n, str) and n)
         return {fold_name(n) for n in names}
 
-    def _flag_titles_of(self) -> dict[tuple[str, str], str | None]:
+    def _titles(self, layer) -> dict[tuple[str, str], str | None]:
+        """`_flag_titles_of` by the world layer given: the title of a quest that is there only during an event may be read by everybody once
+        that has come (`SharedWorld.everybody`), and before that another quest's that has the flag, or none, is said."""
+        if not self._titles_vary:
+            return self._flag_titles
+        kept, titles = self._titles_kept
+        if kept is not layer:
+            titles = self._flag_titles_of(lambda zid, refs: self.world.everybody(zid, layer).during(refs))
+            self._titles_kept = (layer, titles)
+        return titles
+
+    def _sayable(self, layer) -> frozenset[str]:
+        """What may be said of the world's flags by the world layer given, every sentence of it: worked out once for the titles there are."""
+        titles = self._titles(layer)
+        of, sentences = self._sayable_kept
+        if of is not titles:
+            sentences = frozenset(self._said_of(self._zone_name[zid], flag, titles) for zid, flag in titles)
+            self._sayable_kept = (titles, sentences)
+        return sentences
+
+    def _flag_titles_of(self, came) -> dict[tuple[str, str], str | None]:
         """(zone id, flag) -> what an announcement says of it: the rule's `description` when a pack ever gives one,
         else the title of the quest whose rules hold the flag (or that declares it); None for a flag a zone's quests
         hold with neither (an untitled quest: its zone's event never takes another zone's title), and for one whose words
-        tell too soon (`_tells_too_soon`) to somebody for whom no flag holds: everybody reads an announcement, those who
-        were never in the zone too (RFC-0004 §2.10), so nobody is known by being in the zone it tells of."""
+        tell too soon (`Reader.quest`) to somebody for whom no flag holds: everybody reads an announcement, those who
+        were never in the zone too (RFC-0004 §2.10), so nobody is known by being in the zone it tells of. `came(zone id, events or stages)`:
+        whether one of them has come, for a quest that is there only during them."""
         out: dict[tuple[str, str], str | None] = {}
         hidden = self._hidden_names(None)
         for zid, zone in self.zones.items():
@@ -1333,7 +1924,8 @@ class PlayService:
                     text = text if isinstance(text, str) and text.strip() else title
                     clean = plain_text(text, max_chars=200, newlines=False) \
                         if isinstance(text, str) and text.strip() else None
-                    if clean is not None and _tells_too_soon(quest, clean, frozenset(), declared, hidden):
+                    if clean is not None and not _reads(frozenset(), declared, hidden, lambda refs, zid=zid: came(zid, refs)).quest(
+                            quest, clean, ended=True):
                         clean = None
                     if clean is not None and (out.get((zid, flag)) is None or isinstance(rule, dict)):
                         out[(zid, flag)] = clean
@@ -1350,16 +1942,21 @@ class PlayService:
         return names_absent((self.zones[zid].npcs, self._held(state, layer, zid).__contains__, zid == state.zone_id)
                             for zid in dict.fromkeys((*self._conditional, state.zone_id)))
 
-    def _opening_of(self, zid: str, held: frozenset = frozenset(), hidden=frozenset()) -> dict:
+    def _opening_of(self, zid: str, held: frozenset = frozenset(), hidden=frozenset(), layer=None) -> dict:
         """What the opening card of a zone shows a player for whom the flags `held` hold (`_held`), and to whom the NPCs
-        called `hidden` do not appear yet (`_hidden_names`). A quest that one of those flags has ended is not listed."""
+        called `hidden` do not appear yet (`_hidden_names`). A quest that one of those flags has ended is not listed, nor one that is
+        there only while an event is (`Quest.during`) when that is not on by the world layer given, nor one with nothing left to
+        do (`_nothing_left`). The zone's README may say which come first (`opening_quests`)."""
         zone = self.zones[zid]
+        now = self._hour(zid, layer) if layer is not None and any(q.during for q in zone.quests) else None
         declared = _declared_flags(zone)
         # A zone's main story (its `type: main_story` quest) comes first: the opening hints only the first two
         # quest titles, and a main story filed after four side quests would never be among them.
-        quests = sorted((q for q in zone.quests if isinstance(q.meta.get("title"), str) and held.isdisjoint(q.until_flags)
-                         and not _tells_too_soon(q, q.meta["title"], held, declared, hidden)),
-                        key=lambda q: 0 if q.meta.get("type") == "main_story" else 1)
+        reader = _reads(held, declared, hidden, lambda refs: now is not None and now.is_during(refs))
+        first = {quest_id: n for n, quest_id in enumerate(zone.readme_meta.get("opening_quests") or ())}
+        quests = sorted((q for q in zone.quests if isinstance(q.meta.get("title"), str) and reader.quest(q, q.meta["title"])
+                         and not _nothing_left(q, held)),
+                        key=lambda q: (first.get(q.meta.get("quest_id"), len(first)), 0 if q.meta.get("type") == "main_story" else 1))
         titles = [q.meta["title"] for q in quests]
         titles = [t for t in (plain_text(t, max_chars=100, newlines=False) for t in titles) if t][:OPENING_QUESTS]
         suggestions: list[str] = []
@@ -1372,16 +1969,40 @@ class PlayService:
         return {"zone_name": zone.name, "intro": self._intros[zid], "quests": titles,
                 "suggestions": suggestions[:SUGGESTIONS_MAX]}
 
+    def _log_scenes(self) -> None:
+        """`play.scenes_file` gives spots to somebody the zone of that scene does not have (another name now, or another zone):
+        nothing is told of them."""
+        for name, scene in ((name, part) for name, parts in self.scenes.items() for part in parts):
+            here = {npc.name for npc in self.zones[scene.zone].npcs} if scene.zone in self.zones else set()
+            unknown = sum(called not in here for called, _ in scene.npcs.values())
+            if unknown:
+                self.log(f"play.scenes_file: {unknown} character(s) of {name} are not in its zone: where they stand is told to nobody")
+
     def _log_direct_flags(self) -> None:
         """How many world flags of the zones open to all wait for nothing: a player on their first day may establish
         them, for everybody and for good."""
         found = {zid: n for zid in sorted(self.direct_zones)
-                 if (n := sum(rule.get("scope") == "world" and not rule.get("requires_flags")
+                 if (n := sum(rule.get("scope") == "world" and not rule.get("requires_flags") and not rule.get("requires_any_flags")
                               for quest in self.zones[zid].quests for rule in quest.rules.values()))}
         if found:
             self.log(f"play.travel.open_zones: {sum(found.values())} world flag(s) without requires_flags in "
                      f"{len(found)} zone(s) open to all ({', '.join(safe_line(z)[:80] for z in list(found)[:5])}): anybody "
                      "may establish them, for everybody")
+
+    def _log_hours_passed_over(self) -> None:
+        """A phase of the pack that is shorter than one move of the clock (`world_clock_minutes`): the clock may go from before it
+        to after it, and nobody ever meets it. Said once at a start, for each zone."""
+        lines = []
+        for zone in self.zone_order:
+            short = self.world.hour(zone).phases_passed_over()
+            if short:
+                said = ", ".join(f"{safe_line(phase.id)[:60]} ({phase.minutes} min)" for phase in short[:NOTES_LOGGED])
+                lines.append(f"play.world_clock_minutes is {self.cfg.world_clock_minutes}: the clock may pass over these phases of {zone}, "
+                             f"which are shorter: {said}")
+        for line in lines[:NOTES_LOGGED]:
+            self.log(line)
+        if len(lines) > NOTES_LOGGED:
+            self.log(f"{len(lines) - NOTES_LOGGED} more zone(s) with phases the clock may pass over")
 
     def _log_pack_warnings(self, warnings: list[str]) -> None:
         """What the load of the pack warned of (`zones_of_pack`: the prerequisite analysis passed its work budget, so a
@@ -1406,7 +2027,7 @@ class PlayService:
             turn = self.turn_index.get(ident) if kind == "turns" else None
             rec = said.get(ident) if kind == "support" else turn.rec if turn is not None else None
             if rec is None and f"{kind}/{pid}.json" not in unknown or rec is not None and rec.get("quota") is None:
-                self.daily.undo(pid, kind, day, ident)
+                self.daily.undo(pid, kind, day, ident, refund=turn is not None and not turn.rec.get("free"))
             elif turn.status in TERMINAL if turn is not None else rec is None or rec.get("status") != "pending":
                 self.daily.settle(ident)
 
@@ -1443,16 +2064,20 @@ class PlayService:
         opened with the pack lock (a pack changed since the world was saved stops the start unless the operator gave
         --accept-pack-change), what the open did logged (`SharedWorld.notes`)."""
         directory = self.root.path / "world"
+        pace = {"memory_pace": MemoryPace(self.cfg.memory_half_life_days, self.cfg.memory_consolidate_days),
+                "weather_pace": WeatherPace(self.cfg.weather_minutes, self.cfg.weather_stay_percent),
+                "clock_rate": self.cfg.clock_rate, "clock_step": max(1, self.cfg.world_clock_minutes), "zone_turns": self.cfg.zone_running_max}
         if not self._world_file_there():
             if not create:
                 raise StoreError("the shared world's world.json is missing")
             self.root.makedirs("world/memory")
             SharedWorld.create(self.zones, directory, pack_lock=pack_lock,
-                               npc_tiers=self.npc_tiers).close()
+                               npc_tiers=self.npc_tiers, **pace).close()
         try:
             world = SharedWorld.open(self.zones, directory, pack_lock=pack_lock,
                                      accept_pack_change=self.settings.accept_pack_change,
                                      npc_tiers=self.npc_tiers,
+                                     **pace,
                                      verify=verify,
                                      finish_removal=self._forget_character)
         except PackChanged as changed:
@@ -1463,6 +2088,7 @@ class PlayService:
                 from None
         except SaveError as failure:              # (it names no player: a file by its place in the directory)
             raise StoreError(f"the shared world's save in <data>/{PLAY_DIR}/world cannot be opened: {failure}") from None
+        world.fight_written = self.cfg.fight_written
         if hasattr(world.memory, "clock"):
             world.memory.clock = self.now           # its backups are dated by the clock the retention sweep reads
         for note in world.notes[:NOTES_LOGGED]:     # what the open did: a pack change accepted, memory rewound
@@ -1665,6 +2291,8 @@ class PlayService:
         self.withheld: dict[str, list[str]] = {}
         #: player -> the committed turns whose record went for room, oldest first (`_earlier_ok`): a sweep counts them
         self.earlier: dict[str, list[dict]] = {}
+        #: player -> the ids of their turns of the last day whose record is gone (`sent`): none is played again
+        self.sent: dict[str, dict[str, str]] = {}
         self.turn_places = dict(self._player_files("turns"))
         for pid, where in self.turn_places.items():
             data = self._read_player_file(f"turns/{pid}.json", where, {"seq": 0, "turns": []},
@@ -1679,6 +2307,8 @@ class PlayService:
                 self.withheld[pid] = list(data["withheld"])
             if data.get("earlier"):
                 self.earlier[pid] = list(data["earlier"])
+            if data.get("sent"):
+                self.sent[pid] = dict(data["sent"])
             for turn in turns:
                 self.turn_index[turn.id] = turn
                 if turn.status not in TERMINAL:
@@ -1781,10 +2411,7 @@ class PlayService:
         # what it added to the planner's history is what was kept with its mark; of a record without that it is not known
         # (the world never answered): None, which a sweep counts as the most a turn adds (`_planner_count`)
         added = (turn.rec.get("commit_note") or {}).get("planner_added")
-        quota = self._told_quota(turn)            # (one recorded voided had its own given back then)
-        if quota:
-            also["quota"] = None
-        self._end(turn, refund=quota, status="committed", narration=narration, state=self._committed_state(turn), suggestions=[],
+        self._end(turn, status="committed", narration=narration, state=self._committed_state(turn), suggestions=[],
                   error=None, planner_added=added, commit_state=None, commit_note=None, void_reason=None, **also)
 
     def _withhold(self, turn: Turn, state: PlayerState, copy: dict | None) -> None:
@@ -1825,7 +2452,7 @@ class PlayService:
         may have moved since (a turn taken for voided holds no one back). A record of before that was kept has none:
         then the player layer as it is now, None for a player the world does not have."""
         kept = turn.rec.get("commit_state")
-        if isinstance(kept, dict) and set(kept) == {"state_version", "location", "quests", "flags"}:
+        if isinstance(kept, dict) and set(kept) - {"fight"} == {"state_version", "location", "quests", "flags"}:
             return kept
         try:
             return self._state_of(turn.player)
@@ -1858,15 +2485,14 @@ class PlayService:
             return
         with self._copies_lock:
             try:
-                self._mark_copies(self._unmatched)
-            except OSError as failure:
+                self._unmatched = self._mark_copies(self._unmatched)
+            except (OSError, BudgetSpent) as failure:
                 self.log(f"identifying set-aside support records deferred until the next sweep: {type(failure).__name__}")
-            else:
-                self._unmatched = {}
 
-    def _mark_copies(self, owners: dict[str, str]) -> None:
+    def _mark_copies(self, owners: dict[str, str]) -> dict[str, str]:
+        pending = {}
         if not owners or self.files.there(QUARANTINE) is None:
-            return
+            return pending
         for entry in PackRoot.listdir(self.files.root, QUARANTINE, limit=65536):
             found = SET_ASIDE_RE.match(entry.name) if entry.kind == "file" else None
             if not found or found["kind"] == "turns":
@@ -1877,12 +2503,20 @@ class PlayService:
             except StoreError:
                 continue
             if data.get("player_id") is None:
-                known = {owners[mid] for mid in _message_ids(data) if mid in owners}
-                if len(known) == 1:
+                ids = _message_ids(data)
+                known = {owners.get(mid) for mid in ids}
+                if len(known) == 1 and None not in known:
                     data["player_id"] = known.pop()
                     # Damaged text can contain an unpaired surrogate: keep it escaped.
-                    text = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+                    try:
+                        text = json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+                    except ValueError:  # e.g. 1e400: leave the original bytes and retain just this evidence
+                        pending.update((mid, owners[mid]) for mid in ids)
+                        continue
                     self.files.write_bytes(rel, (text + "\n").encode("utf-8", "backslashreplace"))
+        if pending:
+            self.log("identifying set-aside support records deferred until the next sweep: invalid number")
+        return pending
 
     def _conflicts_begun(self) -> set[str]:
         held = self.files.read(CONFLICTS, {"support": []}).get("support")        # (StoreError for one that cannot be read)
@@ -1961,7 +2595,10 @@ class PlayService:
                 # a world being opened again writes player files and ends turns: never under another server
                 reopening = self._reopen_thread is not None and self._reopen_thread.is_alive()
                 held = saves or changes or reopening
-                if not held and (not self.running and not self.support_running or time.monotonic() >= started + 5):
+                ready = not held and (not self.running and not self.support_running or time.monotonic() >= started + 5)
+                if ready and not self._settle_blocks():
+                    ready, held = False, True
+                if ready:
                     # a last try at what could not be written, and from here on nothing is decided (`_end`): what is
                     # not on the disk now is judged by the next start, so no turn is ended or given back by halves
                     self._write_ends()
@@ -1973,7 +2610,8 @@ class PlayService:
                     self._write_ends()
                     self._write_message_ends()
                     self._save_at_stop()
-                    self.log("a turn's save, a player's change or the world's opening is still under way at the stop: "
+                    self._settle_blocks()
+                    self.log("a turn's save, a player's change, the world's opening or the record of whom players blocked is still under way at the stop: "
                              "the world and the "
                              "data directory are held until the process ends")
                     return
@@ -1986,6 +2624,9 @@ class PlayService:
                 elif reopening and not waited:
                     waited = True
                     self.log("the stop waits for the shared world to be opened again")
+                elif held and not waited:
+                    waited = True
+                    self.log("the stop waits for the record of whom players blocked")
             time.sleep(0.02)
         try:
             try:
@@ -2249,19 +2890,22 @@ class PlayService:
     def _write_turns(self, pid: str) -> None:
         """(holding the lock) Write one player's turn file, bounded (`_bounded`); raises what the write raises, and
         then nothing changed here either (no record is dropped from what the player may read). Of a committed turn dropped
-        for room its zone and time stay (`earlier`): the sweep goes by them (`_keep_counts`)."""
+        for room its zone and time stay (`earlier`): the sweep goes by them (`_keep_counts`); and, in a world
+        where a turn may not be played twice (`keeps_sent`), a mark of its `client_turn_id` for a day (`sent`)."""
         turns = self.turns.get(pid, [])
         left = list(turns)
         withheld = self._still_withheld(pid)
         newest = next((t for t in reversed(turns) if t.status in TERMINAL), None)
 
         earlier: list[dict] = []
+        used: dict[str, str] = {}
 
         def make() -> dict:
-            nonlocal earlier
-            earlier = self._earlier_with(pid, turns, left)
-            return {"seq": self.turn_seq.get(pid, 0), "turns": [t.rec for t in left],
-                    **({"withheld": withheld} if withheld else {}), **({"earlier": earlier} if earlier else {})}
+            nonlocal earlier, used
+            earlier, used = self._earlier_with(pid, turns, left), self._sent_with(pid, turns, left)
+            return {"player_id": pid, "seq": self.turn_seq.get(pid, 0), "turns": [t.rec for t in left],
+                    **({"withheld": withheld} if withheld else {}), **({"earlier": earlier} if earlier else {}),
+                    **({"sent": used} if used else {})}
         # the newest end stays (each record takes half the file at most: `_commit_check`), and so does one whose end is
         # being written; but a newest one of before that was so may be larger, and then it goes too
         payload = self._bounded(left, TURN_RECORDS_KEPT, TURN_FILE_BYTES,
@@ -2269,6 +2913,9 @@ class PlayService:
         if len(payload) > TURN_FILE_BYTES and newest is not None and "format" not in newest.rec:
             payload = self._bounded(left, TURN_RECORDS_KEPT, TURN_FILE_BYTES,
                                     lambda t: t is newest and t.ending is None, make)
+        if len(left) < len(turns) and self.daily is not None:
+            # Recovery needs the old turn until its settlement is on disk.
+            self.daily.save()
         self.files.write_bytes(f"turns/{pid}.json", payload)
         for gone in {t.id for t in turns} - {t.id for t in left}:
             self.turn_index.pop(gone, None)
@@ -2281,6 +2928,20 @@ class PlayService:
             self.earlier[pid] = earlier
         else:
             self.earlier.pop(pid, None)
+        if used:
+            self.sent[pid] = used
+        else:
+            self.sent.pop(pid, None)
+
+    def _sent_with(self, pid: str, turns: list, left: list) -> dict:
+        """(holding the lock) The player's `sent` with those of `turns` that are not `left`, whatever became of them. In a world that keeps
+        none now too, for a player who has a bag from when it did, or marks: the pack may count again within the day."""
+        state = self.world.players.get(pid) if self.world is not None else None
+        if not self.keeps_sent and pid not in self.sent and (state is None or BAG_KEY not in state.living):
+            return {}
+        stay = {t.id for t in left}
+        gone = [(t.rec["client_turn_id"], t.rec["created_at"]) for t in turns if t.id not in stay and isinstance(t.rec.get("client_turn_id"), str)]
+        return play_sent.with_turns(self.sent.get(pid, {}), gone, self.now())
 
     def _earlier_with(self, pid: str, turns: list, left: list) -> list[dict]:
         """(holding the lock) The player's `earlier` with the committed ones of `turns` that are not `left`: of each zone the
@@ -2288,7 +2949,7 @@ class PlayService:
         stay = {t.id for t in left}
         every = self.earlier.get(pid, []) + [
             {"zone": t.rec["zone"], "created_at": t.rec["created_at"], "planner_added": _planner_count(t.rec)}
-            for t in turns if t.id not in stay and t.status == "committed"]
+            for t in turns if t.id not in stay and t.status == "committed" and not t.rec.get("passing")]
         out, held = [], {}
         for entry in reversed(every):
             held[entry["zone"]] = held.get(entry["zone"], 0) + 1
@@ -2310,10 +2971,11 @@ class PlayService:
         box = self.messages[pid]
         kept = list(box["messages"])
         payload = self._bounded(kept, SUPPORT_RECORDS_KEPT, SUPPORT_FILE_BYTES,
-                                lambda m: m.get("status") != "pending", lambda: {**box, "player_id": pid, "messages": kept})
+                                lambda m: m.get("status") != "pending" and m["id"] not in self._unmatched,
+                                lambda: {**box, "player_id": pid, "messages": kept})
+        if len(kept) > SUPPORT_RECORDS_KEPT or len(payload) > SUPPORT_FILE_BYTES:
+            raise StoreError("support messages cannot be trimmed safely")
         dropped = {m["id"] for m in box["messages"]} - {m["id"] for m in kept}
-        if not dropped.isdisjoint(self._unmatched):
-            raise StoreError("support messages are still needed to identify set-aside copies")
         self.files.write_bytes(f"support/{pid}.json", payload)
         for gone in dropped:
             self.message_index.pop(gone, None)
@@ -2643,16 +3305,42 @@ class PlayService:
                 self.log(f"a logout could not be recorded: {type(failure).__name__}")
                 raise PlayError(503, "logged_out_unsaved", "你已登出，但伺服器暫時無法記錄，會自動重試。", retry_after=5) from None
 
+    def _page_marks(self, pid: str, session_hash: str) -> dict:
+        from .play_admin import character_mark
+        return {"view": self._view_of(pid, session_hash), "character_generation": character_mark(pid, self.players[pid])}
+
     def session_view(self, pid: str, session_hash: str) -> dict:
         now = self.now()
         with self.lock:
             player = self.players[pid]
             return {"session": {"player_id": pid, "display_name": player.get("display_name") or "",
-                                "csrf": self.csrf_for(session_hash), "view": self._view_of(pid, session_hash),
+                                "csrf": self.csrf_for(session_hash), **self._page_marks(pid, session_hash),
                                 "has_character": player.get("character") is not None,
-                                "limits": self._limits_view(pid, now), "accepts": list(ACCEPTS),
+                                "limits": self._limits_view(pid, now), "accepts": [*ACCEPTS, *([STAGING] if self.scenes else [])],
+                                **({"presence": {"scenes": [code for code, _ in self.cfg.presence.scenes],
+                                                 "names": self.cfg.presence.names}} if self.cfg.presence.enabled else {}),
                                 "support": {"available": self.support is not None,
                                             "display_name": self.cfg.support.display_name}}}
+
+    # ------------------------------------------------------------------ who may be seen in a scene (`play_presence`)
+
+    def presence_of(self, asked: list[tuple[str, str]]) -> dict[str, tuple]:
+        """For the presence hub, which this service knows nothing of: session hash -> (the zone their player is in, the
+        character's name, the view, and with `play.loop` what they hold), for those of `asked` (player id, session hash) whose session still lets a member with
+        a character in; the others are left out. It reads under the lock and changes nothing, not even when a session was
+        used last."""
+        out = {}
+        with self.lock:
+            now = self.now()
+            for pid, key in asked:
+                session, rec = self._session_of(key, now), self.players.get(pid)
+                state = self.world.players.get(pid) if self.world is not None else None
+                if session is None or session.get("revoked") or session.get("player_id") != pid or rec is None \
+                        or not rec.get("member") or rec.get("character") is None or state is None:
+                    continue
+                out[key] = (state.zone_id, rec["character"]["name"], self._view_of(pid, key),
+                            *(((self.world.on_the_road(state) or {}).get("hand"),) if self.cfg.loop else ()))
+        return out
 
     # ------------------------------------------------------------------ the periodic work
 
@@ -2685,6 +3373,18 @@ class PlayService:
             self.next_retention = now + RETENTION_EVERY_SECONDS
             self._job("retention", self.sweep_retention, now)
 
+    def _refused_by_the_provider(self, kind: str, seconds: float, a_minute: float) -> None:
+        with self.lock:
+            self._changes += 1                    # (what was reckoned of the waits holds no more)
+            self.lock.notify_all()
+        self.log(f"the model provider takes no more calls ({'texts' if kind == 'text' else f'{kind}s'}): none for {seconds:.0f} s"
+                 + (f", then at most {a_minute:.0f} texts a minute" if kind == "text" and a_minute is not math.inf else ""))
+
+    def _told_to_wait(self) -> None:
+        """A turn that runs begins, or ends, to wait for that pace: its page is told (`turn_object`, `wait_stream`)."""
+        with self.lock:
+            self.lock.notify_all()
+
     def _job(self, name: str, fn, *args) -> None:
         """One piece of the periodic work. What it raises is logged by its type, once until it goes well or fails
         otherwise, not every second."""
@@ -2703,10 +3403,13 @@ class PlayService:
         with self.lock:
             for k in [k for k, v in self.pending.items() if v["expires"] <= now]:
                 del self.pending[k]
-            for window in (self.turn_minute, self.support_minute, self.reads, self.characters, self.auth_failures,
-                           self.callbacks, self.callbacks_all, self.travels, self.name_failures, self.voids,
+            for window in (self.replays, self.message_replays, self.turn_minute, self.support_minute, self.reads, self.characters, self.auth_failures,
+                           self.callbacks, self.callbacks_all, self.travels, self.hunt_minute, self.loop_minute, self.fight_minute, self.name_failures, self.voids,
                            self.support_failures, self.refunds, self.support_refunds, self.consent_changes):
                 window.prune(now)
+            for pid in list(self.hunts):
+                self._hunts_of(pid, now)
+            self.hunt_paid = {pid: at for pid, at in self.hunt_paid.items() if now < at + HUNT_EVERY_SECONDS}
             stale = [k for k, s in self.sessions.items()
                      if now >= s["created"] + self.cfg.session_max_seconds
                      or now >= s["used"] + self.cfg.session_idle_seconds]
@@ -2902,9 +3605,9 @@ class PlayService:
         if pid in self.busy or pid in self.trimming:  # another change, or a retention sweep writing their layer
             raise PlayError(503, "server_busy", "正在處理你的另一個請求，請稍後再試。", retry_after=1)
         if self.closing:                          # a stop waits for the changes under way and lets no new one start
-            raise PlayError(503, "server_busy", "伺服器正在停止，請稍後再試。", retry_after=5)
+            raise busy("maintenance", "伺服器正在停止，請稍後再試。")
         if self.world_down is not None:
-            raise PlayError(503, "server_busy", WORLD_REOPENING, retry_after=REOPEN_RETRY_SECONDS)
+            raise busy("maintenance", WORLD_REOPENING, REOPEN_RETRY_SECONDS)
         self.busy.add(pid)
 
     def _let_go(self, pid: str) -> None:
@@ -2913,7 +3616,7 @@ class PlayService:
             self.lock.notify_all()
 
     def make_character(self, pid: str, body: dict, session_hash: str, still=None) -> dict:
-        """`POST /play/v1/character`: `{"character": ..., "view": ...}`. A character made ends the view the request was sent
+        """`POST /play/v1/character`: `{"character": ..., "view": ..., "character_generation": ...}`. A character made ends the view the request was sent
         with, so its answer says the session's view after it (RFC-0004 §2.17): the one of the character it
         tells, read as that is written, whatever becomes of it later."""
         return self.create_character(pid, body, still, session_hash)
@@ -2967,7 +3670,8 @@ class PlayService:
                 if wait is not None:
                     raise PlayError(429, "rate_limited", "建立角色太頻繁，請稍後再試。", retry_after=wait)
             self._hold(pid)
-        character = {"name": name, "appearance": text, "created_at": now, "view": secrets.token_urlsafe(24)}
+        character = {"name": name, "appearance": text, "created_at": now, "view": secrets.token_urlsafe(24),
+                     **({"learned": []} if self.cfg.loop else {})}
         try:
             try:
                 with self.lock:                        # what is left of one before goes first: a reset or a creation that
@@ -2986,7 +3690,7 @@ class PlayService:
                     if self.limits_on:
                         self.characters.take(pid, now)
                     return {"character": self._character_object(character),
-                            **({} if session_hash is None else {"view": self._view_of(pid, session_hash)})}
+                            **({} if session_hash is None else self._page_marks(pid, session_hash))}
             except BaseException as failure:
                 self._undo_creation(pid)
                 if isinstance(failure, PlayError) or not isinstance(failure, Exception):
@@ -3064,7 +3768,18 @@ class PlayService:
         self._stop_for(pid, "reset", still)
         with self.names_lock:
             try:
+                try:
+                    with self.lock:
+                        self.blocks.look()
+                except Exception as failure:
+                    with self.lock:
+                        if self._begun(pid, "reset") or self._begun(pid, "create"):
+                            raise
+                    self.log(f"a reset was not begun: whom players blocked cannot be read ({type(failure).__name__})")
+                    raise NotStarted(500, "reset_incomplete", "重置沒有開始，角色沒有變：play/blocks.json 讀不到。請修好或移走它，再執行一次 reset。") from None
                 self._take_out(pid)
+            except NotStarted:
+                raise
             except PlayerBusy:
                 raise PlayError(409, "turn_in_progress", "這位玩家還有進行中的回合。") from None
             except Exception as failure:          # noqa: BLE001 - never reported as done
@@ -3096,11 +3811,15 @@ class PlayService:
             self._steps[pid] = "turns"
             with _as_it_was((self.withheld, pid)):
                 self.withheld.pop(pid, None)
-                self._forget_turns(pid)
+                self._forget_turns(pid, reset=True)
             self._steps[pid] = "temporary files"
             self._sweep_temps_now()
-            self._steps[pid] = "players"
+            self._steps[pid] = "blocks"
             self.unreadable = [held for held in self.unreadable if held[0] != f"turns/{pid}.json"]
+            self.hunts.pop(pid, None)
+            self.hunt_paid.pop(pid, None)
+            self.blocks.forget(pid)
+            self._steps[pid] = "players"
             rec = self.players.get(pid)
             if rec is not None and rec.get("character") is not None:
                 with _as_it_was((rec, "character"), (rec, "view")):
@@ -3112,10 +3831,14 @@ class PlayService:
             self._note_erasure(pid, "reset", work and work["id"])
         self._steps[pid] = "world"
 
-    def _forget_turns(self, pid: str) -> int:
+    def _forget_turns(self, pid: str, *, reset: bool = False) -> int:
         """(holding the lock) Every turn record of the player goes; how many. All of them stay when that cannot be written."""
         turns = self.turns.get(pid, [])
-        with _as_it_was((self.turns, pid), (self.earlier, pid)):
+        with _as_it_was((self.turns, pid), (self.earlier, pid), (self.sent, pid)):
+            if reset:
+                self.sent.pop(pid, None)
+            else:
+                self.sent[pid] = self._sent_with(pid, turns, [])
             self.turns[pid] = []
             self.earlier.pop(pid, None)
             self._write_turns(pid)
@@ -3377,7 +4100,7 @@ class PlayService:
         does not count for how far they have come, before or after they were there (`PlayerState.direct`), until they
         have come that far and go there again; and once it is closed it is not listed, though they were there. Nor is one
         open to all, or one they were let in to while it was, their next while the zones before it are closed: those would be
-        passed over for good."""
+        passed over for good. One a step away from where they are says `near`, where the pack says which are (`near_of`)."""
         current, visited = state.zone_id, [z for z in state.visited if z in self.zones]
         own = {z for z in visited if z not in state.direct}
         open_ = {z for z in (*visited, *self.direct_zones) if z not in self.closed_zones}
@@ -3390,7 +4113,7 @@ class PlayService:
             own.add(following)
         return {"current": current,
                 "destinations": [{"zone_id": z, "name": self._zone_name[z], "visited": z in visited,
-                                  **({} if z in own else {"direct": True})}
+                                  **({} if z in own else {"direct": True}), **({"near": True} if z in self._near[current] else {})}
                                  for z in self.zone_order if (z in own or z in open_) and z != current]}
 
     def _known_layer(self, pid: str) -> None:
@@ -3422,7 +4145,7 @@ class PlayService:
         before = state.previous
         if before is None or before["zone"] != state.zone_id or before["state_version"] + 1 != state.state_version:
             raise self._layer_unknown()
-        return replace(state, visited=before["visited"], direct=before.get("direct", []), opening=before["opening"],
+        return replace(state, living=before.get("living", {}), visited=before["visited"], direct=before.get("direct", []), opening=before["opening"],
                        state_version=before["state_version"],
                        personal_flags={zid: set(flags) for zid, flags in before["personal_flags"].items()},
                        shared_flags=set(before["shared_flags"]), met_npcs=before.get("met_npcs", {}))
@@ -3497,17 +4220,32 @@ class PlayService:
             character = rec["character"]
             active = self._active(pid)
             shown = self._state_from(state)
-            opening = self._opening_of(state.zone_id, self._held(state, layer), self._hidden_names(state, layer)) \
+            opening = self._opening_of(state.zone_id, self._held(state, layer), self._hidden_names(state, layer), layer) \
                 if state.opening == state.zone_id else None
             travel = self._travel_view(state)
+            bag = self.world.bag_of(state)
             consent = self._consent_view(rec) if self.cfg.consent.enabled else None
+            fight = self.world.fight_of(state, layer)
+            hunts = self.world.hunts_of(state, layer) if self.cfg.hunts else None
+            if hunts is not None:
+                hunts = [one for one in hunts if self._in_time(one["hp"], one["strike"])]
+            loop = {"potion": None, "hand": None, "rest": None, **(self.world.on_the_road(state, layer) or {}),
+                    "learned": self._learned_of(character)} if self.cfg.loop else None
         me = {"player_id": pid, "character": {"name": character["name"],
                                               "appearance": character.get("appearance") or ""},
               "location": shown["location"], "quests": shown["quests"], "flags": shown["flags"],
               "state_version": shown["state_version"], "active_turn": active.id if active else None,
               "opening": opening, "travel": travel}
+        if bag is not None:                       # in a world that keeps no count, `/me` is as it always was
+            me["bag"] = bag
         if consent is not None:                   # with `play.consent` off, `/me` is as it always was: no `consent`
             me["consent"] = consent
+        if fight is not None:                     # only while they are in one
+            me["fight"] = fight
+        if hunts is not None:                     # only with `play.hunts` on, in a zone where somebody can be fought
+            me["hunts"] = hunts
+        if loop is not None:                      # only with `play.loop` on
+            me["loop"] = loop
         return {"me": me}
 
     def npcs_view(self, pid: str) -> dict:
@@ -3572,7 +4310,7 @@ class PlayService:
             if not withdrawn:
                 self._record_answer(pid, rec, collect, now)
             elif self.closing:                    # a stop waits for the ones under way, and lets no new one start
-                raise PlayError(503, "server_busy", "伺服器正在停止，請稍後再試。", retry_after=5)
+                raise busy("maintenance", "伺服器正在停止，請稍後再試。")
             else:
                 self.consenting.add(pid)
                 line_there = rec.get("withdrawal_noted") == today
@@ -3673,10 +4411,12 @@ class PlayService:
 
     def travel(self, pid: str, body: dict, session_hash: str | None = None, still=None) -> dict:
         """`POST /travel` (a zone change: no turn, no queue, no model; the server decides): 200 with the new `/me`,
-        409 `turn_in_progress`, 422 `invalid_destination`. `still` as `submit_turn` takes it."""
+        409 `turn_in_progress`, 422 `invalid_destination`. `from_zone`, if given, is where the page has the player as it asks: once they
+        are anywhere else (another device moved them, and this comes late) nobody is moved, 409 `zone_changed`, and nothing counted.
+        `still` as `submit_turn` takes it."""
         zone_id = body.get("zone_id")
-        if not isinstance(zone_id, str) or set(body) - {"zone_id"}:
-            raise PlayError(400, "bad_request", "zone_id 必填且為文字。")
+        if not isinstance(zone_id, str) or not isinstance(body.get("from_zone", ""), str) or set(body) - {"zone_id", "from_zone"}:
+            raise PlayError(400, "bad_request", "zone_id 必填且為文字；from_zone 選填，也是文字。")
         self._known_layer(pid)
         with self.lock:
             if still is not None:
@@ -3689,6 +4429,7 @@ class PlayService:
             if self.paused:
                 raise PlayError(503, "world_paused", "世界暫停中（維護），請稍後再試。")
             now = self.now()
+            self._begins_there(pid, body)
             wait = self.travels.retry_after(pid, now)
             if wait is not None:
                 raise PlayError(429, "rate_limited", "移動太頻繁，請稍後再試。", retry_after=wait)
@@ -3698,12 +4439,20 @@ class PlayService:
                 allowed = {d["zone_id"]: d.get("direct", False)
                            for d in self._travel_view(self.world.players[pid])["destinations"]}
                 self.travels.take(pid, now)
+                fights = self.world.fight_of(self.world.players[pid]) is not None
             if zone_id not in allowed:
                 raise PlayError(422, "invalid_destination", "不能前往這個區域。")
+            if fights:                            # (else whoever is about to lose is only gone; an operator may move them all the same)
+                raise PlayError(409, "in_fight", "戰鬥中不能換區。先打完，或寫「逃跑」。")
             self._move(pid, zone_id, direct=allowed[zone_id])
             return self.me_answer(pid, session_hash)      # held still: of the character that moved, never one made since
         finally:
             self._let_go(pid)
+
+    def _begins_there(self, pid: str, body: dict) -> None:
+        """(holding the lock) Refuse a move that says it begins where the player is not (`from_zone`)."""
+        if "from_zone" in body and body["from_zone"] != self.world.players[pid].zone_id:
+            raise PlayError(409, "zone_changed", "你已經在另一個區域，這次沒有換區。")
 
     def _move(self, pid: str, zone_id: str, *, direct: bool = False) -> None:
         """(holding the player in `busy`) Move a player: one write of their file in the world (`SharedWorld.enter`)
@@ -3713,12 +4462,17 @@ class PlayService:
         the player is held still until the file is read (`_known_layer`). A committed turn whose record cannot say so yet
         is written first, or there is no move (503). `direct`: past their own way (`_travel_view`); an operator's move
         never is."""
+        self._changed(pid, "a move", "暫時無法移動，請稍後再試。", lambda: self.world.enter(pid, zone_id, direct=direct))
+
+    def _changed(self, pid: str, what: str, sorry: str, change):
+        """(holding the player in `busy`) What `change()` gives, one write of the player's file in the world that is no turn (`_move`, `hunt_won`): `what` it is called
+        in the log, and `sorry` what the player is told when it could not be written."""
         with self.lock:
             told = self._all_told(pid)
         if not told:
-            raise PlayError(503, "server_busy", "暫時無法移動，請稍後再試。", retry_after=5)
+            raise PlayError(503, "server_busy", sorry, retry_after=5)
         try:
-            self.world.enter(pid, zone_id, direct=direct)
+            return change()
         except PlayerBusy:
             raise PlayError(409, "turn_in_progress", "你還有進行中的回合。") from None
         except PlayerRemoving:
@@ -3726,11 +4480,225 @@ class PlayService:
         except WorldNeedsReopen as failure:
             raise self._reopen_error(failure) from None
         except PlayerFileUnknown:
-            self.log("a move was not written, or whether it was is not known: the player's file cannot be read back")
-            raise PlayError(503, "server_busy", "暫時無法移動，請稍後再試。", retry_after=5) from None
-        except (OSError, SaveError) as failure:   # nothing moved: the file is the one before
-            self.log(f"a move could not be written: {type(failure).__name__}")
-            raise PlayError(503, "server_busy", "暫時無法移動，請稍後再試。", retry_after=5) from None
+            self.log(f"{what} was not written, or whether it was is not known: the player's file cannot be read back")
+            raise PlayError(503, "server_busy", sorry, retry_after=5) from None
+        except (OSError, SaveError) as failure:   # nothing changed: the file is the one before
+            self.log(f"{what} could not be written: {type(failure).__name__}")
+            raise PlayError(503, "server_busy", sorry, retry_after=5) from None
+
+    # ------------------------------------------------------------------ a foe beaten in the 3D scene
+
+    @staticmethod
+    def _in_time(hp: int, strike: int) -> bool:
+        """Whether a foe can be beaten well before a hunt of it is over."""
+        return hp / strike / HUNT_BLOWS_A_SECOND <= HUNT_SECONDS - HUNT_SPARE_SECONDS
+
+    def _hunts_of(self, pid: str, now: float) -> dict[str, dict]:
+        """(holding the lock) A player's hunts that still count. `state` of one: `open`, begun and nothing given yet: the last begun; `paying`, or
+        `unsure` whether what was written is there: neither is let go for another; `paid`: those paid last."""
+        mine = self.hunts.get(pid, {})
+        kept = {hid for hid, one in mine.items() if one["state"] == "paying"
+                or one["state"] == "unsure" and now < one["at"] + 2 * HUNT_SECONDS
+                or one["state"] == "paid" and now < one["paid"] + HUNT_SECONDS}
+        opened = sorted((one["at"], n, hid) for n, (hid, one) in enumerate(mine.items())
+                        if one["state"] == "open" and now < one["at"] + HUNT_SECONDS)
+        kept.update(hid for _, _, hid in opened[-HUNTS_OPEN:])
+        self.hunts[pid] = {hid: one for hid, one in mine.items() if hid in kept}
+        if not kept:
+            del self.hunts[pid]
+        return self.hunts.get(pid, {})
+
+    def _may_hunt(self, pid: str, still) -> None:
+        """(holding the lock) Refuse what comes from a page of another character, without one, or while the world stands still."""
+        if still is not None:
+            still()
+        if self._under_reset(pid):
+            raise self._being_reset()
+        if self.players[pid].get("character") is None or pid not in self.world.players:
+            raise PlayError(409, "no_character", "請先建立角色。")
+        if self.paused:
+            raise PlayError(503, "world_paused", "世界暫停中（維護），請稍後再試。")
+
+    def hunt(self, pid: str, body: dict, still=None) -> dict:
+        """`POST /hunts` `{"foe": name}`: the player begins to fight a foe of their zone in the scene. 201 `{"hunt": {"id", "foe"}}`, good for
+        HUNT_SECONDS; of more than HUNTS_OPEN the oldest is let go. Nothing is written. 422 `no_such_foe`: not one of `/me.hunts`
+        now, 409 `in_fight`: they are in one of the text, 409 `hunt_enough`: it leaves them nothing more today."""
+        if not isinstance(body.get("foe"), str) or set(body) != {"foe"}:
+            raise PlayError(400, "bad_request", "foe 必填且為文字。")
+        with self.lock:
+            # Opening a hunt only reads the last confirmed bag. Payout checks the daily limit again.
+            if any(one["state"] == "paying" for one in self.hunts.get(pid, {}).values()):
+                return self._begin_hunt(pid, body, still)
+        self._known_layer(pid)
+        with self.lock:
+            return self._begin_hunt(pid, body, still)
+
+    def _begin_hunt(self, pid: str, body: dict, still) -> dict:
+        self._may_hunt(pid, still)
+        now = self.now()
+        wait = self.hunt_minute.retry_after(pid, now)
+        if wait is not None:
+            raise PlayError(429, "rate_limited", "太頻繁了，請稍後再試。", retry_after=wait)
+        self.hunt_minute.take(pid, now)
+        state, layer = self._shown_layer(pid), self._committed_world()
+        if self.world.fight_of(state, layer) is not None:
+            raise PlayError(409, "in_fight", "你在文字版還有一場戰鬥。先打完，或寫「逃跑」。")
+        found = self.world.quarry(state, body["foe"], layer)
+        if found is None or not self._in_time(found.foe.hp, found.strike):
+            raise PlayError(422, "no_such_foe", "這裡現在沒有這個對手。")
+        if not found.left:
+            raise PlayError(409, "hunt_enough", "今天拿滿了，明天再來。")
+        hid = "h_" + secrets.token_hex(12)
+        self.hunts.setdefault(pid, {})[hid] = {"foe": found.foe.id, "name": found.foe.name, "zone": state.zone_id, "at": now, "state": "open", "seed": secrets.randbits(63),
+                                               "from": now + found.foe.hp / found.strike / HUNT_BLOWS_A_SECOND}
+        self._hunts_of(pid, now)
+        return {"hunt": {"id": hid, "foe": found.foe.name}}
+
+    def _left_by(self, pid: str, one: dict) -> None:
+        """(holding the player in `busy`, the hunt `paying`) What the foe left, written; from then on it is `paid`, and anything else that comes of it leaves it
+        `open`, as if it had not been asked for. Only when the file can be neither written for sure nor read, it is `unsure`: the world says which
+        of the two it is as soon as it can read the file, before anything else of the player changes (`SharedWorld.hunted`)."""
+        def known(told: dict | None) -> None:
+            with self.lock:
+                one.update({"state": "open"} if told is None else self._paid(pid, told))
+        try:
+            told = self.world.hunted(pid, one["zone"], one["foe"], one["seed"], known)
+        except PlayerFileUnknown:
+            with self.lock:                       # (another request may have read the file by now, and it is known already)
+                if one["state"] == "paying" and pid in self.world.unsure:
+                    one["state"] = "unsure"
+            raise
+        with self.lock:
+            one.update(self._paid(pid, told or {}))
+
+    def _paid(self, pid: str, told: dict) -> dict:
+        """(holding the lock) What a hunt is from now on that is `paid`, with this."""
+        now = self.hunt_paid[pid] = self.now()
+        return {"state": "paid", "paid": now, "told": {"got": "", **{key: told[key] for key in ("got", "left") if key in told}}}
+
+    def hunt_won(self, pid: str, hid: str, session_hash: str | None = None, still=None) -> dict:
+        """`POST /hunts/{id}/won`: that foe is beaten. 200 `{"hunt": {"id", "foe", "got", "left"?}, "me"}`: what it left in words (`got` "" when the day's were had
+        meanwhile; `left`: what there was no room for), and the new `/me`. Sent again it is the same answer, and nothing more is given. 409 `hunt_too_soon`
+        with `retry_after`: sooner than anybody can have, or sooner than HUNT_EVERY_SECONDS after the last; the same request later
+        goes through. 404 `hunt_gone`: not one of theirs, or too long ago. Whether they beat it nobody here can know: what a page that
+        lies can have is the day's (`daily` in the pack), and no more."""
+        self._known_layer(pid)                    # (one that was `unsure` is not any more, unless the world was opened anew meanwhile)
+        with self.lock:
+            self._may_hunt(pid, still)
+            now = self.now()
+            one = self._hunts_of(pid, now).get(hid)
+            if one is None or one["state"] == "unsure":
+                raise PlayError(404, "hunt_gone", "這一場太久了，不算。")
+            if one["state"] == "open":
+                begins = max(one["from"], self.hunt_paid.get(pid, 0) + HUNT_EVERY_SECONDS)
+                if now < begins:
+                    raise PlayError(409, "hunt_too_soon", "請稍後再試。", retry_after=math.ceil(begins - now))
+            self._hold(pid)
+            if one["state"] == "open":
+                one["state"] = "paying"
+        try:
+            if one["state"] == "paying":
+                self._changed(pid, "what a foe left", "暫時拿不到東西，請稍後再試。", lambda: self._left_by(pid, one))
+            return {"hunt": {"id": hid, "foe": one["name"], **one["told"]}, **self.me_answer(pid, session_hash)}
+        finally:
+            with self.lock:                       # (held still until then: nobody asks for it between this and what the world may say of it)
+                if one["state"] == "paying":
+                    one["state"] = "open"
+            self._let_go(pid)
+
+    # ------------------------------------------------------------------ what one does in a 3D scene besides (`play.loop`)
+
+    def _may_loop(self, pid: str, still) -> float:
+        """(holding the lock) The time, when a request of these is taken now."""
+        self._may_hunt(pid, still)
+        now = self.now()
+        wait = self.loop_minute.retry_after(pid, now)
+        if wait is not None:
+            raise PlayError(429, "rate_limited", "太頻繁了，請稍後再試。", retry_after=wait)
+        self.loop_minute.take(pid, now)
+        return now
+
+    def drink(self, pid: str, body: dict, session_hash: str | None = None, still=None, *, headers: dict | None = None) -> dict:
+        """`POST /drinks` `{"id": …}`: the player has drunk something that heals, in the scene: one is gone from their bag. 200 `{"me"}` and X-Seed-Heals when recorded. `id` is the page's own, another for
+        each drink; it is written into the player's file with what it took, in one write (`SharedWorld.drank`), so sent again, whatever was lost on the way and whichever
+        server is asked, it takes no more. 409 `turn_in_progress`: their file is the turn's until it is over; the same again then goes through. 409 `in_fight`: they are in a
+        fight of the text, where one is drunk by a line. 409 `no_drink`: they have none."""
+        did = body.get("id")
+        if not isinstance(did, str) or not DRINK_ID.fullmatch(did) or set(body) != {"id"}:
+            raise PlayError(400, "bad_request", "id 必填，是 8～64 個英文、數字或 -。")
+
+        def drunk() -> None:
+            if not self.world.drank(pid, did, int(now), DRINK_SECONDS):
+                raise PlayError(409, "no_drink", "你身上沒有這種藥。")
+        self._known_layer(pid)                    # (after a write nobody could judge the file is read first: it says whether this one is in it)
+        with self.lock:
+            now = self._may_loop(pid, still)
+            state = self.world.players[pid]
+            if held := not self.world.has_drunk(state, did):
+                if self.world.fight_of(state) is not None:
+                    raise PlayError(409, "in_fight", "你在文字版還有一場戰鬥。先打完，或寫「逃跑」。")
+                self._hold(pid)
+        if held:
+            self._change_held(pid, "a drink", drunk)
+        if headers is not None:
+            with self.lock:
+                amount = self.world.drink_healing(self.world.players[pid], did)
+            if amount is not None:
+                headers["X-Seed-Heals"] = str(amount)
+        return self.me_answer(pid, session_hash)
+
+    def _change_held(self, pid: str, what: str, change) -> None:
+        """(the player held: `_hold`) One write of their file (`_changed`), and they are let go."""
+        try:
+            self._changed(pid, what, "暫時記不下來，請稍後再試。", change)
+        finally:
+            self._let_go(pid)
+
+    def fell(self, pid: str, body: dict, session_hash: str | None = None, still=None) -> dict:
+        """`POST /fell` `{"night": …}`: the player went down in the scene: the good of that night at an inn is over (`/me.loop.rest.night`), and of no other: one they had
+        since is another night. 200 `{"me"}`, however often it is sent. 409 `turn_in_progress`, as of a drink."""
+        night = body.get("night")
+        if not isinstance(night, str) or set(body) != {"night"}:
+            raise PlayError(400, "bad_request", "night 必填，是 /me.loop.rest 的 night。")
+        self._known_layer(pid)
+        with self.lock:
+            self._may_loop(pid, still)
+            rest = (self.world.on_the_road(self.world.players[pid]) or {}).get("rest")
+            if held := bool(rest and rest["left"] and rest["night"] == night):
+                self._hold(pid)
+        if held:
+            self._change_held(pid, "a fall", lambda: self.world.went_down(pid))
+        return self.me_answer(pid, session_hash)
+
+    @staticmethod
+    def _learned_of(character: dict) -> list[str]:
+        """What a character has learned, in the scenes' own codes. One who was made before anybody asked has nothing to learn (LESSONS)."""
+        learned = character.get("learned")
+        return list(learned) if isinstance(learned, list) and all(isinstance(what, str) for what in learned) else list(LESSONS)
+
+    def learned(self, pid: str, body: dict, session_hash: str | None = None, still=None) -> dict:
+        """`POST /learned` `{"what": code}`: the player's character has learned this, or done it once: kept with the character, for whatever device they come from. 200 `{"me"}`,
+        however often it is sent. 422 `too_many`: LEARNED_MOST are kept."""
+        what = body.get("what")
+        if not isinstance(what, str) or not LEARNED_RE.fullmatch(what) or set(body) != {"what"}:
+            raise PlayError(400, "bad_request", "what 必填，是 1～24 個小寫英文、數字、- 或 _。")
+        self._known_layer(pid)
+        with self.lock:
+            self._may_loop(pid, still)
+            character = self.players[pid]["character"]
+            before = self._learned_of(character)
+            if what not in before:
+                if len(before) >= LEARNED_MOST:
+                    self.log(f"what a character learned is not kept (too_many): {what}, for there are {len(before)} already")      # (a code of the scenes, never a player)
+                    raise PlayError(422, "too_many", "記不下更多了。")
+                self.players[pid]["character"] = {**character, "learned": [*before, what]}
+                try:
+                    self._save_players()
+                except Exception as failure:      # noqa: BLE001 - nothing changed
+                    self.players[pid]["character"] = character
+                    self.log(f"what a character learned could not be recorded: {type(failure).__name__}")
+                    raise PlayError(503, "server_busy", "暫時記不下來，請稍後再試。", retry_after=5) from None
+        return self.me_answer(pid, session_hash)
 
     # -- what players.json kept before the player layer did (an earlier version's data directory)
 
@@ -3771,31 +4739,39 @@ class PlayService:
 
     # ------------------------------------------------------------------ the world (RFC-0004 §2.10)
 
-    def _public_text(self, event: dict) -> str | None:
+    def _public_text(self, event: dict, layer=None) -> str | None:
         """A world event as players may read it: `<zone>：<what happened>`, from the quest the flag belongs to, else
-        `<zone>發生了變化`; who caused it is never said, nor a flag id. An event of a kind or shape not known here is
-        not published at all."""
+        `<zone>發生了變化`; who caused it is never said, nor a flag id. What a stage of an event of the pack announces is its author's
+        line, when it names nobody whom not everybody knows (`SharedWorld.announced`). An event of a kind or shape not known here is not
+        published at all. By the world layer given, else the one committed."""
+        layer = self._committed_world() if layer is None else layer
+        if event.get("kind") == EVENT_KIND:
+            return self.world.announced(event.get("text", ""), layer)
         found = self._flag_event.match(event.get("text", ""))              # (flags are monotonic: one kind of event)
-        return self._said_of(found["zone"], found["flag"]) if event.get("kind") == "flag" and found else None
+        return self._said_of(found["zone"], found["flag"], self._titles(layer)) if event.get("kind") == "flag" and found else None
 
-    def _said_of(self, zone: str, flag: str) -> str:
+    def _said_of(self, zone: str, flag: str, known: dict) -> str:
         """What is said of a world flag established in a zone, which its event names by its name alone: of the zones so
         named, those whose quests hold the flag; one title when they all give the same, else none (never another zone's
-        quest; an untitled one counts as a title of its own)."""
-        titles = {self._flag_titles[(z, flag)] for z, n in self._zone_name.items()
-                  if n == zone and (z, flag) in self._flag_titles}
+        quest; an untitled one counts as a title of its own). `known`: `_titles`."""
+        titles = {known[(z, flag)] for z, n in self._zone_name.items() if n == zone and (z, flag) in known}
         title = titles.pop() if len(titles) == 1 else None
-        return f"{zone}：「{title}」有了新的進展" if title else f"{zone}發生了變化"
+        return f"{zone}：「{title}」有了新的進展" if title else f"{zone}{CHANGED}"
 
     def _announced(self, item: dict) -> str:
         """The text of an announcement as it is read now. One of a world event says a title only when this pack's events
         still do (`_said_of`): one kept from before a title was held back, or from a pack that has it no more, says that
         its zone changed. The record stays as it was written; an operator's notice is theirs, and is never touched."""
         text = item["text"]
-        if item["kind"] != "world_event" or "：「" not in text or text in self._sayable:
+        if item["kind"] != "world_event" or text.endswith(CHANGED) and text[:-len(CHANGED)] in self._zone_names:
+            return text
+        layer = self._committed_world()
+        if "：「" not in text:
+            return self.world.announced(text, layer)
+        if text in self._sayable(layer):
             return text
         known = [name for name in self._zone_name.values() if text.startswith(name + "：「")]
-        return f"{max(known, key=len) if known else text.partition('：「')[0]}發生了變化"
+        return f"{max(known, key=len) if known else text.partition('：「')[0]}{CHANGED}"
 
     def _sync_announcements(self, again: bool = False) -> None:
         """Publish the world events past the last one published, read from the committed world layer alone (a turn
@@ -3866,7 +4842,65 @@ class PlayService:
 
     def _hour(self, zone_id: str, layer) -> World:
         """A zone at the world layer's minute, as a turn there has it: its phase and its weather."""
-        return World(self.zones[zone_id], seed=self.world.seed, start_minute=layer.minute)
+        return self.world.hour(zone_id, layer)
+
+    def _world_change(self, change):
+        """An operator's change of the world layer, made by `change`; a world that has to be opened again is said to be (as a turn, or
+        the clock, that finds it so does)."""
+        if self.world_down is not None:
+            raise ValueError(f"the world must be opened again first: {self.world_down}")
+        try:
+            return change()
+        except WorldNeedsReopen as failure:
+            self._world_failed(failure)
+            raise
+
+    def world_now(self) -> dict:
+        """What the operator is told of the world's own doings: the day (counted from 1, as the models are told it), of every zone
+        the phase and the weather, the event that is on (None when none is; `left`: the minutes of the world until its stage is
+        over at the latest) and every event of the pack with how it ended, when it was here."""
+        layer = self.world.committed_layer()
+        zones = {zid: self._hour(zid, layer) for zid in sorted(self.zones)}
+        on = next(((zid, zone) for zid, zone in zones.items() if zone.event is not None), None)
+        event = None if on is None else {
+            "zone": on[0], "event": on[1].event["id"], "stage": on[1].event["stage"], "counts": dict(on[1].event["counts"]),
+            "left": on[1].event["since"] + on[1].stage().minutes - layer.minute, "stopped": bool(on[1].event.get("stopped"))}
+        return {"day": zones[self.start_zone].day() + 1, "event": event,
+                "events": [{"zone": zid, "event": one.id, "title": one.title, "ended": zone.past.get(one.id, {}).get("how")}
+                           for zid, zone in zones.items() for one in zone.events.values()],
+                "zones": {zid: {"period": zone.phase()[0].id, "weather": zone.weather()} for zid, zone in zones.items()}}
+
+    def give_weather(self, zone_id: str, day: str, weather: str | None) -> dict:
+        """(an operator's) Give a day a weather of a zone, or take it back (`SharedWorld.set_weather`); `day` is its number, `today`
+        or `+N`. ValueError, with nothing done, for a zone, a day or a weather there is not."""
+        if zone_id not in self.zones:
+            raise ValueError("no such zone in the pack")
+        if not DAY_RE.match(day):
+            raise ValueError("the day is its number, today, or +N")
+        today = self._hour(zone_id, self.world.committed_layer()).day() + 1
+        at = today if day == "today" else today + int(day) if day.startswith("+") else int(day)
+        self._world_change(lambda: self.world.set_weather(zone_id, at, weather))
+        return {"zone": zone_id, "day": at, "weather": weather}
+
+    def start_event(self, name: str) -> dict:
+        """(an operator's) Begin an event now: `name` is its id, or `<zone id>/<event id>` where two zones have one of that id."""
+        zone_id, _, event_id = name.rpartition("/")
+        found = [zid for zid, zone in sorted(self.zones.items()) if zone_id in ("", zid) and any(one.id == event_id for one in zone.events)]
+        if len(found) != 1:
+            raise ValueError("no such event in the pack" if not found else "several zones have an event of that id: give <zone id>/<event id>")
+        self._world_change(lambda: self.world.start_event(found[0], event_id))
+        return self.world_now()["event"] or {}
+
+    def stop_event(self, mark: str | None = None) -> dict:
+        """(an operator's) Stop the event that is on, or, with `mark` (`play_admin.event_mark`), that one alone; where it stands then
+        (`world_now`'s `event`: its closing stage, or None). Not to be called holding the service lock (LOCK ORDER)."""
+        from .play_admin import event_mark
+        meant = None if mark is None else lambda zone_id, event: event_mark(zone_id, event) == mark
+        try:
+            self._world_change(lambda: self.world.stop_event(meant))
+        except EventChanged as failure:
+            raise ValueError(f"event_changed: {failure}; nothing was done") from None
+        return {"event": self.world_now()["event"]}
 
     def world_view(self) -> dict:
         """`{"world": ...}`: the public summary, the same for every player (and what support reads)."""
@@ -3877,8 +4911,8 @@ class PlayService:
         clock = self._hour(self.start_zone, layer)
         phase, _, day = clock.phase()
         with self.lock:
-            highlights = [{"id": i["id"], "at": rfc3339(i["at"]), "text": self._announced(i)}
-                          for i in self.announcements["items"] if i["kind"] == "world_event"][-HIGHLIGHTS:]
+            newest = [i for i in self.announcements["items"] if i["kind"] == "world_event"][-HIGHLIGHTS:]
+            highlights = [{"id": i["id"], "at": rfc3339(i["at"]), "text": self._announced(i)} for i in newest]
         return {"world": {"world_id": self.world.world_id, "version": layer.version,
                           "clock": {"day": day, "period": phase.id}, "weather": clock.weather(),
                           "highlights": highlights}}
@@ -3898,8 +4932,17 @@ class PlayService:
         layer = self.world.committed_layer()
         if zone is not None:
             there = self._hour(zone, layer)
-            beside = {"here": {"zone": zone, "period": there.phase()[0].id, "weather": there.weather()}}
+            phase, into, _ = there.phase()
+            beside = {"here": {"zone": zone, "period": phase.id, "part": part_of(into, phase.minutes), "weather": there.weather(),
+                               "ahead": self._ahead(there)}}
         return {**self._summary(layer), **beside}
+
+    @staticmethod
+    def _ahead(there: World) -> list[dict]:
+        """The phases that come before this one comes again, each with about how many minutes of the player's until then (as a
+        request says it, `theseed.session.waiting`); none where the clock stands still."""
+        ahead = [(phase.id, there.real_minutes(minutes)) for phase, minutes in there.phases_ahead()]
+        return [{"period": period, "minutes": minutes} for period, minutes in ahead if minutes is not None]
 
     def announcements_view(self, after: str | None, limit: int) -> dict:
         self._sync_announcements()
@@ -3921,7 +4964,7 @@ class PlayService:
 
     def _reopen_error(self, failure: BaseException) -> PlayError:
         self._world_failed(failure)
-        return PlayError(503, "server_busy", WORLD_REOPENING, retry_after=REOPEN_RETRY_SECONDS)
+        return busy("maintenance", WORLD_REOPENING, REOPEN_RETRY_SECONDS)
 
     def _world_failed(self, failure: BaseException) -> None:
         """The world said it must be opened again (or a write of it could not be judged): stop giving it work and open
@@ -4024,6 +5067,11 @@ class PlayService:
 
     # ------------------------------------------------------------------ turns (RFC-0004 §2.5)
 
+    def services(self) -> dict:
+        """How the services the turns ask went lately (`GET /health/services`): numbers alone. None for one that is not set up."""
+        decision = getattr(self.models, "decision", None)
+        return {"decision": self.decisions.says() if decision is not None and is_configured(decision) else None}
+
     def _active(self, pid: str) -> Turn | None:
         for turn in reversed(self.turns.get(pid, [])):
             if turn.status not in TERMINAL:
@@ -4044,22 +5092,32 @@ class PlayService:
         rec = turn.rec
         out = {"id": rec["id"], "client_turn_id": self._sent_id(rec), "seq": rec["seq"], "status": rec["status"]}
         if rec["status"] == "queued":
-            out["position"] = self._position(turn)
+            out.update(self._wait(turn))
         if rec["status"] == "running" and rec.get("commit_unknown"):
             out["commit_unknown"] = {"code": COMMIT_UNKNOWN[0], "message": COMMIT_UNKNOWN[1]}
+        elif rec["status"] == "running" and turn.box.get("held"):
+            out["held"] = True
         out["action"] = rec.get("action")
         if rec["status"] == "committed":
             if rec.get("corrected"):
                 out["corrected"] = {"code": CORRECTED[0], "message": CORRECTED[1]}
+            out.update(self._unconfirmed(rec))
             out["narration"], out["passages"] = told(rec)
             out["state"] = rec.get("state")
             out["suggestions"] = list(rec.get("suggestions") or [])
+            out.update(_dealt(rec))
         if rec["status"] == "voided":
             out["error"] = self._told_error(rec)
         out["created_at"] = rfc3339(rec["created_at"])
         if rec["status"] in TERMINAL:
             out["finished_at"] = rfc3339(rec.get("finished_at"))
         return out
+
+    @staticmethod
+    def _unconfirmed(rec: dict) -> dict:
+        """What a committed turn is told of besides when a step of it could not be confirmed (`TurnResult.unconfirmed`): that it does not
+        count yet, and nothing of which."""
+        return {"unconfirmed": {"code": UNCONFIRMED[0], "message": UNCONFIRMED[1]}} if rec.get("unconfirmed") is True else {}
 
     @staticmethod
     def _told_error(rec: dict) -> dict | None:
@@ -4076,8 +5134,117 @@ class PlayService:
         return rec.get("client_turn_id_sent") or rec.get("client_turn_id")
 
     def _position(self, turn: Turn) -> int:
-        queue = self.queues.get(turn.rec["zone"], [])
-        return queue.index(turn) if turn in queue else 0
+        """How many turns have to end before this one can begin: those ahead of it in its zone, but for the ones it may run
+        beside. The one that handles the end of a day (`SharedWorld.day_owed`: it runs, or is the next to begin) waits for
+        whoever runs, and everybody after it for that one; and nobody begins beside a save that runs past its time."""
+        zone, most = turn.rec["zone"], self.cfg.zone_running_max
+        queue = self.queues.get(zone, [])
+        if turn not in queue:
+            return 0
+        index = queue.index(turn)
+        if most == 1:
+            return index
+        inside = [t for t in queue[:index] if t.status != "queued"]
+        before, held = index - len(inside), any(t in self.saving for t in inside)       # (how many wait before it)
+        if any(t.alone for t in inside):          # (until it is over: the world says the day is handled before that is written)
+            return len(inside) + max(0, before + 1 - most)
+        if self.world.day_owed(zone):
+            return len(inside) + (1 + max(0, before - most) if before else 0)
+        return max(int(held), index + 1 - most)
+
+    def _wait(self, turn: Turn) -> dict:
+        """(holding the lock) What a queued turn is told of its wait: its `position` in its zone, and, once enough turns were
+        committed to know how long one takes, about how many seconds it is until it begins (`starts_in`, whole tens), whatever holds
+        it: its zone or the pool that all zones share. What was told is kept to: the time only goes down, and one that is over while the
+        turn still waits is `starts_late`, never a new time."""
+        out, now = {"position": self._position(turn)}, time.monotonic()
+        starts = self._starts(now).get(turn.id)
+        if starts is not None and (turn.promised is not None or starts > now + 1):       # (else it begins at once)
+            turn.promised = starts if turn.promised is None else min(turn.promised, starts)
+        if turn.promised is not None:
+            left = turn.promised - now
+            out.update({"starts_in": math.ceil(left / 10) * 10} if left > 0 else {"starts_late": True})
+        return out
+
+    def _starts(self, now: float | None = None) -> dict[str, float]:
+        """(holding the lock) When each queued turn will begin (turn id -> time.monotonic), as this server's last committed turns
+        went: the running ones end after the usual time, and each place that comes free goes to whom `_schedule` would give it. An
+        estimate: nobody knows who will send, or cancel, meanwhile. Reckoned once for all of them, and again when the queues changed or
+        two seconds later; what is kept of it is numbers and ids, nothing of a turn. Empty while too few turns were committed to say."""
+        if now is None:
+            now = time.monotonic()
+        if self._reckoned is not None and self._reckoned[0] == self._changes and now - self._reckoned[1] < 2:
+            return self._reckoned[2]
+        starts: dict[str, float] = {}
+        if len(self.usual) >= USUAL_LEAST:
+            running = {t for t in self.running if t.aside is None}      # (a turn of a fight holds no place that comes free)
+            usual, ends, pool = sum(self.usual) / len(self.usual), [], len(running)
+            zones = {zone: _Zone([t for t in queue if t.status == "queued"], 0, self.cfg.zone_running_max, self.world.day_owed(zone))
+                     for zone, queue in self.queues.items() if queue}
+            for n, turn in enumerate(running | self.saving):
+                zone = zones.setdefault(turn.rec["zone"], _Zone([], 0, self.cfg.zone_running_max, False))
+                zone.inside, zone.shut = zone.inside + 1, zone.shut + (turn.alone or turn in self.saving)
+                ends.append((now + max(usual - (now - (turn.began or now)), usual / 4), n, zone, turn.alone or turn in self.saving, turn in running))
+            heapq.heapify(ends)
+            at, n = now, len(ends)
+            pace, kept = self.calls.ahead()
+            sent = list(pace.sent)                # when each text was, or about when it will be, asked for: a turn's second 0.4 of its way in
+            for turn in running:
+                for of in range(TURN_TEXTS - kept.get(turn.id, 0), TURN_TEXTS):
+                    bisect.insort(sent, max(now, (turn.began or now) + of * 0.4 * usual))
+            while True:
+                opens = at
+                while pool < self.cfg.max_running_turns:
+                    opens = pace.opens(at, spare=TURN_TEXTS - 1, sent=sent)
+                    if opens > at:
+                        break
+                    turn = self._next(((zone.inside, zone.waiting[0]) for zone in zones.values() if zone.waiting and zone.room), at)
+                    if turn is None:
+                        break
+                    zone, n, pool = zones[turn.rec["zone"]], n + 1, pool + 1
+                    starts[turn.id] = at
+                    for of in range(TURN_TEXTS):
+                        bisect.insort(sent, at + of * 0.4 * usual)
+                    zone.waiting.pop(0)
+                    alone, zone.owed = zone.owed, False
+                    zone.inside, zone.shut = zone.inside + 1, zone.shut + alone
+                    heapq.heappush(ends, (at + usual, n, zone, alone, True))
+                if not any(zone.waiting for zone in zones.values()):
+                    break
+                if at < opens < (ends[0][0] if ends else math.inf):
+                    at = opens                    # (room comes with time, before anybody ends)
+                    continue
+                if not ends:
+                    break
+                at, _, zone, shut, in_pool = heapq.heappop(ends)
+                zone.inside, zone.shut, pool = zone.inside - 1, zone.shut - shut, pool - in_pool
+        self._reckoned = self._changes, now, starts
+        return starts
+
+    @staticmethod
+    def _next(heads, now: float) -> Turn | None:
+        """Who begins next, of the first that waits in each zone with room (`heads`: how many run there, the turn), None when there
+        is none. One that waited FAIR_AFTER_SECONDS goes before every one that came later, so nobody waits for good
+        behind those who come after them, however many are in one zone; until then the zone where the fewest run goes first, so that one alone in theirs
+        need not wait for a crowd elsewhere."""
+        ready = [((0, 0) if now - turn.queued >= FAIR_AFTER_SECONDS else (1, inside), turn.order, turn) for inside, turn in heads]
+        return min(ready, key=lambda head: head[:2])[2] if ready else None
+
+    def _queued_event(self, turn: Turn) -> dict:
+        """(holding the lock) What the stream of a queued turn says. Whatever is another than the last (its position, which the end
+        of a day may put up again; its wait) has the next id, from 1: they only go up (RFC-0004 §2.7), so a client that comes back
+        is told what changed since."""
+        data = self._wait(turn)
+        if turn.told is None or turn.told[0] != data:
+            turn.told = data, min(QUEUE_IDS, (turn.told[1] if turn.told else 0) + 1)
+        return {"id": turn.told[1], "event": "queued", "data": data}
+
+    @staticmethod
+    def _next_word(turn: Turn, timeout: float) -> float:
+        """How long a stream may sleep before what it told of a wait is another: the wait goes down by itself."""
+        if turn.status != "queued" or turn.promised is None or (left := turn.promised - time.monotonic()) <= 0:
+            return timeout
+        return min(timeout, left - math.floor((left - 0.001) / 10) * 10 + 0.01)
 
     def turn_view(self, pid: str, turn_id: str) -> dict:
         with self.lock:
@@ -4090,6 +5257,13 @@ class PlayService:
             more = len(turns) == limit and any(t.rec["seq"] < turns[-1].rec["seq"] for t in visible)
             return {"items": [self.turn_object(t) for t in turns], "next": turns[-1].rec["seq"] if more else None}
 
+    @staticmethod
+    def _count_replay(window: Window, pid: str, now: float) -> None:
+        wait = window.retry_after(pid, now)
+        if wait is not None:
+            raise PlayError(503, "server_busy", "重送次數太多，請稍後用原編號再試。", retry_after=wait)
+        window.take(pid, now)
+
     def submit_turn(self, pid: str, body: dict, request_id: str, still=None) -> tuple[int, dict, dict]:
         """(status, body, headers) of POST /turns: 202 for a new turn, 200 for one sent again. A new turn is on the
         disk before it is queued and answered (RFC-0004 §2.5: its `client_turn_id` outlives a restart): when it cannot
@@ -4097,11 +5271,14 @@ class PlayService:
         server_busy`, as for a travel that cannot be written; the same `client_turn_id` sent again is a new turn. `still`,
         when given, is called under the lock before anything is read or written of the player: it raises when the page
         the request comes from is no longer the player's (`check_view`). `zone`, when the body has one, is where the page
-        shows the player: a new turn anywhere else is none (409 `zone_changed`), for another device moved them."""
+        shows the player: a new turn anywhere else is none (409 `zone_changed`), for another device moved them. `staging`,
+        when it has one, is where the characters of its scene stand, in codes (`play_scenes`): no part of what the turn is."""
         client_id, action, shown = body.get("client_turn_id"), body.get("action"), body.get("zone", "")
         if not all(isinstance(value, str) for value in (client_id, action, shown)) \
-                or set(body) - {"client_turn_id", "action", "zone"}:
+                or set(body) - {"client_turn_id", "action", "zone", "staging"}:
             raise PlayError(400, "bad_request", "client_turn_id 與 action 必填且為文字；zone 為文字。")
+        if "staging" in body and not staging_ok(body["staging"]):
+            raise PlayError(400, "bad_request", "staging 只收場景代號與每個人的位置代號。")
         # as a UUID is written, for it is kept and told as it was sent. One written another way (no dashes, urn:uuid:, in
         # braces: taken once) makes no new turn, and still finds the one it was taken for, sent again after an upgrade
         plainly, sent_id = UUID_RE.fullmatch(client_id) is not None, client_id
@@ -4114,11 +5291,10 @@ class PlayService:
         if text is None:
             raise PlayError(422, "invalid_action", f"行動內容必須是 1～{ACTION_MAX} 字元、最多 {ACTION_LINES} 行，"
                                                    "且不能含控制字元。")
-        known = self.world.settle_player(pid)     # (not under the service lock) their file, after a write that failed
-        with self.lock:
+
+        def replay(now):
             if still is not None:
                 still()
-            now = self.now()
             same = next((turn for turn in reversed(self.turns.get(pid, [])) if turn.rec.get("client_turn_id") == client_id
                          and now - turn.rec["created_at"] < IDEMPOTENCY_SECONDS), None)
             if same is None and not plainly:
@@ -4127,14 +5303,30 @@ class PlayService:
                 raise self._being_reset()
             if self.players[pid].get("character") is None or pid not in self.world.players:
                 raise PlayError(409, "no_character", "請先建立角色。")
-            if same is not None:
-                if same.rec.get("action_hash") != _hash(text):
-                    raise PlayError(409, "idempotency_conflict", "同一個 client_turn_id 送了不同的內容。")
-                return 200, {"turn": self.turn_object(same)}, self._limit_headers(pid, "turns", now)
+            if same is None:
+                return None
+            self._count_replay(self.replays, pid, now)
+            if same.rec.get("action_hash") != _hash(text):
+                raise PlayError(409, "idempotency_conflict", "同一個 client_turn_id 送了不同的內容。")
+            return 200, {"turn": self.turn_object(same)}, self._limit_headers(pid, "turns", now)
+
+        with self.lock:
+            if (answer := replay(self.now())) is not None:
+                return answer
+        known = self.world.settle_player(pid)     # outside the lock: another send may have entered meanwhile
+        with self.lock:
+            now = self.now()
+            if (answer := replay(now)) is not None:
+                return answer
+            if play_sent.holds(self.sent.get(pid, {}), client_id, now):
+                raise PlayError(409, "turn_gone", "這一句已經處理過，紀錄已清掉。")
             active = self._active(pid)
             if active is not None:
                 raise PlayError(409, "turn_in_progress", "你還有進行中的回合。", details={"turn_id": active.id})
             # RFC-0004 §2.5: voided turns cap the turns taken, until an hour after the oldest of them
+            full = play_sent.wait(self.sent.get(pid, {}), now)
+            if full is not None:                  # (each one more would push out an id that may be sent again)
+                raise PlayError(429, "rate_limited", "今天送出的行動太多了，請晚一點再來。", retry_after=full)
             wait = self.voids.retry_after(pid, now)
             if wait is not None:
                 raise PlayError(429, "rate_limited", "最近作廢的回合太多，請稍後再送。", retry_after=wait)
@@ -4144,27 +5336,32 @@ class PlayService:
                 raise self._layer_unknown()
             if "zone" in body and shown != self.world.players[pid].zone_id:
                 raise PlayError(409, "zone_changed", "你已經在另一個區域，行動沒有送出，請重新整理後再決定。")
+            state = self.world.players[pid]
+            aside = self.world.fight_turn(state, text)
+            if aside in NO_ROUND:
+                raise PlayError(422, aside, NO_ROUND[aside], details={"moves": self.world.fight_choices(state)})            # (no turn, and nothing counted of it)
             if self.paused:
                 raise PlayError(503, "world_paused", "世界暫停中（維護），請稍後再試。")
             if self.closing:
-                raise PlayError(503, "server_busy", "伺服器正在停止，請稍後再試。", retry_after=5)
+                raise busy("maintenance", "伺服器正在停止，請稍後再試。")
             if self.world_down is not None:
-                raise PlayError(503, "server_busy", WORLD_REOPENING, retry_after=REOPEN_RETRY_SECONDS)
+                raise busy("maintenance", WORLD_REOPENING, REOPEN_RETRY_SECONDS)
             if not self._all_told(pid):           # a correction not written yet: the new turn's record could not be either
                 raise self._turn_not_kept()
-            if self.calls.abandoned_by(pid):
-                raise PlayError(503, "server_busy", "你上一個回合的模型呼叫還沒結束，請稍後再送。", retry_after=5)
-            if self.calls.full():
-                raise PlayError(503, "server_busy", "伺服器忙碌中，請稍後再送。", retry_after=5)
-            quota, tid = None, "t_" + secrets.token_hex(12)
-            if self.limits_on:
+            spare, tid = aside is None and self.calls.left_by(pid) > 0, "t_" + secrets.token_hex(12)
+            if spare and not self.calls.room_for_another(pid, self._spares()):
+                raise busy("last_turn", "你上一個回合的模型呼叫還沒結束，請稍後再送。")
+            if aside is None and self.calls.full():
+                raise busy("full", "伺服器忙碌中，請稍後再送。")
+            quota, aside = self._begin_aside(pid, tid, aside, now)
+            if aside is None and self.limits_on:
                 try:
                     quota = self._take_quota(pid, "turns", now, tid)
                 except OSError as failure:        # quota.json: a turn's first write when the limits are on
                     self.log(f"a turn's quota could not be written: {type(failure).__name__}")
                     raise self._turn_not_kept() from None
             zone = self.world.players[pid].zone_id
-            if len(self.queues[zone]) >= self.cfg.zone_queue_max:
+            if aside is None and len(self.queues[zone]) >= self.cfg.zone_queue_max:
                 self._return_quota(pid, quota, tid)
                 raise PlayError(503, "zone_busy", "這個區域現在太多人排隊，請稍後再試。", retry_after=5)
             seq = self.turn_seq.get(pid, 0) + 1
@@ -4176,8 +5373,10 @@ class PlayService:
             if sent_id != client_id:
                 rec["client_turn_id_sent"] = sent_id
             turn = Turn(rec)
+            turn.spare, turn.aside = spare, aside
+            turn.staged = staged(self.scenes, body.get("staging"), zone)
             turn.deadline = time.monotonic() + self.cfg.queue_timeout_seconds
-            if self._queue_timer is None:
+            if aside is None and self._queue_timer is None:
                 timer = self._timer(self.cfg.queue_timeout_seconds, "queue timer", self._expire_queues)
                 try:
                     timer.start()
@@ -4200,44 +5399,136 @@ class PlayService:
             self.order += 1
             turn.order = self.order
             self.turn_index[tid] = turn
-            self.queues[zone].append(turn)
+            if aside is None:
+                self.queues[zone].append(turn)
+                turn.stopped = self.calls.shut_for()
+                self._changes += 1
             body_out = {"turn": {"id": tid, "client_turn_id": sent_id, "seq": seq, "status": "queued",
-                                 "position": self._position(turn), "created_at": rfc3339(now)}}
-            self._schedule()
+                                 **(self._wait(turn) if aside is None else {"position": 0}), "created_at": rfc3339(now)}}
+            if aside is None:
+                self._schedule()
+            else:
+                self._start_or_void(turn)
             return 202, body_out, self._limit_headers(pid, "turns", now)
+
+    def _begin_aside(self, pid: str, tid: str, aside: str | None, now: float) -> tuple[dict | None, str | None]:
+        """(holding the lock) (what the rate limits counted, who tells it) of a turn that goes past the queue (`SharedWorld.fight_turn`). One a writer is to
+        tell is counted as any turn, and only when a writer is free and the player has turns left: else the engine tells it, and it costs nothing. All of them
+        are held to FIGHT_TURNS_PER_MINUTE."""
+        if aside is None:
+            return None, None
+        wait = self.fight_minute.retry_after(pid, now)
+        if wait is not None:
+            raise PlayError(429, "rate_limited", "太快了，請稍後再試。", retry_after=wait)
+        if sum(t.aside is not None for t in self.running) >= FIGHT_TURNS_AT_ONCE:
+            raise PlayError(503, "server_busy", "伺服器忙碌中，請稍後再送。", retry_after=1)
+        self.fight_minute.take(pid, now)
+        if aside == "model" and self._a_writer_is_free(pid):
+            try:
+                quota = self._take_quota(pid, "turns", now, tid) if self.limits_on else None
+            except (PlayError, OSError):          # none left today, or it cannot be written: nobody stops in the middle of a fight for that
+                return None, "engine"
+            self.fight_texts.take("", time.monotonic())
+            return quota, "model"
+        return None, "engine"
+
+    def _a_writer_is_free(self, pid: str) -> bool:
+        """(holding the lock) Whether a turn of a fight may ask a writer now: the engine can tell it as well, so it takes no place anybody waits for. Not
+        while a turn is queued, or would find no place in the pool; not past `fight_texts_per_minute`, for what a provider takes a minute is
+        all players' together; and not while the provider said that it takes no more, nor while a call that this player left is under way, or fights have half
+        of what may be under way at once: a provider that is slow would else be kept busy by turns that wait for it FIGHT_TEXT_SECONDS alone."""
+        now = time.monotonic()
+        if self.calls.left_by(pid) or self._fights_have_their_half():
+            return False
+        return self.calls.turn_opens() <= time.monotonic() and not self.calls.full() and not any(t.status == "queued" for queue in self.queues.values() for t in queue) \
+            and sum(t.aside != "engine" for t in self.running) < self.cfg.max_running_turns and self.fight_texts.retry_after("", now) is None
+
+    def _fights_have_their_half(self) -> bool:
+        """(holding the lock) Whether the calls that turns left, and those of the fights that are being written, are half of what may be under way at once."""
+        return self.calls.left_by() + sum(t.aside == "model" or t.asks for t in self.running) >= max(1, self.calls.limit // 2)
+
+    def _may_ask(self, turn: Turn) -> bool:
+        """(never holding the service lock) Whether a turn of a fight may ask its writer now. One that was let past the queue as such has been counted; one
+        that waited in it as another, and is one now that somebody brought the foe there, is held to all that any is: so many a minute, half of the calls, none beside one
+        its player left, and FIGHT_TEXT_SECONDS."""
+        if turn.aside is not None:
+            return turn.aside == "model"
+        with self.lock:
+            now = time.monotonic()
+            if self.fight_texts.retry_after("", now) is not None or self.calls.left_by(turn.player) or self._fights_have_their_half():
+                return False
+            self.fight_texts.take("", now)
+            turn.asks, turn.box["fight_until"] = True, now + FIGHT_TEXT_SECONDS
+            return True
+
+    @staticmethod
+    def _costs_nothing(turn: Turn, fight: dict | None) -> bool:
+        """Whether a committed turn is one of a fight that cost no model: none was asked, or the one that was did not get there or was refused. One that is under way
+        still comes back later, answered and paid for, though the engine told the turn meanwhile; one whose answer was cut short was paid for as well."""
+        return fight is not None and not fight["asked"] and not turn.box.get("left") and not turn.box.get("spent")
+
+    def _spares(self) -> int:
+        """(holding the lock) The turns under way that were taken although their player had left a call. A cancelled one's
+        own call is counted as left already."""
+        return sum(turn.spare and not turn.ended and not turn.cancelled.is_set() for queue in self.queues.values() for turn in queue)
 
     @staticmethod
     def _turn_not_kept() -> PlayError:
         return PlayError(503, "server_busy", "暫時無法記錄這個回合，沒有送出，請稍後再送。", retry_after=5)
 
     def _schedule(self) -> None:
-        """(holding the lock) Start what may start: the head of every zone's queue that is not running, oldest first,
-        while the pool has room. Streams wake to see the positions that changed."""
+        """(holding the lock) Start what may start while the pool has room: of every zone where fewer than `zone_running_max`
+        run (and none, while one there handles the end of a day: `SharedWorld.day_owed`; or while a save of one there runs past
+        its time: it left the pool, not the zone) the first that waits, whichever of them `_next` says; nobody while the model
+        provider takes no more (`play_pace`: they wait in the queue, where their time does not run). Streams wake to see
+        the waits that changed."""
+        self._changes += 1
         self.lock.notify_all()
         if self.closing or self.world_down is not None:
             return
-        heads = sorted((q[0] for q in self.queues.values() if q and q[0].status == "queued"), key=lambda t: t.order)
-        for turn in heads:
-            if len(self.running) >= self.cfg.max_running_turns:
+        failed = set()
+        while sum(t.aside is None for t in self.running) < self.cfg.max_running_turns:
+            heads = []
+            for zone, queue in self.queues.items():
+                if zone in failed:
+                    continue
+                waiting = next((t for t in queue if t.status == "queued"), None)
+                inside = [t for t in queue if t.status != "queued"]
+                if waiting is not None and not any(t in self.saving or t.alone for t in inside) \
+                        and len(inside) < (1 if self.world.day_owed(zone) else self.cfg.zone_running_max):
+                    heads.append((len(inside), waiting))
+            turn = self._next(heads, time.monotonic())
+            if turn is None:
                 break
-            try:
-                if turn.deadline <= time.monotonic():
-                    self._void(turn, "queue_timeout")
-                else:
-                    self._start(turn)
-            except Exception as failure:          # noqa: BLE001 - this turn ends; the others go on
-                self.log(f"a turn could not be started: {type(failure).__name__}")
-                self.running.discard(turn)
-                if not turn.ended:
-                    self._void(turn, "internal")
+            if turn.deadline - turn.stopped <= time.monotonic() - self.calls.shut_for():
+                self._void(turn, "queue_timeout")
+                continue
+            if not self.calls.keep(turn.id):
+                break
+            turn.alone = self.world.day_owed(turn.rec["zone"])
+            if not self._start_or_void(turn):
+                failed.add(turn.rec["zone"])
+        self.calls.turns_wait = any(t.status == "queued" for queue in self.queues.values() for t in queue)
+
+    def _start_or_void(self, turn: Turn) -> bool:
+        try:
+            self._start(turn)
+            return True
+        except Exception as failure:              # noqa: BLE001 - this turn ends; the others go on
+            self.log(f"a turn could not be started: {type(failure).__name__}")
+            self.running.discard(turn)
+            self.calls.release(turn.id)
+            if not turn.ended:
+                self._void(turn, "internal")
+            return False
 
     def _start_waiting(self) -> None:
         """(the periodic work) Start a turn that waits at the head of its queue though the pool has room. `_schedule` starts
         the heads there are when something changes; the turn behind one that could not be started was none yet. A round
         tries one of a zone, so while no thread can be had the queues are not emptied at once."""
         with self.lock:
-            if not self.closing and self.world_down is None and len(self.running) < self.cfg.max_running_turns \
-                    and any(q and q[0].status == "queued" for q in self.queues.values()):
+            if not self.closing and self.world_down is None and sum(t.aside is None for t in self.running) < self.cfg.max_running_turns \
+                    and any(t.status == "queued" for q in self.queues.values() for t in q):
                 self._schedule()
 
     def _reserve(self) -> float:
@@ -4291,20 +5582,20 @@ class PlayService:
             return True
 
     def _expire_queues(self) -> None:
-        """One timer for all zones. A later arrival cannot have an earlier deadline."""
+        """One timer for all zones; time spent waiting for the provider does not count."""
         with self.lock:
             while not self.closing:
                 waiting = [turn for queue in self.queues.values() for turn in queue if turn.status == "queued"]
                 if not waiting:
                     self._queue_timer = None
                     return
-                now = time.monotonic()
-                left = min(turn.deadline for turn in waiting) - now
+                now = time.monotonic() - self.calls.shut_for()
+                left = min(turn.deadline - turn.stopped for turn in waiting) - now
                 if left > 0:
                     self.lock.wait(left)
                     continue
                 for turn in waiting:
-                    if turn.deadline <= now:
+                    if turn.deadline - turn.stopped <= now:
                         self._void(turn, "queue_timeout")
                 self._schedule()
 
@@ -4341,7 +5632,7 @@ class PlayService:
                 return
             turn.timed_out = True
             turn.cancelled.set()
-            self._void(turn, "turn_timeout")
+            self._void(turn, self._void_cause(turn, None))
             self._schedule()
 
     def _too_large(self, turn: Turn, written) -> bool:
@@ -4356,15 +5647,15 @@ class PlayService:
                    dict(end, status="voided", void_reason="server_restarted", error=self._error_object(
                        "internal", max(VOID_MESSAGES.values(), key=len), rec.get("request_id")))]
         seq = self.turn_seq.get(turn.player, 0)
-        return max(len(encode({"seq": seq, "turns": [r]})) for r in records) + RECORD_SLACK_BYTES > TURN_FILE_BYTES // 2
+        return max(len(encode({"player_id": turn.player, "seq": seq, "turns": [r]})) for r in records) + RECORD_SLACK_BYTES > TURN_FILE_BYTES // 2
 
     def _commit_check(self, turn: Turn, mark: str, player: PlayerState, written=None):
         """Called by the world under its lock, before anything of the turn is written: the turn commits only while it
         is still running, not cancelled, before its check time and the server is not stopping. The turn's commit mark
         is written to its record first, with the player state the commit is about to write (`player`, as `/me` gives
-        it: `commit_state`), whether the engine told it itself and what it adds to the planner's history (`commit_note`), and
-        what its text is made of (`written`: the structure and the hashes, `play_text.kept`, no
-        word of the text), and a record that cannot be written, or would be too large (`_too_large`), refuses the turn.
+        it: `commit_state`), whether the engine told it itself and what it adds to the planner's history (`commit_note`), whether
+        a step of it could not be confirmed (`unconfirmed`), and what its text is made of (`written`: the structure and the hashes,
+        `play_text.kept`, no word of the text), and a record that cannot be written, or would be too large (`_too_large`), refuses the turn.
         So after a stop the record and the
         world agree on whether the turn was committed, and a turn found committed later (a restart, a reopen, a
         correction) says the state of its commit, wherever the player went since (RFC-0004 §2.5)."""
@@ -4375,12 +5666,22 @@ class PlayService:
             before = dict(turn.rec)
             turn.rec.update(commit_state=self._state_from(player), commit_mark=mark, commit_note=None if written is None else {
                 "engine_told": bool(written.told_by_engine), "planner_added": written.planner_added})
+            if written is not None and written.unconfirmed:
+                turn.rec["unconfirmed"] = True
+            fight = getattr(written, "fight", None)
+            if fight is not None and "now" in fight:       # a page draws it, and offers its moves, from the turn it changed in on
+                turn.rec["commit_state"]["fight"] = fight["now"]
+            if self._costs_nothing(turn, fight):  # (kept: a stop before the turn's end is written gives its quota back all the same)
+                turn.rec["free"] = True
+            if fight is not None and written.passing:
+                turn.rec["passing"] = True
             refused = RECORD_FAILED_AT_COMMIT
             try:
                 if written is None:               # (a world that does not say: told as a record of before)
                     turn.rec.pop("format", None)
                 else:
-                    turn.rec.update(kept(written))
+                    turn.rec.update(kept(written), **({"trade": written.trade} if written.trade else {"no_trade": True} if written.no_trade else {}),
+                                    **({"made_up": written.made_up} if written.made_up else {}))
                     if self._too_large(turn, written):
                         refused = RECORD_TOO_LARGE_AT_COMMIT
                         raise StoreError("the record would take more than half of its file")
@@ -4391,6 +5692,7 @@ class PlayService:
                 self.log(f"a turn's record could not be written at its commit: {type(failure).__name__}")
                 return refused
             turn.committing = True
+            self.calls.release(turn.id)               # it asks for no more
             self.before_save = turn, self.world.layer         # (the world's lock is held: nothing of the turn is in it yet)
             return None
 
@@ -4479,13 +5781,15 @@ class PlayService:
         pid = turn.player
         if not self._reach_world(turn):
             return
-        models = _with_deadline(turn.usage.metered(self.models), turn.model_by, turn.cancelled, turn.box, self.calls, pid)
+        if turn.aside is not None:
+            turn.box["fight_until"] = time.monotonic() + FIGHT_TEXT_SECONDS
+        models = _with_deadline(turn.usage.metered(self.models), turn.model_by, turn.cancelled, turn.box, self.calls, pid, self.decisions)
         text_model = models.text if isinstance(models, ModelSet) else models
         result, failure = None, None
         turn.answers, turn.began = self.calls.answered, time.monotonic()
         with self.lock:
             withheld = tuple(self.withheld.get(pid, ()))
-        if not is_configured(text_model):
+        if turn.aside is None and not is_configured(text_model):
             failure = "model_unavailable"           # no model: the engine would not play the turn at all
         else:
             try:
@@ -4493,7 +5797,9 @@ class PlayService:
                                         commit_check=lambda mark, player, written: self._commit_check(
                                             turn, mark, player, written),
                                         character=self._character_for_writer(pid), withheld=withheld,
-                                        elsewhere=self.zones.keys() - self.closed_zones)
+                                        elsewhere=self.zones.keys() - self.closed_zones,
+                                        again=lambda: self._time_for_another(turn), staged=turn.staged, check_flags=self.cfg.check_flags,
+                                        aside=turn.aside, may_ask=lambda: self._may_ask(turn))
             except CommitUnknown as unknown:
                 self._commit_unknown(turn, unknown)
                 return
@@ -4521,6 +5827,8 @@ class PlayService:
                 # what the turn added to the planner's history, as the world says (a length difference is 0 once
                 # that history is full, and another change of it between two readings would count too)
                 turn.rec["planner_added"] = result.planner_added
+                if result.mended_chars:
+                    turn.rec["mended_chars"] = result.mended_chars
                 self._commit(turn, result.text, suggestions)
                 return
             if turn.ended:
@@ -4532,6 +5840,15 @@ class PlayService:
             if failure == "rule_violation" and result is not None:
                 reason = result.reason          # what the engine refused it for: a code, never a name or the narration
             self._void(turn, failure, reason=reason, retries=retries)
+
+    def _time_for_another(self, turn: Turn) -> bool:
+        """Whether a turn that the world had overtaken by its commit is played once more: only where turns of a zone run beside
+        each other, and with as much time left for its models as it has taken."""
+        now = time.monotonic()
+        if turn.aside is not None or self.cfg.zone_running_max < 2 or turn.cancelled.is_set() or now + (now - turn.began) > turn.model_by:
+            return False
+        self.log(f"a turn is played again, the world had changed ({self._turn_ids(turn)})")
+        return True
 
     def _log_memory_left_out(self, left, failed=()) -> None:
         """(`TurnResult.memory_left_out`, `memory_failed`) One line for each NPC some of whose groups of memory, or whose
@@ -4554,11 +5871,20 @@ class PlayService:
         again: what each attempt before was refused for, and at which attempt it did; or nothing better came of that, and
         it was committed as it was before (`rewrite_failed`); or no attempt could be used and the player had only looked
         (`told_by_engine`). Never two of these lines, so the second counts the turns a
-        rewrite put right. A plan that was made again is a line of its own."""
+        rewrite put right. A plan that was made again is a line of its own, and so is a flag that was looked at once more and not
+        established (`flag_doubt`)."""
         planned = [code for code in result.retries if code.startswith("plan_")]
         written = [code for code in result.retries if not code.startswith("plan_")]
+        if result.fight is not None and written:                  # (its round counts whoever told it: nothing of it was void)
+            how = "told by the engine" if result.fight["told_by"] == "engine" else "written again"
+            self.log(f"a turn of a fight was {how}: {', '.join(written)} ({self._turn_ids(turn)})")
+            return
         if planned and not result.told_by_engine:
             self.log(f"a turn was planned again: {', '.join(planned)} ({self._turn_ids(turn)})")
+        if result.flag_doubt:
+            self.log(f"a flag was not established: {result.flag_doubt} ({self._turn_ids(turn)})")
+        if result.told_done:
+            self.log(f"a turn may tell as done what was not, and says so: {result.told_done} ({self._turn_ids(turn)})")
         if result.told_by_engine:
             self.log(f"a turn that only looks was told by the engine: {', '.join(result.retries)} ({self._turn_ids(turn)})")
         elif result.short_choices:
@@ -4589,6 +5915,8 @@ class PlayService:
         if result is not None and result.cause == "closed":
             return "internal"                       # the same world, before this service has heard of it
         service = result is not None and result.cause == "service"
+        if (service and turn.box.get("busy")) or (turn.timed_out and (turn.box.get("held") or turn.box.get("busy"))):
+            return "provider_busy"                  # its last call never went out: the provider took no more in its time
         if turn.timed_out or time.monotonic() >= (turn.model_by if service else turn.check_by):
             return "turn_timeout"
         if service:
@@ -4606,11 +5934,12 @@ class PlayService:
         turn.timers = []
         self.running.discard(turn)
         self.saving.discard(turn)
+        self.calls.release(turn.id)
         queue = self.queues.get(turn.rec["zone"], [])
         if turn in queue:
             queue.remove(turn)
 
-    def _end(self, turn: Turn, refund: dict | None = None, **final) -> None:
+    def _end(self, turn: Turn, **final) -> None:
         """(holding the lock) A turn's end (RFC-0004 §2.5): its whole final record (`final`: the status and all that
         comes with it, over what the record held) is written first, and only a written one is told, on the turn and in
         its stream. So what was told is what a restart finds. One that cannot be written is nobody's to see: the turn
@@ -4624,9 +5953,14 @@ class PlayService:
         self._finish(turn)
         if self._shut:
             return
+        if final["status"] == "committed" and turn.began is not None and turn.aside is None:
+            self.usual.append(time.monotonic() - turn.began)
         if final["status"] == "committed" and turn.void_stamp is not None:     # voided until the world said otherwise
             self.voids.give_back(turn.player, turn.void_stamp)
             turn.void_stamp = None
+        refund = self._turn_refund(turn, final)
+        if refund:
+            final["quota"] = None
         turn.ending = dict(turn.rec, finished_at=self.now(), **final)
         turn.ending.pop("commit_unknown", None)
         turn.refund = refund
@@ -4656,9 +5990,10 @@ class PlayService:
                 turn.rec = before
         turn.ending = None
         self.unwritten.discard(turn)
-        self.usage.turn_ended(turn)
+        if not turn.rec.get("free") or turn.usage.asked or turn.usage.open:         # (else it cost no call, and there are as many as a player likes)
+            self.usage.turn_ended(turn)
         quota, turn.refund = turn.refund, None
-        self._return_quota(turn.player, quota, turn.id)
+        self._return_quota(turn.player, quota, turn.id, refund=not turn.rec.get("free"))
         self.lock.notify_all()
         return None
 
@@ -4691,49 +6026,57 @@ class PlayService:
 
     def _commit(self, turn: Turn, text: str, suggestions: list | None) -> None:
         final = {"corrected": True} if turn.status == "voided" else {}         # told voided: its stream says so first
-        quota = self._told_quota(turn)
-        if quota:
-            final["quota"] = None                     # and given back once the record says so (`_write_end`)
-        self._end(turn, refund=quota, status="committed", narration=text, state=self._committed_state(turn),
+        self._end(turn, status="committed", narration=text, state=self._committed_state(turn),
                   suggestions=list(suggestions or []), error=None, commit_state=None, commit_note=None, **final)
         self._schedule()
 
-    def _told_quota(self, turn: Turn) -> dict | None:
-        """(holding the lock) What the rate limits counted of a turn the engine told itself, for no model's answer could be
-        used (its record says so from its commit check on: `commit_note`), to be given back as for a void that is not the
-        player's doing, out of the same `refunds_per_hour`; None for any other turn, and past that."""
-        quota = turn.rec.get("quota") if (turn.rec.get("commit_note") or {}).get("engine_told") else None
-        return quota if quota and self._may_refund(turn.player) else None
+    def _turn_refund(self, turn: Turn, final: dict) -> dict | None:
+        """Under the lock, decide once for this end. Only a written end returns the quota and counts the daily refund."""
+        code = final["error"]["code"] if final["error"] else "committed"
+        if code == "committed":
+            if turn.rec.get("free"):
+                code = "free"
+            elif (turn.rec.get("commit_note") or {}).get("engine_told"):
+                code = "engine_told"
+        elif code == "cancelled" and not turn.was_running:
+            code = "queued_cancel"
+        policy = TURN_REFUNDS[code][bool(turn.box.get("narrated"))]
+        if code == "provider_busy" and policy == "hourly":
+            final["error"].update(message=UNFINISHED_MESSAGE, details={"unfinished": True})
+        if final["status"] == "voided" and not (code == "provider_busy" and policy == "daily"):
+            self._count_void(turn, code)
+        quota = turn.rec.get("quota")
+        if not quota or policy == "charge":
+            return None
+        if policy == "free":
+            return quota
+        if self.daily is not None and self.daily.count_on(turn.player, "turn_refunds", quota["day"]) >= self.cfg.rate_limits.turns_per_day:
+            return None
+        if policy == "hourly" and not self._may_refund(turn.player):
+            return None
+        return quota
 
     def _void(self, turn: Turn, code: str, *, reason: str | None = None,
               retries: tuple[str, ...] = ()) -> None:
         """(holding the lock) A turn ends voided for `code`, what the player is told. `reason` is what the operator sees
         beside it, finer for a `rule_violation` (`TurnResult.reason`; `code` itself without one): kept in the turn's
         record as `void_reason`, in no answer of the API, and said in one log line of ids and codes alone, with what the
-        writer's attempts before the last were written again for (`retries`).
+        writer's attempts before the last were written again for (`retries`)."""
+        reason = reason or code
+        self.log(f"a turn was voided: {reason} ({code}, {self._turn_ids(turn)}{self._after(retries)})")
+        self._end(turn, status="voided", void_reason=reason,
+                  error=self._error_object(code, VOID_MESSAGES[code], turn.rec.get("request_id")))
 
-        It counts towards the player's `voided_turns_per_hour`, whatever the rate limits say, for each may have cost model
-        calls; not when the server stopped, nor when the model service answered nobody while it was played, whether it
-        failed, ran out its time or the player gave up on it (after CANCEL_OUTAGE_SECONDS: one sent and taken back at once,
-        over and over, costs calls and counts): it is not the player's doing. What the rate limits counted is given back for a cause that is not the player's
-        (REFUNDED), for `refunds_per_hour` of their turns at most: past it a void is charged like any turn."""
-        reason, now = reason or code, self.now()
-        outage = turn.began is not None and self.calls.answered == turn.answers and (
+    def _count_void(self, turn: Turn, code: str) -> None:
+        """The first miss after a response counts; a cold start and sustained silence do not."""
+        silent = turn.began is not None and self.calls.answered == turn.answers and (
             code in ("model_unavailable", "turn_timeout")
             or code == "cancelled" and time.monotonic() - turn.began >= CANCEL_OUTAGE_SECONDS)
+        outage = silent and self.silent_at == turn.answers
+        if silent:
+            self.silent_at = turn.answers
         if code != "server_restarted" and not outage and turn.void_stamp is None:
-            turn.void_stamp = self.voids.take(turn.player, now)
-        self.log(f"a turn was voided: {reason} ({code}, {self._turn_ids(turn)}{self._after(retries)})")
-        final = {"status": "voided", "void_reason": reason,
-                 "error": self._error_object(code, VOID_MESSAGES[code], turn.rec.get("request_id"))}
-        quota, back = turn.rec.get("quota"), code == "cancelled" and not turn.was_running
-        if quota and code in REFUNDED and self._may_refund(turn.player):
-            back = True
-        if quota and back:
-            final["quota"] = None                     # and given back once the record says so (`_write_end`)
-            self._end(turn, refund=quota, **final)
-        else:
-            self._end(turn, **final)
+            turn.void_stamp = self.voids.take(turn.player, self.now())
 
     def _may_refund(self, pid: str) -> bool:
         """(holding the lock) Take one of the player's `refunds_per_hour`; False when there is none left."""
@@ -4757,7 +6100,7 @@ class PlayService:
             if turn.status == "committed" or turn.committing:
                 raise PlayError(409, "turn_already_committed", "這個回合已經提交，不能取消。")
             if self._shut:
-                raise PlayError(503, "server_busy", "伺服器正在停止，請稍後再試。", retry_after=5)
+                raise busy("maintenance", "伺服器正在停止，請稍後再試。")
             if turn.status == "queued":
                 self._void(turn, "cancelled")
                 self._schedule()                      # (not written yet: still `running`, as a cancellation asked for)
@@ -4773,7 +6116,7 @@ class PlayService:
             if self.streams.get(pid, 0) >= self.cfg.max_streams_per_player:
                 raise PlayError(429, "too_many_streams", "串流連線太多，請關掉其他分頁再試。")
             if self.streams_total >= self.cfg.max_streams:
-                raise PlayError(503, "server_busy", "伺服器忙碌中，請稍後再試。", retry_after=5)
+                raise busy("full", "伺服器忙碌中，請稍後再試。")
             self.streams[pid] = self.streams.get(pid, 0) + 1
             self.streams_total += 1
 
@@ -4790,8 +6133,7 @@ class PlayService:
         event is)."""
         rec = turn.rec
         if rec["status"] == "queued":
-            position = self._position(turn)
-            return [{"id": QUEUE_IDS - position, "event": "queued", "data": {"position": position}}]
+            return [self._queued_event(turn)]
         out = []
         if rec.get("started_at") is not None:
             out.append({"id": STARTED_ID, "event": "started", "data": {}})
@@ -4811,7 +6153,7 @@ class PlayService:
                     for i, part in enumerate(parts)]
             out.append({"id": first + len(parts), "event": "committed",
                         "data": {"narration": text, "passages": passages, "state": rec.get("state"),
-                                 "suggestions": list(rec.get("suggestions") or [])}})
+                                 "suggestions": list(rec.get("suggestions") or []), **self._unconfirmed(rec), **_dealt(rec)}})
         elif rec["status"] == "voided":
             out.append({"id": END_ID, "event": "voided", "data": {"error": self._told_error(rec)}})
         return out
@@ -4835,17 +6177,22 @@ class PlayService:
                 self._own_message(pid, ident)
 
     def wait_stream(self, pid: str, session_key: str, kind: str, ident: str, sent: int,
-                    timeout: float) -> tuple[list, bool]:
-        """(the events whose id is past `sent`, whether the stream is done: it ended, the turn or message is gone, the
+                    timeout: float, held: bool | None = False) -> tuple[list, bool]:
+        """(the events whose id is past `sent`, and one without an id (`held`) when whether the turn waits for the provider is another
+        than the stream said last (None: that is not known here, for it goes on from another); whether the stream is done: it ended, the turn or message is gone, the
         session no longer lets the player in, or the server is stopping), waiting at most `timeout` for one."""
         def look():
             try:
                 if kind == "turn":
                     turn = self._own_turn(pid, ident)
-                    return [e for e in self._turn_events(turn) if e["id"] > sent], turn.status in TERMINAL
+                    fresh, now = [e for e in self._turn_events(turn) if e["id"] > sent], bool(turn.box.get("held"))
+                    if turn.status == "running" and now != held:
+                        fresh.append({"id": None, "event": "held", "data": {"held": now}})
+                    return fresh, turn.status in TERMINAL
                 found = self.message_index.get(ident)
                 if found is not None and found[0] == pid and found[1]["status"] == "pending":
-                    return [], False  # no events until support answers
+                    created = found[1].get("created_at")
+                    return [], created is not None and created < self._support_cutoff(self.now())
                 message = self._own_message(pid, ident)
                 return [e for e in self._message_events(message) if e["id"] > sent], True
             except PlayError:
@@ -4862,7 +6209,7 @@ class PlayService:
                 left = until - time.monotonic()
                 if left <= 0:
                     return [], False
-                self.lock.wait(left)        # another player's change wakes this stream too
+                self.lock.wait(self._next_word(self.turn_index[ident], left) if kind == "turn" else left)
 
     # ------------------------------------------------------------------ support (RFC-0004 §2.11)
 
@@ -4887,14 +6234,13 @@ class PlayService:
                 "error": message.get("error") if message["status"] == "failed" else None}
 
     def _message_failed(self, pid: str, message: dict, *, counted: bool = True) -> None:
-        """(holding the lock) A message support did not answer ends, capped as a voided turn is (`_void`): it counts towards
-        the player's hourly failures unless support answered nobody since the message was taken up, or a restart ended it
-        (not `counted`), and gives its count back `refunds_per_hour` times."""
+        """(holding the lock) A restart or deletion ends a message outside both hourly limits. Otherwise refund up to
+        `refunds_per_hour` and count a failure unless support answered nobody since the message was taken up."""
         now = self.now()
         if self.support_answers != self.support_began.pop(message["id"], None) and counted:
             self.support_failures.take(pid, now)
-        back = bool(message.get("quota")) and self.support_refunds.retry_after(pid, now) is None
-        if back:
+        back = bool(message.get("quota")) and (not counted or self.support_refunds.retry_after(pid, now) is None)
+        if back and counted:
             self.support_refunds.take(pid, now)
         self._end_message(pid, message, self._failed(message), give_back=back)
 
@@ -4965,6 +6311,7 @@ class PlayService:
             box = self._messages_of(pid)
             for message in reversed(box["messages"]):
                 if message["client_message_id"] == client_id and now - message["created_at"] < IDEMPOTENCY_SECONDS:
+                    self._count_replay(self.message_replays, pid, now)
                     if message["text_hash"] != _hash(clean):
                         raise PlayError(409, "idempotency_conflict", "同一個 client_message_id 送了不同的內容。")
                     return 200, {"message": {"id": message["id"], "status": message["status"]}}, \
@@ -4979,10 +6326,10 @@ class PlayService:
             if wait is not None:
                 raise PlayError(429, "rate_limited", "最近沒有得到回覆的訊息太多，請稍後再送。", retry_after=wait)
             if self.closing:
-                raise PlayError(503, "server_busy", "伺服器正在停止，請稍後再試。", retry_after=5)
+                raise busy("maintenance", "伺服器正在停止，請稍後再試。")
             if self.support_running >= MAX_SUPPORT_RUNNING \
                     or self.support_running + len(self.support_late) >= MAX_SUPPORT_CALLS:
-                raise PlayError(503, "server_busy", "客服現在很忙，請稍後再送。", retry_after=5)
+                raise busy("full", "客服現在很忙，請稍後再送。")
             quota, mid = None, "m_" + secrets.token_hex(12)
             if self.limits_on:
                 try:
@@ -5005,11 +6352,7 @@ class PlayService:
                 self.log(f"a new support message could not be recorded: {type(failure).__name__}")
                 raise self._message_not_kept() from None
             self.message_index[message["id"]] = (pid, message)
-            player = self.players[pid]
-            character = player.get("character")
-            identity = {"player_id": pid, "display_name": player.get("display_name") or "",
-                        "character_name": character["name"] if character else None,
-                        "locale": locale if locale and LOCALE_RE.match(locale) else None}
+            identity = self._support_identity(pid, locale if locale and LOCALE_RE.match(locale) else None)
             self.support_running += 1
             self.support_began[message["id"]] = self.support_answers
             usage = self.usage.begin("support", now, lambda: self._support_end(message))
@@ -5049,6 +6392,22 @@ class PlayService:
         return SupportContext(me, self.world_view()["world"], tuple(self.announcements_view(None, 20)["items"]), turns,
                               conversation)
 
+    def _support_identity(self, pid: str, locale: str | None) -> dict:
+        """(holding the lock) Who asks support, as they are now."""
+        player = self.players[pid]
+        character = player.get("character")
+        return {"player_id": pid, "display_name": player.get("display_name") or "",
+                "character_name": character["name"] if character else None, "locale": locale}
+
+    def _support_now(self, pid: str, message: dict, locale: str | None):
+        """What a request about `message` may hold now (`SupportContext.fresh`): read anew, for what a player had deleted while it waited is
+        gone from it, and so is the request itself when the message is over."""
+        context = self.support_context(pid, exclude=message["id"])
+        with self.lock:                           # (after it was read: a deletion that began since ended the message first)
+            if not self._waits(message) or self.closing or self._begun(pid, "delete") is not None:
+                return None
+            return self._support_identity(pid, locale), context
+
     def _answer(self, pid: str, message: dict, identity: dict, usage: Tally) -> None:
         try:
             usage.recorded(lambda: self._reply(pid, message, identity))
@@ -5081,11 +6440,15 @@ class PlayService:
         reply, tells = None, hasattr(self.support, "heard")
         if tells:                                 # each answer counts as it comes, and only then: the message may be over
             self.support.heard = self._support_heard       # before the last, and another's begun
+        if hasattr(self.support, "paced"):        # what it asks is asked of the provider at the turns' pace
+            self.support.paced = lambda prepare: self.calls.ask_apart(prepare, self._stop, SUPPORT_WAITS_SECONDS)
         try:
-            context = self.support_context(pid, exclude=message["id"])
-            if stopped():                         # the message may have ended while its context was read
+            context = replace(self.support_context(pid, exclude=message["id"]),
+                              fresh=lambda: self._support_now(pid, message, identity["locale"]))
+            if stopped():
                 return
-            parts = [p for p in self.support.answer(identity, message["text"], context) if isinstance(p, str) and p]
+            parts = [p for p in self.support.answer(identity, message["text"], context)
+                     if isinstance(p, str) and p]
             text = "".join(parts).strip()
             if not tells:
                 self._support_heard()
@@ -5109,6 +6472,10 @@ class PlayService:
     def _support_heard(self) -> None:
         with self.lock:
             self.support_answers += 1
+            text = getattr(self.models, "text", self.models)
+            if text is not None and getattr(self.support, "model", None) is text:
+                with self.calls.cond:
+                    self.calls.answered += 1
 
     def _support_end(self, message: dict) -> str | None:
         """(holding the lock) A message's end, `answered` or `failed`, None while it waits: the one written, or the one decided
@@ -5138,7 +6505,7 @@ class PlayService:
             self._write_message_ends()
             for pid, box in self.messages.items():
                 for message in [m for m in box["messages"] if self._waits(m) and now - m["created_at"] >= SUPPORT_REPLY_SECONDS]:
-                    self._message_failed(pid, message)
+                    self._message_failed(pid, message, counted=not self.closing)
                     self.support_late.add(message["id"])
                     self.support_running = max(0, self.support_running - 1)
                     self.lock.notify_all()
@@ -5190,7 +6557,7 @@ class PlayService:
             raise
         return {"minute": stamp, "day": day}
 
-    def _return_quota(self, pid: str, quota: dict | None, tid: str) -> None:
+    def _return_quota(self, pid: str, quota: dict | None, tid: str, *, refund: bool = False) -> None:
         """Give back what a turn took (None: nothing is given back, and what it took, if anything, is settled). A
         quota.json that cannot be written is logged by its type: the count is right in memory, and the next write carries
         it, or the next start gives it back by the turn's record (`_judge_quota`)."""
@@ -5199,17 +6566,17 @@ class PlayService:
                 self.daily.settle(tid)
             return
         try:
-            self._give_back(pid, "turns", quota, tid)
+            self._give_back(pid, "turns", quota, tid, refund=refund)
         except Exception as failure:              # noqa: BLE001 - the turn ends all the same
             self.log(f"a turn's quota could not be given back: {type(failure).__name__}")
 
-    def _give_back(self, pid: str, kind: str, quota: dict, ident: str) -> None:
+    def _give_back(self, pid: str, kind: str, quota: dict, ident: str, *, refund: bool = False) -> None:
         if self.daily is None:
             return
         if self.limits_on:
             minute, _ = self._windows(kind)
             minute.give_back(pid, quota["minute"])
-        self.daily.undo(pid, kind, quota["day"], ident)
+        self.daily.undo(pid, kind, quota["day"], ident, refund=refund)
         self.daily.save()
 
     def _limit_headers(self, pid: str, kind: str, now: float) -> dict:
@@ -5270,8 +6637,9 @@ class PlayService:
         now = self.now() if now is None else now
         self._sweep_temps()
         action_cutoff = now - self.cfg.action_retention_days * 86400
-        self._expire_set_aside(now)
-        self._identify_copies()
+        with self._copies_lock:
+            self._expire_set_aside(now)
+            self._identify_copies()
         trims = []                                # registered in `trimming`, not let go yet
         try:
             self._sweep(now, action_cutoff, trims)
@@ -5310,21 +6678,41 @@ class PlayService:
         `support_retention_days`, and the shorter of the two for a copy set aside before its kind was written. A name
         that is not a set-aside copy's is left for the operator. A listing or a removal that fails is logged (its
         type) and tried again at the next sweep."""
+        days = {"turns": self.cfg.action_retention_days, "support": self.cfg.support_retention_days,
+                None: min(self.cfg.action_retention_days, self.cfg.support_retention_days)}
+
+        def expired(name):
+            found = SET_ASIDE_RE.match(name)
+            return found and int(found["stamp"]) < now - days[found["kind"]] * 86400
+
         try:
-            if self.files.there(QUARANTINE) is None:      # (one that cannot be looked at is an OSError, not absent)
+            if self.files.there(QUARANTINE) is None:
                 return
-            entries = PackRoot.listdir(self.files.root, QUARANTINE, limit=65536)
+            root = self.files.root
+            try:
+                entries = PackRoot.listdir(root, QUARANTINE, limit=65536)
+                names = [e.name for e in entries if e.kind == "file" and expired(e.name)]
+            except BudgetSpent:
+                # Expiry alone needs no complete inventory. Never use a partial scan to settle ownership.
+                if root.fd is None or os.scandir not in os.supports_fd:
+                    raise
+                names = []
+                fd = open_beneath(root, (QUARANTINE,), directory=True)
+                try:
+                    with os.scandir(fd) as scan:
+                        for entry in scan:
+                            if expired(entry.name) and entry.is_file(follow_symlinks=False):
+                                names.append(entry.name)
+                                if len(names) == 1024:
+                                    break
+                finally:
+                    os.close(fd)
         except Exception as failure:              # noqa: BLE001 - the next sweep tries again
             self.log(f"the set-aside records could not be listed: {type(failure).__name__}")
             return
-        days = {"turns": self.cfg.action_retention_days, "support": self.cfg.support_retention_days,
-                None: min(self.cfg.action_retention_days, self.cfg.support_retention_days)}
-        for entry in entries:
-            found = SET_ASIDE_RE.match(entry.name) if entry.kind == "file" else None
-            if found is None or int(found["stamp"]) >= now - days[found["kind"]] * 86400:
-                continue
+        for name in names:
             try:
-                self.files.remove(f"{QUARANTINE}/{entry.name}")
+                self.files.remove(f"{QUARANTINE}/{name}")
             except Exception as failure:          # noqa: BLE001 - the next sweep tries again
                 self.log(f"a set-aside record could not be removed: {type(failure).__name__}")
 
@@ -5340,7 +6728,9 @@ class PlayService:
                        and t is not untold and t.ending is None]
                 earlier = self.earlier.get(pid, [])
                 recent = [e for e in earlier if e["created_at"] >= action_cutoff]
-                if old or len(recent) < len(earlier):
+                kept = self.sent.get(pid, {})
+                stale = play_sent.current(kept, now) != kept
+                if old or stale or len(recent) < len(earlier):
                     self.turns[pid], self.earlier[pid] = [t for t in turns if t not in old], recent
                     try:
                         self._write_turns(pid)
@@ -5412,8 +6802,11 @@ class PlayService:
             previous = frozenset()
         keep: dict[str, int] = {}
         planner_keep: dict[str, int] = {}
+        newest = {t.rec["zone"]: t.rec for t in committed}
         for rec in earlier + recent:
             zone = rec["zone"]
+            if rec.get("passing") and not (rec is newest[zone] and state is not None and state.talk(zone).history and state.talk(zone).history[-1].get("round")):
+                continue                          # (a round of a fight the engine told: the turn after it took its place, or the player was moved out of the fight)
             keep[zone] = keep.get(zone, 0) + 2
             planner_keep[zone] = planner_keep.get(zone, 0) + _planner_count(rec)
         return keep, planner_keep, previous, state.commit if state is not None else None
@@ -5436,7 +6829,7 @@ class PlayService:
         (their actions and the results), their support conversation, the copies of either a start set aside below
         `quarantine/`, the player layer's dialogue of every zone (its rollback copy's too), and every NPC memory recorded
         for them
-        (`SharedWorld.forget_player_memory`). What was committed to the world stays (their flags, the world's events,
+        (`SharedWorld.forget_player_memory`), and whom they blocked in a 3D scene. What was committed to the world stays (their flags, the world's events,
         which never say who caused them). Returns what went. Anything that could not be written or removed is never
         reported as done: `PlayError delete_incomplete` names the step. It is gone on with (`_finish_unfinished`), for the
         player's record says that it was begun; until it is done nothing new of theirs is taken, which would go with it. The
@@ -5482,7 +6875,7 @@ class PlayService:
             # (without the lock, for nobody else waits for it; the player's own work is held off: `deleting`, `busy`)
             step = "quarantine"                   # before their conversation goes, which says what of it lies there
             with self._copies_lock:
-                set_aside = self._remove_set_aside(pid)
+                set_aside, unknown = self._remove_set_aside(pid)
             with self.lock:
                 step = "quota"
                 if self.daily is not None:        # first: a count whose record is gone would be given back at a start
@@ -5498,6 +6891,8 @@ class PlayService:
                 gone_messages = len(messages)
                 for message in messages:
                     self.message_index.pop(message["id"], None)
+                step = "blocks"
+                self.blocks.forget(pid)
                 step, rec = "players", self.players[pid]
                 with _as_it_was((rec, "actions_deleted_at")):
                     rec["actions_deleted_at"] = work["at"]
@@ -5532,7 +6927,11 @@ class PlayService:
             raise error(500, "delete_incomplete", f"刪除沒有完成（{step}：{why}）" + (
                 "。伺服器會自己再試；一直沒有完成時，請處理後再執行一次 delete-actions。" if goes_on else
                 "，什麼都還沒有刪除，請處理後再執行一次 delete-actions。")) from failure
-        return {"turns": gone_turns, "messages": gone_messages, "set_aside": set_aside, "memories": forgotten}
+        result = {"turns": gone_turns, "messages": gone_messages, "set_aside": set_aside, "memories": forgotten}
+        if unknown:
+            result["unattributed"] = unknown
+            self.log(f"quarantine: {unknown} records of uncertain ownership left for review")
+        return result
 
     def _stop_for(self, pid: str, command: str, still=None) -> None:
         """The first step of an operator's `command` (`delete-actions`, `reset`): take no new turn of the player and wait for
@@ -5558,8 +6957,10 @@ class PlayService:
             if deletes:
                 self.deleting.add(pid)
             deadline = time.monotonic() + self.cfg.queue_timeout_seconds + self.cfg.turn_timeout_seconds + 10
+            stopped = self.calls.shut_for()
             while True:
-                if self.closing:                  # the stop waits for this hold; the turn may never end now, or just did
+                waited = self._active(pid) is not None
+                if self.closing:                  # the stop waits for this hold; the turn may never end now, or ended by it
                     self.deleting.discard(pid)
                     self.busy.discard(pid)
                     self.lock.notify_all()
@@ -5571,9 +6972,9 @@ class PlayService:
                     self.lock.notify_all()
                     raise NotStarted(503, "server_busy", f"世界正在重新開啟，{word}沒有開始，請稍後再執行一次 {command}。",
                                      retry_after=REOPEN_RETRY_SECONDS)
-                if self._active(pid) is None:
+                if not waited:
                     return
-                left = deadline - time.monotonic()
+                left = deadline + self.calls.shut_for() - stopped - time.monotonic()
                 if left <= 0:
                     self.deleting.discard(pid)
                     self.busy.discard(pid)
@@ -5581,7 +6982,7 @@ class PlayService:
                     raise NotStarted(500, code, f"{word}沒有開始（這位玩家的回合一直沒有結束），請稍後再執行一次 {command}。")
                 self.lock.wait(min(0.2, left))
 
-    def _remove_set_aside(self, pid: str) -> int:
+    def _remove_set_aside(self, pid: str) -> tuple[int, int]:
         """(never holding the lock: it may read many files) Remove every record of the player a start set aside below
         `quarantine/` (`Files.set_aside`: their turn or support file, `<player>.json.<stamp>.<hex>.bad`), and every one set
         aside under another's name that is theirs: it says so (`player_id`, of a support file or of a turn), or it holds a
@@ -5591,7 +6992,7 @@ class PlayService:
         that is not there holds no copy: one that cannot be looked at, or something else in its place, is an OSError
         (`SaveRoot.kind` and `listdir` say nothing is there for both), so the deletion is not reported as done."""
         if self.files.there(QUARANTINE) is None:
-            return 0
+            return 0, 0
         listed = [e for e in PackRoot.listdir(self.files.root, QUARANTINE, limit=65536) if e.name.endswith(".bad")]
         entries = [e.name for e in listed if e.kind == "file"]                  # (what is read)
         own = {e.name for e in listed if e.kind in ("file", "link") and e.name.startswith(f"{pid}.json.")}      # (a link goes, itself)
@@ -5602,12 +7003,15 @@ class PlayService:
             mine = _message_ids(self._messages_of(pid))
         others: dict[str, set[str]] = {}
         theirs = set()
+        unknown = 0
         for name in entries:
             if SET_ASIDE_RE.match(name) is None:
+                unknown += name not in own
                 continue
             try:
                 held = self.files.read_there(f"{QUARANTINE}/{name}", limit=PLAYER_FILE_BYTES)
             except StoreError:                    # no record any more: whose it was only its name says
+                unknown += name not in own
                 continue
             turns = held.get("turns")
             if name in own:
@@ -5616,13 +7020,22 @@ class PlayService:
                     isinstance(turn, dict) and turn.get("player_id") == pid for turn in turns):
                 theirs.add(name)
             elif held.get("player_id") is None:
-                others[name] = _message_ids(held)
-        theirs |= {name for name, ids in others.items() if ids & mine}
+                if isinstance(turns, list):
+                    unknown += not turns or any(not isinstance(t, dict) or not t.get("player_id") for t in turns)
+                else:
+                    others[name] = _message_ids(held)
+        with self.lock:
+            for name, ids in others.items():
+                owners = {self.message_index[mid][0] for mid in ids if mid in self.message_index}
+                if ids and ids <= mine and not owners - {pid}:
+                    theirs.add(name)
+                elif len(owners) != 1 or any(mid not in self.message_index for mid in ids):
+                    unknown += 1
         for name in (*sorted(theirs), *sorted(own)):
             self.files.remove(f"{QUARANTINE}/{name}")
         if theirs:                                # (one of those may have held another's records too: they went with it)
             self.log(f"a deletion removed {len(theirs)} record(s) set aside under another player's name")
-        return len(theirs) + len(own)
+        return len(theirs) + len(own), unknown
 
     # ------------------------------------------------------------------ operator conveniences
 

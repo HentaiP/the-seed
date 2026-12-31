@@ -46,7 +46,7 @@ verify with), 3 a system error (a file that cannot be written, a ledger lock not
 traceback; try again once it is fixed. A command printed for the operator to run (after a failure) runs as printed: a
 path as `--ledger=DIR` (`--key=FILE`), an avatar id that begins with `-` after `--`, quoted for this platform's shell
 (POSIX sh, or on Windows the command prompt: double quotes around a space, a quote or `&|<>^()`); a path a printed
-line cannot keep as typed (a control character, a tab say; on Windows a double quote) stands as `DIR` (`FILE`), and
+line cannot keep as typed (a control character, a tab say; on Windows a double quote or percent sign) stands as `DIR` (`FILE`), and
 the message gives the path to type in, as a JSON string (`\\\\` a backslash, `\\t` a tab: no two paths read alike).
 `--unsigned` and `--allow-unsigned` are for development only.
 
@@ -107,7 +107,7 @@ def command_line(parts, *, windows: bool | None = None) -> str:
     or, on Windows (`windows` None: `os.name == "nt"`), with the double quotes the command prompt and the Windows
     argument rules take, around every argument with a space, a quote or a character the command prompt reads itself
     (`&|<>^()`), which a POSIX shell's single quotes are not. The command prompt still expands `%NAME%` inside double
-    quotes: a path holding `%` is checked before it is pasted."""
+    quotes: `paste_command` holds out paths containing `%`."""
     if windows is None:
         windows = os.name == "nt"
     return " ".join(_windows_argument(part) for part in parts) if windows else shlex.join(parts)
@@ -121,9 +121,9 @@ def _as_typed(part: str, windows: bool) -> bool:
     """Whether `part` goes through a printed command as typed: every character of it printable (a tab or another
     control character is printed escaped, `safe_line`: pasted, that would be another path), and, on Windows, no
     double quote (the command prompt takes it for the end of the quoted argument, whatever backslash is before it,
-    and reads what follows it unquoted: `&` would start a second command)."""
+    and reads what follows it unquoted) or percent sign (even quoted, `%NAME%` expands)."""
     from theseed.core.text import safe_line
-    return safe_line(part) == part and not (windows and '"' in part)
+    return safe_line(part) == part and not (windows and ('"' in part or "%" in part))
 
 
 def paste_command(parts, *, windows: bool | None = None) -> str:
@@ -148,6 +148,8 @@ def paste_command(parts, *, windows: bool | None = None) -> str:
     if not held:
         return command
     why = "a double quote or a control character" if windows else "a control character (a tab, say)"
+    if windows and any("%" in item for item in held):
+        why = "a percent sign (use a literal argument, not cmd.exe, which expands %NAME% even in quotes)"
     return (f"{command} ({'; '.join(held)}: type that path in yourself; it holds {why}, which a pasted command "
             "would not keep as it is. It is shown as a JSON string: \\t is a tab, \\\\ one backslash)")
 
@@ -554,9 +556,18 @@ def _release(args, parser) -> int:
     shown.update({k: entry.get(k) for k in ("snapshot_id", "sealed_at", "departed_at") if k in entry})
     shown.update(target_world=entry["target_world"], packet_expires_at=entry["expires_at"],
                  packet_still_valid=entry["packet_still_valid"])
-    _print_json(shown)
+    warning = ""
     if entry["packet_still_valid"]:
-        print(f"seed nexus release: note: the packet {entry['avatar_id']} left with is valid until "
-              f"{entry['expires_at']}: if {entry['target_world']} imports it before then, the avatar is there as well "
-              "as here", file=sys.stderr)
+        warning = (f"the packet {entry['avatar_id']} left with is valid until {entry['expires_at']}: "
+                   f"if {entry['target_world']} imports it before then, the avatar is there as well as here")
+    try:
+        _print_json(shown)
+    except Exception as exc:            # noqa: BLE001 - the release is already recorded
+        effect = ("the snapshot cannot be restored" if entry["event"] == "home_released"
+                  else "the visitor's departure was undone")
+        note = (f"the release of avatar {entry['avatar_id']} for packet {entry['exported_packet_id']} "
+                f"was recorded: {effect}; do not repeat the release")
+        raise AfterTheFact(exc, f"{note}; {warning}" if warning else note) from None
+    if warning:
+        print(f"seed nexus release: note: {warning}", file=sys.stderr)
     return 0

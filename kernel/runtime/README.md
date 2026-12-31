@@ -35,7 +35,7 @@
 - **規劃者提出不能成立的旗標**（需要的人物不在場、前置沒成立、未宣告、一次超過一個）是規劃的錯，不是玩家的：還有嘗試次數時重做規劃，只告訴它這回合不能成立任何旗標；最後一次仍然提出，就拿掉旗標照常進行。被拒絕之後，這一回合不論再提出什麼都不成立旗標，所以被拒絕的提案仍然沒有第二次機會。
 - **登場名單的拒絕重試一次**：規劃的 `on_stage`、敘事者的 `present` 或發言者有不得登場的人物（不認識的 NPC、此刻不能登場或已經離場的 NPC，有規劃時還有規劃外的 NPC，兩種模式都一樣），就要求重做；最後一次仍然如此，整回合作廢。被拒絕的那一份不採用、不記憶、不進歷史，也不附在重寫的請求裡。重寫的說明對任何名字都一字不差，不說拒絕的是誰，所以玩家喊一個名字，看不出那是還沒登場的人，還是根本沒有這個人。
 - **其餘旗標的拒絕一律不重試**：
-  - 規劃者漏寫 `set_flags` 或格式錯誤；敘事者（`--no-plan`）提出不能成立的旗標、一次提出超過一個、格式錯誤的 `set_flags`。
+  - 規劃者漏寫 `set_flags` 或格式錯誤（`player_intent`、`progress`、`on_stage`、`trade` 漏寫或空著時由引擎補上，不作廢；寫了但不對的照舊重問）；敘事者（`--no-plan`）提出不能成立的旗標、一次提出超過一個、格式錯誤的 `set_flags`。
   - （`--no-plan`）敘事者寫的 `present` 讓旗標條件不成立。
   - 計畫模式下敘事者自己提案旗標。
   - 模型輸出含重複的 JSON 鍵。
@@ -200,16 +200,47 @@ python tests/compat/run_compat.py         # 相容：舊入口的輸出與 main 
 
 ```text
 <pack root>/world-pack.yaml          ruleset.magic_system 必須是 none / elemental / tactical_tech / custom
-<zone>/README.md                     選填；frontmatter 照 templates/zone-README.md；「空間／地標」段的 **粗體地點** 會被當成地點原文檢索（玩家寫到名稱的一部分就算，例如「那塊木牌」對得到「牌子」）
+<zone>/README.md                     選填；frontmatter 照 templates/zone-README.md（另外可寫 opening_quests：開場先列哪些任務；near：隔壁的區）；「空間／地標」段的 **粗體地點** 會被當成地點原文檢索（玩家寫到名稱的一部分就算，例如「那塊木牌」對得到「牌子」）
 <zone>/environment.yaml              templates/environment.yaml（sensory bus）
 <zone>/npcs/*.md                     templates/npc-persona.md（引擎讀的 NPC 卡）
 <zone>/personas/*.md                 選填；templates/persona.md（敘事層人格檔案）
 <zone>/quests/*.md                   templates/quest.md
+<世界包根目錄>/items.yaml              選填；這個世界有哪些東西
+<zone>/trades.yaml                   選填；這一區能做的交易
+trades.yaml                          選填；很多區都有的交易（和 world-pack.yaml 同一層）
+<zone>/routine.json                  選填；動物與居民的作息表
+<zone>/foes.json                     選填；玩家可以打的對手（見 fights.md）
+<zone>/events/*.yaml                 選填；有階段、會自己結束的事件
 ```
+
+### 世界自己會做的事（選填）
+
+這幾樣都由引擎照世界的時鐘、天氣與旗標算，請求裡只放當下的結果，模型沒有欄位可以改它們。沒有用到的世界包，請求與存檔完全不變。欄位、上限與錯誤訊息見 [`living-world.md`](../skills/the-seed-kernel/references/living-world.md)。
+
+- **對手 `foes.json`**：玩家在這一區用什麼打、每種對手的血量與招式。每回合由引擎算，多半也由引擎寫，模型只寫開打、轉折與結束；打贏可以成立一個旗標，倒下會在安全的地方醒來。欄位見 [`fights.md`](../skills/the-seed-kernel/references/fights.md)。
+- **作息表 `routine.json`**：每一群動物（`name`）或每一位居民（`npc_id`）一份 `plan`，寫從哪個時段（`phase`）或幾點（`from`）起在哪、看得到什麼；`weather` 可以對某些天氣整份換掉。同一分鐘、同一種天氣，答案永遠相同，3D 客戶端可以讀同一份。居民的那一行會取代卡片上的 `daily_routine`。
+- **一張卡兩個時期 `periods`**：NPC 卡可以寫「這些旗標都成立之後，身分、說話風格、知道的事、作息換成這樣」。寫了的欄位整個取代，沒寫的沿用；請求裡只有當時那一段。人格檔案用 frontmatter 的 `period` 指明屬於哪一段。名稱與記憶不變，因為是同一個人。
+- **報時 `chimes`**（`environment.yaml`）：每隔幾分鐘、哪些時段、哪幾座鐘、各是什麼聲音。鐘響之後，每位玩家的第一個回合收到一次，其他回合沒有。有好幾座時，送這回合談到的地點那一座；看不出來就全送，各附地點。
+- **指定某一天的天氣**（`environment.yaml`）：`special_weather` 列出平常輪不到的天氣（id 與一句說明），`weather_days` 寫第幾天整天是什麼天氣，可以每隔幾天再來一次。主持的人也能指定今天或之後的某一天（共用世界：`seed-server play admin … weather`），蓋過世界包寫的。
+- **事件 `events/*.yaml`**：一件事分成幾段，每段寫明最多多久、看得到什麼、暫時換掉哪些作息、天氣與鐘聲。時間到就換下一段，也可以在某些旗標成立、或夠多玩家做到之後提早換（每位玩家只算一次，單人遊玩最多是 1，要靠時間換段）。每段只能往後走，所以一定會結束，有沒有人在線上都一樣。同一時間只有一件。主持的人隨時一句話就能停（`seed-server play admin … event-stop`，單人是 `/event stop`）。模型只收到此刻看得到的事，不知道標題、期限與接下來會怎樣，也沒有欄位可以改它。結束後作息與天氣回到原樣，只留下作者列出的痕跡（最多三樣）。任務可以寫 `during`，只在事件進行時出現。
+- **任務完成後的那一段 `afterwards`**：任務可以替自己的旗標各寫一句「做完之後，玩家若還在場會看到什麼」。旗標成立的下一回合，只有那位玩家收到一次：沒有獎勵，沒有新任務或提示。
+
+### 錢與東西（選填）
+
+世界包有 `items.yaml` 時，引擎替每位玩家記帳；沒有時，請求與存檔完全不變。欄位、上限與錯誤訊息見 [`trades.md`](../skills/the-seed-kernel/references/trades.md)。
+
+- **只有一種規則：交易。** 玩家交出什麼、拿到什麼，一次寫完。買、賣、交貨、撿東西都是它。模型最多只能說這回合做成了哪一筆，品項、價格、數量都照作者寫的，由引擎算。
+- **任務獎勵**寫 `flag`：那個旗標成立的同時一起發生。要交出東西才能成立的旗標也這樣寫；東西不夠時，那個旗標不能成立。
+- **庫存** `stock` 是全世界共用的；`once` 是每位玩家一次；`daily` 是每位玩家在遊戲裡的一天最多幾次，可以和 `stock` 一起寫。
+- **打倒對手拿到的東西**也是一筆交易，寫 `foe: 對手的 id` 與 `gets`；每次打贏都給，要限量就寫 `daily`。數量可以寫範圍，`gets: {money: [3, 7], boar_hide: [0, 2]}`：頭尾都算，每個數機會相同，打贏時由引擎擲一次；至少一樣要保證有。`{count: 1, one_in: 12, once: true}` 是十二分之一的機會、一人只給一次；`{count: [0, 2], first: true}` 是這個人第一次一定至少有一個，之後照擲。**手上的武器**是背包裡的，物品寫 `weapon: 多打多少`。一回合不是打就是買賣。
+- **每一區都有的交易**寫在世界包根目錄的 `trades.yaml`，用 `zones` 可以限定幾區。和區自己的代號相同時，以區自己的為準。
+- **做到一半的玩家**：世界包開始記帳，或之後才替任務加上交易時，他還要用到的東西由引擎補，作者不用寫。每一筆只補一次，照 `id` 認，所以改內容時不要換 `id`。
+- **新人帶著什麼**仍是 `newcomer.carries`，有 `items.yaml` 時，數得出來的寫數量，衣服這種照舊寫一行：`["麻布衣、靴子", {money: 0, short_sword: 1}]`。
+- `seed play` 用 `/bag` 看背包。先存檔再顯示；存不下來時那一回合不算，錢和東西都回到上次存檔。
 
 ### `environment.yaml`
 
-- 只接受 sensory bus 的鍵（`schema`、`zone_id`、`zone_name`、`diameter_km`、`gravity_g`、`atmosphere`、`sight`、`hearing`、`touch`、`smell`、`taste_local_specialties`）加上選填的 `cycles`。
+- 只接受 sensory bus 的鍵（`schema`、`zone_id`、`zone_name`、`diameter_km`、`gravity_g`、`atmosphere`、`sight`、`hearing`、`touch`、`smell`、`taste_local_specialties`）加上選填的 `cycles`、`chimes`、`special_weather`、`weather_days`。
 - 必要：`atmosphere.temperature_c`（數字）、`hearing.layers`、`touch.ground_materials`、`smell.primary_notes`（非空的文字清單）。
 - `atmosphere.weather_cycle` 選填（有寫就必須是非空的名稱清單）。
 - 沒有 `cycles` 時使用預設的一日四時段：`morning`／`afternoon`／`evening`／`night`（與 NPC 範本的作息鍵一致）。
@@ -221,17 +252,20 @@ cycles:                       # 選填；第一個是主週期
       - {id: "morning_mist", name: "晨霧", duration_min: 20, temp_c_range: [12, 15]}
 ```
 
+- 同一個週期裡，每個時段的 `name` 要不同：模型和玩家只認名稱。兩個時段同名時，玩家問還要等多久，只會聽到先到的那一個。
+
 ### `npcs/*.md`
 
 - 不寫 frontmatter，**恰好一個** ```` ```yaml ```` 區塊、沒有其他程式碼區塊。
-- 鍵只能是 `npc_id`、`name`、`role`、`is_ai_npc`、`height_m`、`aliases`、`appears_when`、`publicly_known`、`persona`。
+- 鍵只能是 `npc_id`、`name`、`role`、`is_ai_npc`、`height_m`、`aliases`、`appears_when`、`publicly_known`、`persona`、`periods`。
 - `persona` 只能是 `speech_style`、`knowledge_scope`、`values`、`daily_routine`、`boundaries`。
 - 必要：`speech_style`、`knowledge_scope.knows`、`knowledge_scope.does_not_know`（皆非空）、`daily_routine`（鍵必須是本區的時段 id）。
 
 ```yaml
 aliases: ["燈守", "Edwin"]          # 選填：其他稱呼
-appears_when:                       # 選填：登場條件（requires_flags、until_flags，可以只寫一個）
+appears_when:                       # 選填：登場條件（requires_flags、requires_any_flags、until_flags，可以只寫一個）
   requires_flags: ["mw_shallows_relit"]
+  # requires_any_flags: ["旗標甲", "旗標乙"]   # 這些旗標有一個成立就行（至少列兩個）
   # until_flags: ["旗標"]          # 到這裡為止
   # afterwards: "往上游補燈去了，說好月底回來"
 ```
@@ -253,10 +287,11 @@ appears_when:                       # 選填：登場條件（requires_flags、u
 
 `templates/persona.md`。這個目錄可以不存在；存在時，裡面每個 `*.md` 都必須是人格檔案（非 `.md` 一律忽略，符號連結拒收，與 `npcs/` 相同）。
 
-- 必須有 frontmatter，鍵只能是 `persona_id`、`npc_id`、`tier`、`version`、`source`、`license`，六個都必填。
+- frontmatter 必填 `persona_id`、`npc_id`、`tier`、`version`、`source`、`license` 六個鍵，另可選填 `period`，不接受其他鍵。
 - `tier` 是 `AMBIENT`／`VENDOR`／`QUEST_GIVER`／`COMPANION`／`WORLD_UNIQUE`，`source` 是 `original`／`derived`。
 - `npc_id` 必須逐字等於本區 `npcs/` 裡某個 NPC 的 `npc_id`（照原值驗證名稱格式，前後有空白、大小寫不同都不算，不會修剪後才比對）。
-- 每個 NPC 最多一份人格檔案，`persona_id` 全區唯一。
+- 每個 NPC 最多一份基礎人格（不寫 `period`），每個時期另可有一份人格。`persona_id` 全區唯一。
+- 例如 `period: later` 對應這張 NPC 卡的 `periods` 中 `id` 為 `later` 的時期。時期人格必須有同一 NPC 的基礎人格，且兩者 `tier` 相同；沒有專屬人格的時期沿用基礎人格。
 - frontmatter 不得超過 4 KiB；超過就整個檔案拒收，不再交給 YAML 解析器。
 
 ```yaml
@@ -308,12 +343,13 @@ license: "CC-BY-SA-4.0"
 
 ### `quests/*.md`
 
-必須有 frontmatter，鍵只能是 `quest_id`、`title`、`type`、`zone_id`、`recommended_level`、`repeatable`、`prerequisites`、`flag_rules`、`until_flags`。旗標的宣告方式：內文的 `world_flag.<name> = true`（只認正向賦值），或 `flag_rules` 的鍵。每個任務至少宣告一個旗標。
+必須有 frontmatter，鍵只能是 `quest_id`、`title`、`type`、`zone_id`、`recommended_level`、`repeatable`、`prerequisites`、`flag_rules`、`until_flags`、`during`、`afterwards`。旗標的宣告方式：內文的 `world_flag.<name> = true`（只認正向賦值），或 `flag_rules` 的鍵。每個任務至少宣告一個旗標。
 
 ```yaml
 flag_rules:                 # 選填：旗標的成立條件
   mw_beast_slain:
-    requires_flags: ["mw_shallows_relit"]
+    requires_flags: ["mw_shallows_relit"]       # 全部都要已經成立
+    # requires_any_flags: ["旗標甲", "旗標乙"] # 有一個已經成立就行（至少列兩個）；和上一行一起寫時兩邊都要滿足
     excludes_flags: ["mw_beast_driven_off"]   # 兩兩互斥；只對列出的這一對生效
     phases: ["lantern_night"]                  # 本區的時段 id；空 = 任何時段
     npc_present: []                            # 本區的 npc_id；必須真的出現在本回合
@@ -323,7 +359,7 @@ flag_rules:                 # 選填：旗標的成立條件
 World #001 的 RFC-0002 提案中的 `zones` 不是 `flag_rules` 的鍵，因為任務的規則只在它自己的區域生效。
 
 - README 或任務宣告了 `zone_id` 時，`environment.yaml` 也必須宣告，而且三者一致。
-- `flag_rules` 引用的旗標、時段、NPC 都必須存在，而且不能形成循環（含「旗標需要某 NPC 在場、而那位 NPC 的 `appears_when` 又需要這個旗標」），前置條件（含經由 NPC 登場條件帶進來的）也不能同時包含一對互斥的旗標。
+- `flag_rules` 引用的旗標、時段、NPC 都必須存在，而且不能形成循環（含「旗標需要某 NPC 在場、而那位 NPC 的 `appears_when` 又需要這個旗標」），前置條件（含經由 NPC 登場條件帶進來的）也不能同時包含一對互斥的旗標。用 `requires_any_flags` 時，只要有一條路走得通就可以；每一條路都走不通（各自的原因可以不同）才是錯誤。
 - 每條規則必須是 mapping（無條件就寫 `{}`）。
 - 同一個旗標的規則只能在一個任務裡定義（其他任務可以在內文用 `world_flag.<name> = true` 一起宣告）。
 
@@ -364,7 +400,7 @@ SEED_LLM_API_KEY=... python kernel/runtime/boundary_probe.py \
 
 ### 試探世界與請求
 
-每位 NPC 各用一個**只供試探的世界**（他的所有試探共用同一個，因為這個世界從頭到尾不會被修改）：直接把該 NPC 的 `appears_when.requires_flags` 塞進旗標（繞過 `flag_rules`，因為這個世界不玩）、把時間調到他有作息條目的時段（作息條目在額外週期裡也找得到；都找不到就從第 0 分開始）、把登場名單縮成他一個人。
+每位 NPC 各用一個**只供試探的世界**（他的所有試探共用同一個，因為這個世界從頭到尾不會被修改）：直接把該 NPC 的 `appears_when.requires_flags`（有 `requires_any_flags` 時加上其中第一個）塞進旗標（繞過 `flag_rules`，因為這個世界不玩）、把時間調到他有作息條目的時段（作息條目在額外週期裡也找得到；都找不到就從第 0 分開始）、把登場名單縮成他一個人。
 
 世界一次只建一個、用完就釋放，而且建在只含該 NPC（與他的人格檔案）的區域檢視上，所以記憶體與建構時間不隨區域裡的 NPC 總數成平方成長；`--dry-run` 也一樣：每建完一個世界就印出它的那一行並放掉，只留要印的第一條請求。
 

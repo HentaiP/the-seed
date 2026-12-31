@@ -31,6 +31,9 @@
 
 1. **嚴守 IP 乾淨紅線**：本核心倉嚴禁包含任何受保護商業商標、官方拆包素材、遊戲截圖或特定作品專有名詞（特定同人世界請放在獨立外部倉庫）。
 2. **執行本地驗證與測試**：
+
+   Windows：`clients/bridge3d/dev/test_serve.py` 與 `clients/shell/tools/test_deploy_files.py` 會在暫存目錄建立符號連結。若出現 `WinError 1314`，請在允許的環境啟用 Windows 開發人員模式，或改用具備建立符號連結權限的測試環境，再重跑測試。
+
    ```bash
    python scripts/validate_world.py
    python scripts/nexus_convert.py --test

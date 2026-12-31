@@ -48,7 +48,7 @@ def zone_id_of(zone: Zone) -> str | None:
 
 
 def zones_of_pack(pack_root, warnings: list[str] | None = None,
-                  unfinished: list[str] | None = None) -> tuple[dict[str, Zone], dict]:
+                  unfinished: list[str] | None = None, *, solo: Zone | None = None) -> tuple[dict[str, Zone], dict]:
     """(zones by zone id, the pack lock) of the whole world pack at `pack_root`. Every zone below the root is loaded and
     validated (PackZonesError when one does not match the Seed formats): a shared world needs all of them, so one
     invalid zone fails the load. A zone that states no zone id (`environment.yaml` or the README), two zones with one id, a
@@ -60,6 +60,8 @@ def zones_of_pack(pack_root, warnings: list[str] | None = None,
     `warnings` when it is given: each zone's own (`Zone.warnings`, after `zones/<zone_id>: `), then the pack's (a public
     name that holds another zone's NPC, and a name that gives away an NPC who may not appear yet: the strict audit fails
     for that one, a world that is played goes on).
+
+    Only for a solo save, a single unnamed zone may go by the empty key.
 
     A check of the prerequisites that passed its work budget before its end leaves open whether the pack is one the strict
     audit takes (which fails for it). It is said to whoever listens, in `unfinished`, else in `warnings`, and is theirs to
@@ -90,6 +92,8 @@ def zones_of_pack(pack_root, warnings: list[str] | None = None,
                                      f"{_below(manifest, pack.path)}: a shared world is one world pack (give the "
                                      "directory of one pack)")
             zid = zone_id_of(zone)
+            if zid is None and solo is not None and (zone.path == solo.path or zone_id_of(solo) is not None):
+                zid = ""
             if zid is None:
                 raise PackZonesError(f"zone {directory.name} states no zone_id (environment.yaml or README.md): a "
                                      "shared world needs one for every zone")
@@ -112,6 +116,9 @@ def zones_of_pack(pack_root, warnings: list[str] | None = None,
         if listener is not None:
             listener += [note for note in open_still if note not in listener]      # (a zone's own is a warning of it too)
         lock = {"files": dict(sorted((pack.reads or {}).items()))}
+    roster = frozenset(zones)
+    for zone in zones.values():
+        zone.pack_zone_ids = roster
     return zones, lock
 
 

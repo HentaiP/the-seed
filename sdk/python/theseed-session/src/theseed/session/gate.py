@@ -30,8 +30,40 @@ SCHEMA_LEAK_RE = re.compile(r"^\W*(?:(?:narration|dialogue|choices|set_flags|spe
 
 #: the free words of a plan that may not be passed on (`Session._told_plan`): the writer goes by what the player does
 OWN_INTENT, OWN_BEAT = "見玩家行動", "照玩家這回合的行動，寫出合理的發展。"
+#: ... and where somebody on stage is asked of what was before (`FROM_MEMORY`): the planner sees no memory, so what it wrote of that is
+#: a guess, and a writer that has the memory before it goes by the plan all the same
+_MEMORY_BEAT = ("玩家說到以前的事，由 from_memory 列出的人自己回想，當場開口回答：一定寫進 dialogue，line 只放他說出口的話，不夾動作與引號。"
+                "【NPC 記憶】和前文裡有的，就在台詞裡把那件事說出來（名字、東西、樣子、約好的時間地點），不能只說「記得」；兩處都沒有的，他就說不記得有這回事，"
+                "不順著承認，也不編出別的人、別的話或別的事來補。別人私下告訴他的事不說出去。")
+#: ... and of others he says neither yes nor no: no memory of another player's words is ever before the writer, so whatever it said
+#: of them would be made up, and a "nobody came" may be untrue
+MEMORY_BEAT = (_MEMORY_BEAT + "人物卡「知道」裡寫的人和事照卡片講，不算；玩家問到別人（有沒有別人來過、別人說過什麼、誰在找誰）時，上面「沒有的就說沒有」不適用：【NPC 記憶】不會列出別人的事，"
+               "所以沒看到不代表沒有。關於別人，台詞裡只能有一句像「別人的事我不講」的話，換成他的口氣，說完就停；"
+               "「這幾天沒有人來」「有人來過」「有個人問過路」都不能說，旁白也不能寫。")
+#: ... and where a flag the plan proposed was not established after all (`Session._told_plan`), refused by the rules or by a second look
+#: (`flagcheck`): the planner wrote it done. What is told instead begins so, and says of which thing it is that it is not
+UNDONE_BEAT = "照玩家這回合寫的行動，寫他做了什麼、當場有什麼反應。"
 
-PROGRESS_VALUES = ["推進劇情", "揭露資訊", "引入阻礙或代價", "日常互動"]
+
+def undone_beat(what: str = "他想做成的那件事") -> str:
+    return (f"{UNDONE_BEAT}{what}這一回合還沒有完成：玩家正在做這件事的話，就停在還沒做成的地方，讓他看得出做到哪裡、還差什麼，"
+            "不要寫成已經做到；玩家做的是別的事，就不要提起它。")
+
+
+def engine_beat(beat) -> bool:
+    """Whether a plan's beat is one of the engine's own, which says nothing of what happened (a save may hold the shorter
+    `_MEMORY_BEAT` of an engine before this one)."""
+    return isinstance(beat, str) and (beat == OWN_BEAT or beat.startswith((_MEMORY_BEAT, UNDONE_BEAT)))
+
+
+def is_undone_beat(beat) -> bool:
+    return isinstance(beat, str) and beat.removeprefix(MEMORY_BEAT).removeprefix(_MEMORY_BEAT).startswith(UNDONE_BEAT)
+
+
+#: the field of a plan that names whom the player's line asks to remember, only where NPCs keep memory (`plan_schema`)
+FROM_MEMORY = "from_memory"
+
+PROGRESS_VALUES = ["推進劇情", "揭露資訊", "引入阻礙或代價", EVERYDAY := "日常互動"]
 
 
 def _names_array(names: list[str], cap: int) -> dict:
@@ -40,9 +72,10 @@ def _names_array(names: list[str], cap: int) -> dict:
     return {"type": "array", "maxItems": cap, "items": {"type": "string", "enum": names}}
 
 
-def turn_schema(world: World, cast_names: list[str], with_flags: bool = False) -> dict:
+def turn_schema(world: World, cast_names: list[str], with_flags: bool = False, trades: list[str] | None = None) -> dict:
     """Writer schema. Every field is always present (empty lists when nothing applies).
-    `cast_names` = who may be in the scene (validated plan cast, or eligible NPCs with --no-plan)."""
+    `cast_names` = who may be in the scene (validated plan cast, or eligible NPCs with --no-plan). `trades` = the ids of the trades it may
+    say the turn made, where it is told of any (None: it is not, and there is no such field)."""
     speaker = {"type": "string", "enum": cast_names} if cast_names else {"type": "string"}
     props: dict = {
         "narration": {"type": "string"},
@@ -54,13 +87,20 @@ def turn_schema(world: World, cast_names: list[str], with_flags: bool = False) -
     }
     if with_flags:
         props["set_flags"] = _names_array(sorted(world.settable_flags()), 1)
+        if trades is not None:
+            props["trade"] = _names_array(trades, 1)
     return {"type": "object", "additionalProperties": False, "required": list(props), "properties": props}
 
 
-def plan_schema(world: World) -> dict:
-    props: dict = {"player_intent": {"type": "string"}, "beat": {"type": "string"},
+def plan_schema(world: World, remembers: bool = False, trades: list[str] | None = None) -> dict:
+    """The planner's schema; with `remembers`, of a session that keeps memory, FROM_MEMORY is a field of it, and with `trades` (the ids of
+    those that can be made) which of them the turn makes."""
+    names = [n.name for n in speakable(world)]
+    # (whether anything changes hands is said before what happens is written: a plan that wrote first told of a sale and named none)
+    props: dict = {"player_intent": {"type": "string"}, **({FROM_MEMORY: _names_array(names, world.max_cast)} if remembers else {}),
+                   **({} if trades is None else {"trade": _names_array(trades, 1)}), "beat": {"type": "string"},
                    "progress": {"type": "string", "enum": PROGRESS_VALUES},
-                   "on_stage": _names_array([n.name for n in speakable(world)], world.max_cast),
+                   "on_stage": _names_array(names, world.max_cast),
                    "set_flags": _names_array(sorted(world.settable_flags()), 1)}
     return {"type": "object", "additionalProperties": False, "required": list(props), "properties": props}
 
@@ -99,11 +139,12 @@ def clean_choices(choices: list) -> list[str]:
 
 def shape_schema(schema: dict) -> dict:
     """Local shape check: same as `schema` but `set_flags` items are plain strings, so an ineligible
-    flag proposal is judged by the gatekeeper (which discards the turn) rather than as a format error, and `choices` may
+    flag proposal is judged by the gatekeeper (which discards the turn) rather than as a format error (a `trade` likewise), and `choices` may
     hold too few, which is judged with the unusable ones (`quality`) and never voids a good narration."""
     props = dict(schema.get("properties", {}))
-    if "set_flags" in props:
-        props["set_flags"] = {"type": "array", "maxItems": 1, "items": {"type": "string"}}
+    for key in ("set_flags", "trade"):
+        if key in props:
+            props[key] = {"type": "array", "maxItems": 1, "items": {"type": "string"}}
     if "choices" in props:
         props["choices"] = {**props["choices"], "minItems": 0}
     return {**schema, "properties": props}
@@ -171,6 +212,21 @@ def valid_turn(obj, schema: dict, min_choices: int = 2) -> bool:
 def valid_plan(obj, schema: dict) -> bool:
     return (matches_schema(obj, schema) and _text(obj["player_intent"]) and _text(obj["beat"])
             and len(set(obj.get("on_stage", []))) == len(obj.get("on_stage", [])))
+
+
+def mended_plan(plan: dict, line: str, schema: dict) -> dict:
+    """A planner's reply with what it left out, or left empty, put in where nobody can doubt what belongs there, so that no turn is void for it: what the player
+    means to do is what they wrote (`line`), progress is the everyday kind, and nobody on stage and no trade are none. What is there and wrong is wrong
+    as ever, for it may hold what the gatekeeper is to see. What happens (`beat`), and whether a flag is proposed (`set_flags`), is the planner's alone to say."""
+    fill = {"player_intent": line, "progress": EVERYDAY, "on_stage": [], "trade": []}
+    return {**plan, **{key: value for key, value in fill.items() if key in schema["properties"] and (plan.get(key) is None or plan[key] == [] or isinstance(plan[key], str) and not _text(plan[key]))}}
+
+
+def shape_ask(plan, fault: str, schema: dict) -> str:
+    """What is out of shape in a planner's reply, for the one that has to write it again: by the names of the schema, and nothing of what it wrote."""
+    if fault == "missing":
+        return "少了 " + "、".join(key for key in schema["required"] if key not in plan) + "。"
+    return "多了 schema 沒有的欄位。" if fault == "unknown" else f"{fault} 是空的，或不合 schema。" if fault in schema["properties"] else ""
 
 
 def shape_fault(obj, schema: dict) -> str:
@@ -243,8 +299,16 @@ def body_of(text: str) -> str:
 BODY_CHARS = "body_chars"
 #: ... and that says who had a line in it, of the NPCs who may leave for good (`engine.Session._there`): id -> name
 THERE = "there"
+#: ... and that says that it is a round of a fight the engine told (`engine.Session._sent`): True, or not there
+ROUND = "round"
 #: ... of how many at most, and how long a name
 THERE_MOST, THERE_CHARS = 64, 200
+
+
+def without_rounds(history: list[dict]) -> list[dict]:
+    """A history without the rounds of a fight that the engine told (ROUND), each with the player's line."""
+    rounds = {i for i, m in enumerate(history) if m.get(ROUND)}
+    return [m for i, m in enumerate(history) if i not in rounds and i + 1 not in rounds] if rounds else history
 
 
 def message_body(message: dict) -> str:
@@ -257,6 +321,23 @@ def message_body(message: dict) -> str:
         return text[:count]
     return body_of(text)
 
+
+def scene_text(message: dict) -> str:
+    """Player actions and narration only. Without a recorded boundary even a multiline offer is not evidence."""
+    if message["role"] == "user":
+        return message["content"]
+    if BODY_CHARS in message:
+        return message_body(message)
+    return message["content"].partition("\n\n" + CHOICES_HEAD)[0]
+
+def reply_body(reply: str, history: list[dict]) -> str:
+    """Recover the narration from a saved reply suffix, even when a choice contains a blank line."""
+    if not reply:
+        return ""
+    for message in reversed(history):
+        if message["role"] == "assistant" and message["content"].endswith(reply):
+            return scene_text(message)[-len(reply):]
+    return scene_text({"role": "assistant", "content": reply})
 
 def _folded(text: str) -> tuple[str, list[int]]:
     """`text` as a reader sees it, its letters in their plain form (NFKC: `ＭＡＧＩＣ`, `ⓜagic`), and for each character what

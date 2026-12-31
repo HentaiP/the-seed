@@ -629,7 +629,7 @@ class FailedWriteTests(PlayCase):
             self.service.withheld[a.player_id] = [turn.rec["commit_mark"]]
             self.service.earlier[a.player_id] = [{"zone": "zone-a", "created_at": self.clock[0], "planner_added": 2}]
             self.service._write_turns(a.player_id)
-        self.assertEqual(set(self.on_disk(f"turns/{a.player_id}.json")), {"seq", "turns", "withheld", "earlier"})
+        self.assertEqual(set(self.on_disk(f"turns/{a.player_id}.json")), {"player_id", "seq", "turns", "withheld", "earlier"})
 
     def test_a_deletion_that_cannot_be_written_deleted_nothing_that_the_disk_still_holds(self):
         def failed(found):

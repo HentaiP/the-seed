@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import email.parser
 import email.policy
+import email.utils
 import http.server
 import io
 import json
@@ -34,7 +35,7 @@ from theseed.llm import (MAX_HEADER_BYTES, MAX_HEADERS, MAX_RESPONSE_BYTES, RESE
                          OpenAITranscription, TextBackedDecision, TypedQuestionsHTTP, bind_session, check_headers,
                          check_user_agent,
                          encode_multipart, error_category, new_session_id, parse_header_options, resolve_api_key,
-                         silent_wav)
+                         silent_wav, told_of_refusals, too_many)
 
 KEY = "seed-test-key-7f3a9c"
 UUID4 = re.compile(r"\A[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\Z")
@@ -422,6 +423,33 @@ class NetworkRuleTests(unittest.TestCase):
         with self.assertRaises(UnusableResponse):
             Endpoint(stub.base + "/v1").post("small", b"", "text/plain", limit=2000)
         self.assertEqual(Endpoint(stub.base + "/v1").post("small", b"", "text/plain", limit=2001)[0], b"x" * 2001)
+
+    def test_a_refusal_for_being_too_many_says_how_long_to_wait_as_a_number(self):
+        soon = email.utils.formatdate(time.time() + 90, usegmt=True)
+        for status, said, seconds in ((429, "49", 49), (503, " 7 ", 7), (429, "0", 0), (429, "999999999", 86_400), (429, soon, 90),
+                                      (429, time.asctime(time.gmtime(time.time() + 90)), 90),
+                                      (429, "Sat, 01 Jan 2000 00:00:00 GMT", 0), (429, None, None), (429, f"soon {KEY}", None), (429, "-5", None),
+                                      (429, "1.5", None), (429, "٤٩", None), (500, "49", None)):
+            with self.subTest(status=status, said=said):
+                stub = Stub(self, {"/v1/embeddings": lambda _h, a=(status, said): (a[0], {} if a[1] is None else {"Retry-After": a[1].encode().decode("latin-1")}, b"later")})
+                with self.assertRaises(urllib.error.HTTPError) as caught:
+                    OpenAIEmbedding(stub.base + "/v1", "m").embed(["x"])
+                self.assertEqual(caught.exception.code, status)
+                self.assertEqual(caught.exception.retry_after if seconds is None else round(caught.exception.retry_after, -1 if seconds == 90 else 0), seconds)
+                self.assertNotIn(KEY, repr(vars(caught.exception)))
+
+    def test_whoever_listens_hears_of_every_refusal_though_its_adapter_raises_nothing(self):
+        stub = Stub(self, {f"/v1/{path}": lambda _h, a=answer: a for path, answer in (
+            ("decide", (429, {"Retry-After": "9"}, b"")), ("chat/completions", (503, {"Retry-After": "4"}, b"")), ("embeddings", (503, {}, b"")))})
+        heard = []
+        with told_of_refusals(heard.append):
+            for decision in (DecisionHTTP(stub.base + "/v1"), TextBackedDecision(OpenAICompatible(stub.base + "/v1", "m"))):
+                self.assertEqual(decision.evaluate({}, QUESTIONS)["status"], "error")
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                OpenAIEmbedding(stub.base + "/v1", "m").embed(["x"])
+        self.assertEqual((heard, too_many(caught.exception)), ([9, 4], False))
+        DecisionHTTP(stub.base + "/v1").evaluate({}, QUESTIONS)
+        self.assertEqual(heard, [9, 4])
 
     def test_an_error_status_says_its_status_and_nothing_the_server_sent(self):
         def leaky(handler):
@@ -898,6 +926,14 @@ def typed_answers(**changes) -> dict:
 
 class TypedQuestionsTests(unittest.TestCase):
     """The typed-questions decision service: what goes out, and every rule its reply is read by."""
+
+    def test_mixed_state_keys_are_reported_before_sending(self):
+        model = TypedQuestionsHTTP("http://127.0.0.1:31011/typed", "judge-7")
+        with mock.patch.object(Endpoint, "post_json") as send:
+            result = model.evaluate({1: "北岸", "current": 1}, {"m1": TYPED["m1"]})
+        send.assert_not_called()
+        self.assertEqual((result["status"], result["answers"]), ("error", {}))
+        self.assertIn("keys", result["error"])
 
     def evaluate(self, reply, state=None, questions=TYPED):
         """`questions` asked of a stub that answers `reply` (one stub per test, its reply replaced each time)."""

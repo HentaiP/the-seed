@@ -8,6 +8,7 @@ fails without taking the turn with it.
 
 from __future__ import annotations
 
+import copy
 import json
 import shutil
 import sys
@@ -29,8 +30,9 @@ from theseed.pack import load_zone  # noqa: E402
 from theseed.session import Session  # noqa: E402
 from theseed.session.save import SaveGame  # noqa: E402
 from theseed.session.memory import (IMPORTANCE_FLAG, IMPORTANCE_NARRATED_SPOKE, IMPORTANCE_SAID,  # noqa: E402
-                                    IMPORTANCE_SILENT, IMPORTANCE_SPOKE, IMPORTANCE_TOLD, IMPORTANCE_TOLD_NAMED)
-from theseed.session.prompts import npc_roster  # noqa: E402
+                                    IMPORTANCE_SILENT, IMPORTANCE_SPOKE, IMPORTANCE_TOLD, IMPORTANCE_TOLD_NAMED, turn_events)
+from theseed.session.gate import FROM_MEMORY, MEMORY_BEAT, OWN_BEAT, plan_schema  # noqa: E402
+from theseed.session.prompts import PLANNER_MEMORY_RULE, npc_roster  # noqa: E402
 from theseed.world import World  # noqa: E402
 from save_files import another, put_save, read_save  # noqa: E402
 
@@ -72,6 +74,20 @@ def begun(s: Session) -> Session:
 
 
 class RecordingTests(unittest.TestCase):
+    def test_only_the_named_npc_gives_the_players_words_extra_weight(self):
+        cast = {FERRY, WARDEN}
+        names = {FERRY: ("Ann", ["小安"]), WARDEN: ("Annual", [])}
+        world = World(copy.deepcopy(ZONE))
+        for npc in world.npcs:
+            if npc.id in cast:
+                npc.name, npc.aliases = names[npc.id]
+        for line, named in (("Annual，你好", WARDEN), ("我問Ann", FERRY), ("我問小安", FERRY)):
+            with self.subTest(line):
+                events = turn_events(world, turn=1, minute=0, cast=cast, records=cast.__contains__, player_input=line,
+                                     plan=None, scene={}, flags=[], recalled={})
+                self.assertEqual({e.npc_id: e.importance for e in events if e.origin == "told"},
+                                 {i: IMPORTANCE_TOLD_NAMED if i == named else IMPORTANCE_TOLD for i in cast})
+
     def test_what_a_turn_records_and_how_important_it_is(self):
         store = InMemoryStore()
         s, _ = session(RELIGHT + MEET, memory=store)
@@ -352,6 +368,77 @@ class WhatTheModelsSeeTests(unittest.TestCase):
         self.assertEqual(second_plan["name"], "turn_plan")
         for message in second_plan["messages"]:
             self.assertNotIn("燈芯還在，油沒了", message["content"])          # the writer's prose never reaches it
+
+
+class AskedToRememberTests(unittest.TestCase):
+    """The planner sees no memory: whom the player asks to remember it says (`from_memory`), and of what it makes of that itself
+    nothing goes on, for the writer goes by the plan though the memory in its own request says otherwise."""
+
+    GUESS = "小芮說她從來沒聽玩家提過這個名字"
+    TELL, ASKED = "小芮，我在找我妹妹小棠。", "小芮，妳還記得我在找誰嗎？"
+
+    def played(self, asked, *, on_stage=("小芮",), flags=(), after=()):
+        """A turn in which the player told her something and one that asks for it, whose plan has `asked` as from_memory (None:
+        no such field)."""
+        second = plan(self.GUESS, list(on_stage), flags)
+        if asked is not None:
+            second["reply"][FROM_MEMORY] = asked
+        store = InMemoryStore(policy=TierPolicy({FERRY: "COMPANION", WARDEN: "COMPANION"}))
+        script = RELIGHT + [plan("小芮聽玩家說話", ["小芮"]), scene("小芮把篙放下。", ["小芮"], [("小芮", "我記著了。")]), second,
+                            scene("小芮看著水面，想了一會兒。", ["小芮"], [("小芮", "你妹妹，小棠。")]), *after]
+        s, model = session(script, memory=store)
+        for line in ("我帶燈油去淺灘把燈點亮。", self.TELL, self.ASKED):
+            self.assertTrue(s.act(line).committed)
+        return s, model, store
+
+    def test_what_the_planner_makes_of_a_memory_reaches_nobody_then_or_later(self):
+        s, model, store = self.played(["小芮"], after=ASK)
+        writer = model.calls[5]["messages"][-1]["content"]
+        self.assertIn(MEMORY_BEAT, writer)
+        self.assertIn("玩家說：「" + self.TELL, writer[writer.index(SEC_MEMORY):])              # and she has it there to say
+        self.assertEqual((s.last_plan["beat"], s.last_plan[FROM_MEMORY], s.last_plan["on_stage"]), (MEMORY_BEAT, ["小芮"], ["小芮"]))
+        self.assertTrue(s.act("我謝過小芮。").committed)
+        self.assertNotIn(self.GUESS, json.dumps([call["messages"] for call in model.calls], ensure_ascii=False))
+        kept = [e for e in store.events(FERRY) if e.turn == 3]
+        self.assertFalse([e.text for e in kept if self.GUESS in e.text or MEMORY_BEAT[:12] in e.text])
+        self.assertIn("小芮看著水面，想了一會兒。", [e.text for e in kept if e.origin == "narrated"])      # what was told, as without a plan
+        self.assertNotIn(MEMORY_BEAT[:12], s._recall_query("x", False).text)
+
+    def test_a_turn_that_asks_nobody_goes_by_the_plan_as_ever(self):
+        for asked in ([], None):
+            with self.subTest(asked):
+                s, model, _ = self.played(asked)
+                self.assertIn(self.GUESS, model.calls[5]["messages"][-1]["content"])
+                self.assertEqual((s.last_plan["beat"], s.last_plan[FROM_MEMORY]), (self.GUESS, []))
+
+    def test_the_field_never_costs_a_turn_and_puts_nobody_on_stage(self):
+        """Whatever is in it, the plan is made once: who is not on stage, whom nobody knows, and what is no list are passed over."""
+        for asked, kept in ((["艾德溫"], []), (["沒有這個人", "小芮"], ["小芮"]), ("小芮", ["小芮"]), ([["小芮"]], ["小芮"]), (["Rui"], ["小芮"]),
+                            (["沒有這個人"], []), (7, []), ({"小芮": 1}, []), ([None], [])):
+            with self.subTest(asked):
+                s, model, _ = self.played(asked)
+                self.assertEqual(len(model.calls), 6)
+                self.assertEqual((s.last_plan[FROM_MEMORY], s.last_plan["on_stage"]), (kept, ["小芮"]))
+                self.assertEqual(MEMORY_BEAT in model.calls[5]["messages"][-1]["content"], bool(kept))
+                self.assertNotIn("沒有這個人", model.calls[5]["messages"][-1]["content"])
+
+    def test_the_planner_is_asked_only_where_npcs_keep_memory(self):
+        world = World(ZONE, seed=7, start_minute=25)
+        self.assertNotIn(FROM_MEMORY, plan_schema(world)["properties"])
+        for memory, told in ((None, False), (InMemoryStore(policy=TierPolicy({FERRY: "AMBIENT"})), False), (InMemoryStore(), True)):
+            with self.subTest(told):
+                s, model = session(RELIGHT, memory=memory)
+                previewed = s.preview("點燈。")["planner"]
+                self.assertTrue(s.act("點燈。").committed)
+                for request in (previewed, model.calls[0]):
+                    self.assertEqual(PLANNER_MEMORY_RULE in request["messages"][0]["content"], told)
+                    self.assertEqual(FROM_MEMORY in request["schema"]["properties"], told)
+                self.assertEqual(FROM_MEMORY in s.last_plan, told)
+
+    def test_the_words_for_it_are_not_those_for_a_quest_that_is_held_back(self):
+        self.assertNotEqual(MEMORY_BEAT, OWN_BEAT)
+        for held in ("沒聽過", "小芮"):                                                    # it says nothing of anybody itself
+            self.assertNotIn(held, MEMORY_BEAT)
 
 
 class EndOfDayTests(unittest.TestCase):

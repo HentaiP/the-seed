@@ -241,7 +241,7 @@ flag_rules:
   3. 寫 `index.json`，這一步是提交。
   4. 把 `world.json` 換成佔位檔：`{"schema": "the-seed/save/v2", "index": "index.json", "note": …}`。換不掉就留到下一次寫入再換；內容和備份不同的 `world.json` 不動。
 
-  每一份 v2 存檔都有這個佔位檔，不只遷移來的：沒有 `world.json` 時（全新的 v2 存檔，或較早的試行版寫的），寫完 `index.json` 就補上。0.1.0 只認 `world.json`：找不到會當成新遊戲，把同一個目錄裡的 NPC 記憶退回第 0 回合；看到不是 v1 的 `world.json` 則拒絕開啟（結束碼 2），什麼都不改。
+  每一份 v2 存檔都應補上這個佔位檔，不只遷移來的：沒有 `world.json` 時（全新的 v2 存檔，或較早的試行版寫的），寫完 `index.json` 就補上。若在第 3、4 步之間中斷，不要直接用 0.1.0 開啟：它可能仍讀到舊 v1 或找不到檔案。先以新版恢復並成功寫入，確認佔位檔已就緒。0.1.0 只認 `world.json`：找不到會當成新遊戲，把同一個目錄裡的 NPC 記憶退回第 0 回合；看到不是 v1 的 `world.json` 則拒絕開啟（結束碼 2），什麼都不改。
 
   **`index.json` 存在時一律讀它**，`world.json` 是什麼都不看；不存在時才讀 `world.json`，讀到的是佔位檔就拒絕，說 `index.json` 不見了，不當成新遊戲。所以在第 3 步之前中斷，下次仍讀 v1（`world.v1.json` 下次重寫）；第 3 步之後中斷，讀 v2。舊版 SDK 讀不懂 v2。
 - **單區世界**：不使用 `shared_flags` 的世界包，存成 v2 後行為與 v1 相同。
@@ -275,7 +275,7 @@ flag_rules:
 | 在 `zone-a` 成立 `relic_found` 後換到 `zone-b` | `zone-b` 的任務條件成立 |
 | 未成立 `relic_found` 就進 `zone-b` | 任務條件不成立，引擎拒絕成立依賴它的旗標 |
 | `zone-b` 的 NPC `appears_when` 需要 `zone-a/relic_found` | 成立前不登場，成立後可登場 |
-| `zone-b` 嘗試成立 `zone-a/relic_found` | 引擎拒絕，回報「只有 owner 區可以寫入」 |
+| `zone-b` 嘗試成立 `zone-a/relic_found` | 引擎拒絕；宿主用 `World.check_flags_detail` 可查 `owner_only`，玩家附註只見「未宣告」，與不存在的旗標相同 |
 | `zone-b` 的 `flag_b` 宣告 `excludes_flags: ["zone-a/relic_found"]`，先成立 `flag_b` 再到 `zone-a` 成立 `relic_found` | `zone-a` 拒絕 `relic_found`；反過來的順序，`zone-b` 拒絕 `flag_b` |
 | `zone-b` 引用 `zone-a` 沒有列在 `shared_flags` 的旗標（含 `appears_when`） | `seed audit --strict` 失敗並指出旗標名稱 |
 | 引用不存在的區域 `zone-x/relic_found` | `seed audit --strict` 失敗並指出區域 |
@@ -304,7 +304,7 @@ flag_rules:
 | 存檔裡 `zone-a/relic_found` 與 `zone-b` 的 `flag_b`（都是 `player`）都已成立，新版讓 `flag_b` 排斥 `zone-a/relic_found`；不先恢復，直接匯入多人世界 | 拒絕匯入並指出那一對，不寫任何多人存檔 |
 | 讀取既有的 v1 存檔 | 正常恢復，第一次寫回後變成 `index.json` 加區域檔，`world.v1.json` 保留；記憶不搬動、不遺失 |
 | 從 v1 遷移時，寫完 `index.json`、換掉 `world.json` 之前中斷；另一次在寫 `index.json` 之前中斷 | 前者下次讀 `index.json`，`world.json` 被忽略；後者下次仍讀 v1 |
-| 用 0.1.0 開啟 v2 存檔（遷移來的或全新的） | 拒絕，結束碼 2；存檔與 `memory/` 一個位元組都沒變 |
+| 用 0.1.0 開啟佔位檔已就緒的 v2 存檔（遷移來的或全新的） | 拒絕，結束碼 2；存檔與 `memory/` 一個位元組都沒變 |
 | 兩個都沒有 `zone_id` 的區域（世界包沒有共用旗標）用同一份存檔 | 第二個區域的恢復與寫入被拒絕，指出存檔裡沒有 `zone_id` 的區域是另一個 |
 | 兩個遊玩工作階段同時恢復同一份存檔 | 第二個被拒絕，回報存檔正在使用中；第一個的寫入不受影響 |
 | 寫入中途失敗（區域檔已寫、索引未替換） | 存檔停在上一次提交；共用旗標清單與區域快照一致；比存檔新的記憶被丟棄 |

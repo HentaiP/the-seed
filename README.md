@@ -180,7 +180,10 @@ the-seed/
 │   ├── 0003-shared-world.md                  # 多人共用世界
 │   ├── 0004-play-api.md                      # 玩家 API（seed-server /play）
 │   ├── 0005-until-flags.md                   # 到某個旗標成立為止（until_flags）
-│   └── 0006-public-npcs.md                   # 作者標記「眾所周知」的 NPC
+│   ├── 0006-public-npcs.md                   # 作者標記「眾所周知」的 NPC
+│   ├── 0007-world-events.md                  # 世界自己發生的事：作息、時期、報時、天氣、事件
+│   ├── 0008-world-clock.md                   # 世界時鐘的步調，和同一區很多人
+│   └── 0009-any-of-flags.md                  # 好幾個旗標有一個成立就行（requires_any_flags）
 │
 ├── scripts/                                  # 零依賴驗證、轉換與榮譽自動化腳本
 │   ├── validate_world.py                     # 核心完整度與世界包校驗器

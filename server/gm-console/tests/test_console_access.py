@@ -40,13 +40,14 @@ CASES = {
     "usage": ("/api/usage", None), "records": ("/api/records", None), "record": ("/api/records/reports/" + "0" * 20, None),
     "audit": ("/api/audit", None), "action": ("/api/actions/{op}", None),
     "show_discord": ("/api/players/{pid}/discord", {}),
-    "show_content": ("/api/players/{pid}/content", {"reason": "玩家回報敘事有問題"}),
+    "show_content": ("/api/players/{pid}/content", {"reason": "玩家回報敘事有問題", "character": "{character}"}),
     "move": ("/api/players/{pid}/move", {"op": "{op}", "zone": "zone-b", "character": "{character}"}),
     "revoke_sessions": ("/api/players/{pid}/revoke-sessions", {"op": "{op}"}),
     "reset": ("/api/players/{pid}/reset", {"op": "{op}", "character": "{character}", "confirm": "阿石", "reason": "玩家要求"}),
     "delete_actions": ("/api/players/{pid}/delete-actions", {"op": "{op}", "character": "{character}", "confirm": "阿石",
                                                              "reason": "玩家要求"}),
     "pause": ("/api/world/pause", {"op": "{op}"}), "resume": ("/api/world/resume", {"op": "{op}"}),
+    "stop_event": ("/api/world/stop-event", {"op": "{op}", "event": "0" * 32}),
     "cancel": ("/api/actions/{op}/cancel", {}), "notice": ("/api/world/notice", {"op": "{op}", "text": "今晚十點維護"}),
     **{name: ("/" if name == "index.html" else f"/{name}", None) for name in FILES},
 }
@@ -144,6 +145,10 @@ class AccessTests(ConsoleCase):
 
     def test_the_console_requires_a_whole_header_block(self):
         head = "GET /api/status HTTP/1.1\r\n" + "".join(f"{k}: {v}\r\n" for k, v in self.good_headers().items())
+        for data in (head.replace("\r\n", "\n", 1) + "\r\n", head.replace("GET ", "GET\r") + "\r\n",
+                     head + "X: a\rb\r\n\r\n", head + "X: a\n\r\n", head + "\n", head.replace("\r\n", "\n") + "\n"):
+            with self.subTest(data):
+                self.assertTrue(self.wire(data)[0].startswith(b"HTTP/1.1 403 "))
         for line in ("Not a header", "X: a\r\n folded", "X: a\u0001b", ("X: " + "x" * 33000 + "\r\n") * 2):
             with self.subTest(line[:15]):
                 answer, body = self.wire(head + line + "\r\n\r\n")

@@ -868,7 +868,6 @@ def release_avatar(ledger: Ledger, avatar_id: str, *, deployment_id: str | None 
     if packet_id is not None and (not isinstance(packet_id, str) or not packet_id or len(packet_id) > 64):
         raise NexusError("packet_id must be the packet_id of the packet the export printed")
     with ledger.transaction(create=False):
-        ledger.prune(moment)
         pending = _pending(ledger, avatar_id)
         mine = [r for r in pending if r["deployment_id"] == deployment]
         if packet_id is not None:
@@ -895,6 +894,7 @@ def release_avatar(ledger: Ledger, avatar_id: str, *, deployment_id: str | None 
             entry = {"event": "home_released", "released_at": utc_text(moment), "avatar_id": avatar_id,
                      **{k: record[k] for k in ("snapshot_id", "sealed_at", "deployment_id", "key_id",
                                                    "exported_packet_id", "target_world", "expires_at")}}
+        ledger.prune(moment)
         ledger.record(entry)
     return {**entry, "packet_still_valid": packet_still_valid(entry, moment)}
 

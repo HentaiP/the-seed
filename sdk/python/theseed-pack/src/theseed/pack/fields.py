@@ -38,6 +38,10 @@ def _strs(v) -> bool:
     return isinstance(v, list) and all(isinstance(x, str) and has_visible_text(x) for x in v)
 
 
+def _each_once(v) -> bool:
+    return _strs(v) and len(set(v)) == len(v)
+
+
 def _strs_nonempty(v) -> bool:
     return _strs(v) and bool(v)
 
@@ -57,6 +61,7 @@ MANIFEST_SPEC = {
     "schema": _txt, "world_id": _txt, "display_name": _txt, "version": _txt, "license_content": _txt,
     "license_code": _txt, "non_commercial": _is_bool,
     "shared_flags": lambda v: True,   # validated separately (flag name -> {owner: zone_id})
+    "newcomer": lambda v: True,       # validated separately ({carries: [lines]}, or what is counted: `trades.py`)
     "topology": {"type": _enum("vertical_tower", "open_continent", "archipelago", "orbital_ring"),
                  "total_zones": lambda v: _is_int(v, 1), "scale_unit": _txt},
     "ruleset": {"combat_model": _txt, "magic_system": _enum(*MAGIC_SYSTEMS), "permadeath_mode": _txt,
@@ -70,6 +75,8 @@ ZONE_README_SPEC = {
     "recommended_level": lambda v: isinstance(v, list) and len(v) == 2 and all(_is_int(x) for x in v) and v[0] <= v[1],
     "climate": _txt, "safe_zone_radius_m": _is_num, "anti_crystal_boss_room": _is_bool, "status": _txt,
     "maintainers": _strs,
+    "opening_quests": lambda v: _each_once(v),   # quest ids: what somebody new is shown first, in this order
+    "near": lambda v: _each_once(v),             # zone ids: the zones one step away
 }
 ENV_SPEC = {
     "schema": _txt, "zone_id": _txt, "zone_name": _txt, "diameter_km": _is_num, "gravity_g": _is_num,
@@ -82,30 +89,39 @@ ENV_SPEC = {
     "smell": {"primary_notes": _strs_nonempty, "secondary_notes": _strs},
     "taste_local_specialties": _strs,
     "cycles": lambda v: True,   # validated separately
+    "chimes": lambda v: True,   # validated separately, once the places are known (`living.parse_chimes`)
+    "special_weather": lambda v: True, "weather_days": lambda v: True,   # validated separately (`living.parse_weather`)
 }
 ENV_REQUIRED = [("atmosphere", "temperature_c"), ("hearing", "layers"), ("touch", "ground_materials"), ("smell", "primary_notes")]
 NPC_SPEC = {"npc_id": _name, "name": _txt, "role": _txt,
             "is_ai_npc": _is_bool, "publicly_known": _is_bool, "height_m": _is_num, "aliases": _strs,
-            "appears_when": lambda v: True, "persona": lambda v: True}   # last two validated separately
+            "appears_when": lambda v: True, "persona": lambda v: True, "periods": lambda v: True}   # last three validated separately
 PERSONA_TIERS = ("AMBIENT", "VENDOR", "QUEST_GIVER", "COMPANION", "WORLD_UNIQUE")
 PERSONA_SOURCES = ("original", "derived")
 PERSONA_FM_SPEC = {"persona_id": _txt, "npc_id": _name, "tier": _enum(*PERSONA_TIERS), "version": _txt,
                    "source": _enum(*PERSONA_SOURCES), "license": _txt}
+PERSONA_FM_OPTIONAL = {"period": _name}
 PERSONA_SPEC = {"speech_style": _txt, "knowledge_scope": lambda v: True, "values": _strs,
                 "daily_routine": lambda v: True, "boundaries": _strs}
 QUEST_SPEC = {"quest_id": _txt, "title": _txt, "type": _enum("main_story", "side_story", "dynamic_ecology", "hidden_chain"),
               "zone_id": _txt, "recommended_level": _is_int, "repeatable": _is_bool, "prerequisites": _strs,
-              "until_flags": lambda v: _flag_ref_list(v),
+              "until_flags": lambda v: _flag_ref_list(v), "during": lambda v: _during(v),
+              "afterwards": lambda v: True,   # validated separately
               "flag_rules": lambda v: True}
 #: `scope` (optional, RFC-0003): "player" (the default, a flag of the player who established it) or "world" (the
 #: world layer: every player of a shared world sees it). A shared flag (RFC-0002) takes the scope its owner zone's rule
 #: says, "player" by default: scope and sharing are two dimensions (RFC-0002 §2.2).
-RULE_KEYS = {"requires_flags", "excludes_flags", "phases", "npc_present", "trigger", "scope"}
+RULE_KEYS = {"requires_flags", "requires_any_flags", "excludes_flags", "phases", "npc_present", "trigger", "scope"}
 RULE_SCOPES = ("player", "world")
 #: an NPC card's `appears_when`: from when on they may appear, until when, and what is said of them after that
-APPEARS_KEYS = {"requires_flags", "until_flags", "afterwards"}
-#: the most characters of `appears_when.afterwards`
-AFTERWARDS_CHARS = 120
+APPEARS_KEYS = {"requires_flags", "requires_any_flags", "until_flags", "afterwards"}
+PERIOD_KEYS = {"id", "when_flags", "role", "persona"}
+#: how many periods a card may have
+MAX_PERIODS = 8
+#: the most characters of `appears_when.afterwards`, and of a line of a quest's `afterwards`
+AFTERWARDS_CHARS, FINISHED_CHARS = 120, 300
+#: `newcomer.carries` of the manifest: the most lines, and the most characters of one
+MAX_CARRIES, CARRIES_CHARS = 5, 40
 
 
 def check_fields(d: dict, spec: dict, where: str, errors: list[str]) -> None:
@@ -131,7 +147,10 @@ def check_fields(d: dict, spec: dict, where: str, errors: list[str]) -> None:
             else:
                 check_fields(v, spec[k], f"{where}.{k}", errors)
         elif not spec[k](v):
-            errors.append(f"{where}.{k}: invalid value {_show(v)}")
+            if spec is ZONE_README_SPEC and k in ("near", "opening_quests"):
+                errors.append(f"{where}: {k}: must be a list of distinct zone or quest ids")
+            else:
+                errors.append(f"{where}.{k}: invalid value {_show(v)}")
     if hidden:
         errors.skip(hidden)
         errors.note(f"{where}: {hidden} more unknown keys are not listed")
@@ -169,6 +188,20 @@ def _flag_ref(v) -> bool:
 
 def _flag_ref_list(v) -> bool:
     return isinstance(v, list) and all(_flag_ref(x) for x in v)
+
+
+def one_of_flags(v) -> bool:
+    """`requires_any_flags`: two flags or more, each once. (Of one flag nothing is left to choose: that is `requires_flags`; an empty list
+    would say that nothing will do, or that anything does.)"""
+    return _flag_ref_list(v) and len(v) > 1 and len(set(v)) == len(v)
+
+
+ONE_OF_RULE = "must be a list of two or more flag names or <zone_id>/<flag> references, each once (for one flag write requires_flags)"
+
+
+def _during(v) -> bool:
+    """The events, or stages of them (`<event>/<stage>`), while which a quest is there."""
+    return isinstance(v, list) and bool(v) and all(isinstance(x, str) and x.count("/") < 2 and _name_list(x.split("/")) for x in v)
 
 
 def _unknown(d: dict, allowed: set[str], where: str, errors: list[str]) -> None:

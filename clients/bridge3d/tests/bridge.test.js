@@ -6,14 +6,32 @@ import { describeProgress } from '../src/messages.js';
 import { t } from '../../web/src/strings.js';
 import { REPLY, finish, page } from './page.js';
 import { LAST_TURN, playApi, settle } from '../../web/tests/play-api.js';
+import { IDLE_MS } from '../../web/src/turns.js';
 
 /** The next send is taken, but every answer is lost. */
-const LOST = (api) => { api.rule('POST /turns', { after: 'network' }); api.rule('POST /turns', { times: 4, before: 'network' }); };
+const LOST = (api) => { api.rule('POST /turns', { after: 'network' }); api.rule(/^GET \/turns$/, { before: 'network' }); };
 
 /** A server of before RFC-0004 §2.15 to §2.17: no view, no client_turn_id, no passages, no /npcs. The rest are the newer one. */
 const older = () => ({ api: playApi() });
 
 const SAID = '我對守門人說：「在嗎」';
+
+test('an older list cannot replace the latest trade summary', async () => {
+  const { api, bridge } = page();
+  const add = (i) => {
+    api.otherTab('p_a', '買茶' + i);
+    api.commit('t_' + i, '茶', { trade: { gave: String(i), got: '茶' } });
+  };
+  add(1);
+  const old = api.rule('GET /turns', { hold: true });
+  await bridge.connect(); await settle();
+  add(2);
+  await bridge.connect(); await settle();
+  assert.equal(bridge.state.dealt.id, 't_2');
+  old.release(); await settle();
+  assert.equal(bridge.state.dealt.id, 't_2');
+  bridge.close();
+});
 
 // ───────────────────────────────── one player, one connection
 
@@ -50,7 +68,7 @@ test('one turn at a time: a second send is refused here and never reaches the se
   w.bridge.close();
 });
 
-test('a lost answer: the same id is sent again, answered 200, one turn exists', async () => {
+test('a lost answer: the same id is found in history, one turn exists', async () => {
   const w = page();
   await w.bridge.connect();
   w.api.rule('POST /turns', { after: 'network' });
@@ -58,7 +76,7 @@ test('a lost answer: the same id is sent again, answered 200, one turn exists', 
   assert.equal(sent.reused, true);
   await settle();
   await finish(w);
-  assert.deepEqual(w.api.posts().map((r) => [r.body.client_turn_id, r.status]), [['id1', 202], ['id1', 200]]);
+  assert.deepEqual(w.api.posts().map((r) => [r.body.client_turn_id, r.status]), [['id1', 202]]);
   assert.equal(w.api.turnsOf('p_a').length, 1);
   assert.equal(w.of('turn-done').length, 1);
   w.bridge.close();
@@ -73,15 +91,13 @@ test('gave up sending: the same words later are the same submission and the same
   assert.deepEqual(w.of('turn-failed').map((e) => e.uncertain), [true]);
   assert.deepEqual(w.of('connection')[0], { online: false });
   w.api.down = false;
-  await settle();                                              // the bridge finds the server again by itself
+  await settle(80);                                            // the bridge finds the server again by itself
   assert.equal(w.bridge.state.status, Status.READY);
   assert.deepEqual(w.of('connection').at(-1), { online: true });
-  assert.equal((await w.bridge.talk('守門人', '在嗎')).reused, false);
-  await settle();
-  await finish(w);
-  assert.equal(new Set(w.api.posts().map((r) => r.body.client_turn_id)).size, 1);
+  await assert.rejects(w.bridge.talk('守門人', '在嗎'), { code: 'checking' });
+  assert.equal(w.api.posts().length, 1);
   assert.equal(new Set(w.of('turn-start').map((e) => e.submissionId)).size, 1);
-  assert.equal(w.api.turnsOf('p_a').length, 1);
+  assert.equal(w.api.turnsOf('p_a').length, 0);
 });
 
 test('gave up sending but the server had it: a newer server says so, and it is taken up as the same submission', async () => {
@@ -104,15 +120,13 @@ test('gave up sending but the server had it: a newer server says so, and it is t
   }
 });
 
-test('a correction leaves the active turn from /me to be taken up when its last send fails', async () => {
-  const w = page({ recheckDelays: [] });
+for (const ids of [false, true]) test('a correction leaves the active turn from /me to be taken up when its last send fails, ids: ' + ids, async () => {
+  const w = page({ api: playApi({ ids }), recheckDelays: [] });
   await w.bridge.connect();
   await w.bridge.act('走');
   await settle();
   w.api.void('t_1', 'server_restarted'); w.api.streams[0].now(); await settle();
-  w.api.rule('POST /turns', { after: 'network' });
-  w.api.rule('POST /turns', { before: 'network', times: 3 });
-  const last = w.api.rule('POST /turns', { before: 'network', hold: true });
+  const last = w.api.rule('POST /turns', { after: 'network', hold: true });
   const sending = w.bridge.act('看');
   await settle(160);
   assert.equal(last.held.length, 1);
@@ -120,7 +134,10 @@ test('a correction leaves the active turn from /me to be taken up when its last 
   w.bridge.on('turn-done', () => w.api.rule('GET /me', { hold: true }));    // before the refresh can restore active_turn
   await w.bridge.connect(); await settle();
   assert.equal(w.of('turn-done')[0].corrected, true);
-  last.release(); await assert.rejects(sending); await settle();
+  last.release();
+  if (ids) assert.deepEqual(await sending, { turnId: 't_2', reused: true }); // the list identified the send before its answer
+  else await assert.rejects(sending);
+  await settle();
   assert.equal(w.api.streams.at(-1).turnId, 't_2');
   w.api.releaseAll();
   w.bridge.close();
@@ -138,14 +155,11 @@ test('the server had it but cannot say so: it is not guessed; the same words aga
   assert.equal(failed.uncertain, true);
   assert.notEqual(done.submissionId, failed.submissionId);
   assert.equal(done.near, null);
-  assert.deepEqual(await w.bridge.act('走回村子', { near: '鐵匠' }), { turnId: 't_1', reused: true });
-  await settle();
-  assert.deepEqual(w.of('turn-known').map((e) => [e.submissionId, e.known]), [[failed.submissionId, done.submissionId]]);
-  assert.equal(w.of('turn-done').length, 1);                   // not said twice
+  await assert.rejects(w.bridge.act('走回村子', { near: '鐵匠' }), { code: 'checking' });
+  assert.equal(w.of('turn-known').length, 0);
+  assert.equal(w.of('turn-done').length, 1);
   assert.equal(w.bridge.state.turnActive, false);
-  assert.equal(w.api.turnsOf('p_a').length, 1);
-  await w.bridge.act('走回村子');                              // now it is known: said again it is a new turn
-  assert.equal(w.api.turnsOf('p_a').length, 2);
+  assert.equal(w.api.posts().length, 1);
 });
 
 test('an older turn with the same words is never taken for a send that failed, also before the turns were read', async () => {
@@ -161,8 +175,8 @@ test('an older turn with the same words is never taken for a send that failed, a
     await w.bridge.connect();
     await settle(80);
     assert.equal(w.of('turn-done').length, 0);
-    assert.equal((await w.bridge.act('看看四周')).reused, false);
-    assert.equal(w.api.turnsOf('p_a').length, 2);
+    await assert.rejects(w.bridge.act('看看四周'), { code: 'checking' });
+    assert.equal(w.api.turnsOf('p_a').length, 1);
     w.bridge.close();
   }
 });
@@ -173,7 +187,7 @@ test('nor is a turn another tab sent; after a conflict the words get a new id', 
   w.api.commit('t_1', REPLY);
   await w.bridge.connect();
   await settle();
-  w.api.rule('POST /turns', { times: 5, before: 'network' });
+  w.api.rule('POST /turns', { before: [429, 'rate_limited'] });
   await assert.rejects(w.bridge.talk('守門人', '在嗎'));
   await settle();
   assert.equal(w.of('turn-done').length, 0);
@@ -490,12 +504,15 @@ test('2-1: a send that was not accepted when the view changed: it failed, is not
     if (arrived) {                                             // it had: the turn says it is that one
       await finish(w);
       assert.deepEqual(w.of('turn-done').map((e) => e.submissionId), [w.of('turn-failed')[0].submissionId]);
+     } else if (who === 'p_a') {
+      await assert.rejects(w.bridge.talk('守門人', '在嗎'), { code: 'checking' });
+      assert.equal(w.api.posts().length, 1);
     } else {
       await w.bridge.talk('守門人', '在嗎');
       const [first, second] = w.api.posts().map((r) => r.body.client_turn_id);
       assert.equal(first === second, who === 'p_a');           // another player never uses this one's
     }
-    assert.equal(w.api.turnsOf(who).length, 1);
+    assert.equal(w.api.turnsOf(who).length, arrived || who !== 'p_a' ? 1 : 0);
     w.bridge.close();
   }
 });
@@ -589,7 +606,7 @@ test('2-6: the session cannot be read for the new CSRF value: the id of a send t
   limit.stop();
   await settle(80);
   await finish(w);
-  await w.bridge.act('走');
+  await assert.rejects(w.bridge.act('走'), { code: 'checking' });
   assert.equal(new Set(w.api.posts().map((r) => r.body.client_turn_id)).size, 1);
   assert.equal(w.api.turnsOf('p_a').length, 1);
 });
@@ -774,7 +791,7 @@ test('7: every repeat says the zone too; a server that does not list it is not t
     const w = page();
     w.api.accepts = accepts;
     await w.bridge.connect();
-    w.api.rule('POST /turns', { after: 'network' });
+    w.api.rule('POST /turns', { before: LAST_TURN });
     await w.bridge.talk('守門人', '在嗎');
     assert.deepEqual(w.api.posts().map((r) => r.body.zone), zones);
     assert.equal(w.api.turnsOf('p_a').length, 1);
@@ -799,12 +816,13 @@ test('moved elsewhere while an old turn is looked at before the words are sent a
     Object.assign(w.api.player('p_a'), { zone: 'z-2', version: 9 });
     if (look) { await w.bridge.connect(); await settle(); assert.equal(w.bridge.state.zone.id, 'z-2'); }
     old.release();
-    await assert.rejects(again, { code: 'zone_changed' });
+    await assert.rejects(again, { code: 'checking' });
     await settle(80);
-    assert.deepEqual(w.api.posts().map((r) => r.status), look ? [202] : [202, 409], 'not sent; or refused, when only the server knew');
+    assert.deepEqual(w.api.posts().map((r) => r.status), [202]);
     assert.ok(w.api.posts().every((r) => r.body.zone === (accepts ? 'z-1' : undefined)));
-    assert.equal(w.of('turn-start').length, look ? 1 : 2, 'known before: it does not even begin');
-    assert.equal(w.bridge.state.zone.id, 'z-2');
+    assert.equal(w.of('turn-start').length, 2);                   // (it begins with the press, and is waited for: the words come back)
+    assert.deepEqual(w.of('turn-failed').map((e) => [e.error.code, e.uncertain]), [['checking', true]]);
+    if (look) assert.equal(w.bridge.state.zone.id, 'z-2');
     w.bridge.close();
   }
 });
@@ -894,6 +912,20 @@ test('what is offered now is what the newest turn here offers: also after anothe
   w.bridge.close();
 });
 
+test('a step that does not count yet is the last thing the answer says, and of that turn alone', async () => {
+  const w = page();
+  await w.bridge.connect();
+  for (const [n, more] of [[1, { unconfirmed: { code: 'step_unconfirmed', message: '別的字' } }], [2, {}]]) {
+    await w.bridge.act(`第 ${n} 次`); await settle();
+    w.api.commit(`t_${n}`, REPLY, more); w.api.streams.at(-1).now(); await settle();
+    const { parts, unconfirmed } = w.of('turn-done').at(-1);
+    assert.equal(unconfirmed, n === 1);
+    assert.deepEqual(parts.filter((x) => x.text.includes('這步未生效')), n === 1 ? [{ kind: 'narration', text: '（這步未生效，請重做。）' }] : []);
+    assert.equal(parts.at(-1).text.includes('這步未生效'), n === 1);
+  }
+  w.bridge.close();
+});
+
 test('back in a zone played before: what its own last turn offers, though a later one was elsewhere', async () => {
   const w = page();
   const p = w.api.player('p_a');
@@ -940,17 +972,15 @@ test('the same words voided twice: every one of them is looked at before they ar
   for (const corrected of ['t_1', 't_2', null]) {
     const w = page({ recheckDelays: [] });
     await w.bridge.connect();
-    for (const n of [1, 2]) {
-      await w.bridge.talk('守門人', '在嗎');
-      await settle();
-      w.api.void(`t_${n}`);
-      w.api.streams.at(-1).now();
-      await settle();
-    }
+    await w.bridge.talk('守門人', '在嗎');
+    await settle();
+    w.api.void('t_1'); w.api.streams.at(-1).now(); await settle();
+    w.api.void(w.api.otherTab('p_a', SAID).id);
+    await w.bridge.connect(); await settle(80);
     if (corrected) w.api.commit(corrected, REPLY, { corrected: { code: 'corrected', message: '' } });
-    const r = await w.bridge.talk('守門人', '在嗎');
-    assert.deepEqual([r.turnId, r.reused], corrected ? [corrected, true] : ['t_3', false]);
-    assert.equal(w.api.turnsOf('p_a').length, corrected ? 2 : 3);
+    if (corrected) assert.deepEqual(await w.bridge.talk('守門人', '在嗎'), { turnId: corrected, reused: true });
+    else await assert.rejects(w.bridge.talk('守門人', '在嗎'), { code: 'checking' });
+    assert.equal(w.api.turnsOf('p_a').length, 2);
     w.bridge.close();
   }
 });
@@ -968,8 +998,9 @@ test('voided for no reason of the words, and sent again as they were: the old tu
     const known = stands && code === 'internal';
     const again = w.bridge.talk('守門人', '在嗎');
     if (known) await assert.rejects(w.bridge.act('走'), { code: 'turn_in_progress' });          // one thing at a time
-    assert.deepEqual(await again, known ? { turnId: 't_1', reused: true } : { turnId: 't_2', reused: false }, code);
-    assert.equal(w.api.posts().length, known ? 1 : 2);
+    if (!stands) await assert.rejects(again, { code: 'checking' });
+    else assert.deepEqual(await again, known ? { turnId: 't_1', reused: true } : { turnId: 't_2', reused: false }, code);
+    assert.equal(w.api.posts().length, known || !stands ? 1 : 2);
     assert.deepEqual(w.of('turn-done').map((e) => [e.turnId, e.corrected]), known ? [['t_1', true]] : []);
     w.bridge.close();
   }
@@ -1059,12 +1090,13 @@ test('8: voided, then corrected: the same submission, and an error in between do
   await settle();
   assert.equal(w.of('turn-void')[0].error.code, 'internal');
   assert.equal(w.bridge.state.turnActive, false);
-  w.api.rule('GET /turns/t_1', { times: 3, before: 'network' });
+  const looks = () => w.api.requests.filter((r) => /^GET \/turns(\/t_1)?$/.test(r.line)).length, before = looks();        // (at the newest turns, or at this one)
+  w.api.rule(/^GET \/turns(\/t_1)?$/, { times: 3, before: 'network' });
   w.api.commit('t_1', REPLY, { corrected: { code: 'corrected', message: '' } });
   w.holdNaps = false;
   w.wake();
   await settle(80);
-  assert.ok(w.api.count('GET /turns/t_1') > 3);
+  assert.ok(looks() - before > 3);
   const [done] = w.of('turn-done');
   assert.deepEqual([done.corrected, done.near, done.submissionId], [true, '守門人', w.of('turn-void')[0].submissionId]);
   assert.equal(w.of('turn-part').length, 1);
@@ -1159,7 +1191,8 @@ test('the connection ends during any request of what the player does: its reason
   for (const [what, [run]] of Object.entries(does)) {
     const plain = await start(what);
     await run(plain.bridge).catch(() => {});
-    const lines = [...new Set(asked(plain))].filter((line) => !/npcs|world|events|announcements|GET .turns/.test(line));      // (what nobody waits for)
+    const lines = [...new Set(asked(plain))].filter((line) => !/npcs|world|events|announcements|GET .turns/.test(line)
+      && !(what === 'cancel' && line === 'GET /me')); // refresh after the cancellation already ended the turn
     plain.bridge.close();
     assert.ok(lines.length > 0, what);
     for (const line of lines.slice(0, what === 'act' ? 1 : 9)) for (const [code, end] of Object.entries(ends)) {
@@ -1212,6 +1245,7 @@ test('9: a cancellation is for the turn it was asked for, never for the one that
   session.release();
   await next;
   assert.deepEqual(await cancelling, { requested: false, code: 'turn_finished' });
+  assert.equal(w.api.count('DELETE /turns/'), 1);              // (refused for the sign-in; not asked again for a turn that is over)
   assert.equal(w.api.turn('t_2').status, 'queued');
   w.bridge.close();
 });
@@ -1361,6 +1395,10 @@ test('npcs and here: read when connected, after a turn, after a move and now and
   await w.bridge.travel('z-2');
   await settle();
   assert.deepEqual([w.bridge.state.npcs, w.bridge.state.here], [['鐵匠'], { period: 'noon', weather: null }]);
+  w.api.hours['z-2'].ahead = [{ period: 'night', minutes: 90 }, { period: 'x', minutes: 'soon' }, null];
+  w.nextAnnouncements();
+  await settle();
+  assert.deepEqual(w.bridge.state.here, { period: 'noon', weather: null, ahead: [{ period: 'night', minutes: 90 }] });
   w.api.known['z-2'] = ['鐵匠', '守門人'];
   Object.assign(w.api.player('p_a'), { version: 9 });
   w.nextAnnouncements();
@@ -1382,7 +1420,7 @@ test('npcs and here: read when connected, after a turn, after a move and now and
 
 test('npcs: only the last request counts, in whatever order the answers come, and also when it fails', async () => {
   for (const last of ['answered', 'fails']) {
-    const w = page();
+    const w = page(); w.holdNaps = true;                       // (nor is the next try, of one that failed, here yet)
     await w.bridge.connect();
     await settle();
     const first = w.api.rule('GET /npcs', { hold: true });
@@ -1705,11 +1743,36 @@ test('cancelled, sent again at once, refused, taken, and slow: the events say wh
   assert.deepEqual(says().slice(-3), [t('turn.running'), t('turn.slow.1'), t('turn.slow.2')]);
   await finish(w);
   assert.equal(w.of('turn-done').length, 1);
-  // the next one begins from the beginning; cancelled while it still waits in the queue it had not begun
+  // the next one begins from the beginning
   await w.bridge.act('走'); await settle();
   assert.equal(w.late.length, 0);
   await w.bridge.cancel(); w.api.streams.at(-1).now(); await settle();
   assert.equal(w.of('turn-void').at(-1).began, false);
+});
+
+test('cancelled while it is sent again and again: it failed, stopped, and is not sent any more; the same words are the same submission', async () => {
+  let nap; const asleep = new Promise((r) => { nap = r; });
+  const v = page({ sleep: (ms, signal) => { if (ms < 9000) { nap(); return new Promise(() => {}); } return new Promise((_, no) => { signal?.addEventListener('abort', () => no(signal.reason), { once: true }); }); } });
+  await v.bridge.connect();
+  const busy = v.api.rule('POST /turns', { before: LAST_TURN, times: 1e6 });
+  const sent = v.bridge.talk('守門人', '在嗎'); sent.catch(() => {}); await asleep;
+  assert.deepEqual(await v.bridge.cancel(), { requested: true });
+  await assert.rejects(sent, (e) => e.code === 'stopped');
+  const failed = v.of('turn-failed').at(-1);
+  assert.deepEqual([failed.error.code, failed.uncertain, v.bridge.state.turnActive, v.api.posts().length, v.bridge.holds([failed.submissionId])], ['stopped', false, false, 1, true]);
+  busy.times = 0; await v.bridge.talk('守門人', '在嗎');
+  assert.equal(new Set(v.api.posts().map((r) => r.body.client_turn_id)).size, 1);
+});
+
+test('cancelled while it is on its way, and the server takes it: the turn is cancelled there', async () => {
+  const w = page(); await w.bridge.connect();
+  const late = w.api.rule('POST /turns', { hold: true });
+  const sent = w.bridge.talk('守門人', '在嗎'); await settle();
+  assert.deepEqual(await w.bridge.cancel(), { requested: true });
+  late.release(); await sent; await settle();
+  assert.equal(w.api.count('DELETE /turns/t_1'), 1);
+  w.api.void('t_1', 'cancelled'); w.api.streams[0].now(); await settle();
+  assert.equal(w.of('turn-void')[0].error.code, 'cancelled');
 });
 
 test('the stream ends and is there again: that it takes long is said; without the server it is not', async () => {
@@ -1724,18 +1787,355 @@ test('the stream ends and is there again: that it takes long is said; without th
   w.api.down = false; await settle(300); assert.equal(says(), t('turn.slow.2'));
 });
 
-test('cancelled while the player was signed out: that it had begun is known of the submission, also on the next page', async () => {
-  for (const next of [false, true]) {
-    const w = page(); await w.bridge.connect();
-    await w.bridge.act('走'); await settle(); w.api.run('t_1'); w.api.streams[0].send(1001, 'started'); await settle();
-    w.api.signOut(); await w.bridge.connect(); w.api.void('t_1', 'cancelled');
-    const v = next ? page({ api: w.api, who: null, recall: JSON.parse(JSON.stringify(w.bridge.remember())) }) : w;
-    w.api.signIn('p_a'); await v.bridge.connect(); await settle(80);
-    assert.deepEqual(v.of('turn-void').map((e) => [e.error.code, e.began]), [['cancelled', true]], String(next));
+test('the connection goes silent, without an end: after twenty seconds, a ping missed, it is said to be made again, and it is', async () => {
+  assert.ok(IDLE_MS > 15000 && IDLE_MS <= 20000);
+  const w = page({ streamIdleMs: 30 }); await w.bridge.connect();
+  await w.bridge.act('走'); await settle(); w.api.run('t_1'); w.api.streams[0].send(1001, 'started'); await settle();
+  const modes = () => w.of('turn-progress').map((e) => e.connection);
+  assert.equal(modes().at(-1), 'stream'); const before = w.api.streams.length;
+  for (let i = 0; i < 100 && !modes().includes('reconnecting'); i += 1) await new Promise((r) => { setTimeout(r, 5); });
+  assert.ok(modes().includes('reconnecting')); await settle();
+  assert.ok(w.api.streams.length > before);
+  await finish(w); assert.equal(w.of('turn-done').length, 1);
+});
+
+test('cancelled while a repeat waits to know who is signed in: it never leaves the page', async () => {
+  const w = page(); await w.bridge.connect(); w.holdNaps = true;
+  w.api.rule('POST /turns', { before: LAST_TURN });
+  const sent = w.bridge.talk('守門人', '在嗎'); sent.catch(() => {}); await settle();
+  const session = w.api.rule('GET /session', { hold: true });
+  w.bridge.connect(); await settle();                             // (the tab is looked at again)
+  w.wake(); await settle();
+  assert.deepEqual(await w.bridge.cancel(), { requested: true });
+  session.release(); await assert.rejects(sent, (e) => e.code === 'stopped'); await settle();
+  assert.deepEqual([w.api.posts().length, w.api.turnsOf('p_a').length, w.of('turn-failed').at(-1).uncertain], [1, 0, false]);
+  assert.equal(w.bridge.state.status, Status.READY);
+});
+
+test('the page slept past the time, or the look at the player took it: nothing is sent by itself', async () => {
+  let at = 0;
+  const w = page({ now: () => at }); await w.bridge.connect(); w.holdNaps = true;
+  w.api.rule('POST /turns', { before: LAST_TURN });
+  const sent = w.bridge.talk('守門人', '在嗎'); sent.catch(() => {}); await settle();
+  const me = w.api.rule('GET /me', { hold: true });
+  at = 100000; w.wake(); await settle(); at = 130000; me.release();
+  await assert.rejects(sent, (e) => e.code === 'late');
+  assert.equal(w.api.posts().length, 1); assert.equal(w.of('turn-failed').at(-1).uncertain, false);
+});
+
+test('the turn of before turns out to stand while the same words are sent again: that is told, and there is no second turn', async () => {
+  for (const how of ['asked', 'told']) {
+    const w = page({ recheckDelays: [59000] }); await w.bridge.connect(); w.holdNaps = true;
+    await w.bridge.talk('守門人', '在嗎'); await settle(); w.api.void('t_1', 'internal'); w.api.streams[0].now(); await settle();
+    w.held.length = 0; const first = w.of('turn-void')[0].submissionId;
+    const check = w.api.rule('GET /turns/t_1', { hold: true });
+    const sent = w.bridge.talk('守門人', '在嗎'); await settle();
+    w.api.commit('t_1', REPLY, { corrected: { code: 'corrected', message: '' } });
+    if (how === 'told') { await w.bridge.connect(); await settle(); assert.equal(w.of('turn-done').length, 1); }
+    await w.bridge.connect(); check.release(); w.wake(); assert.deepEqual(await sent, { turnId: 't_1', reused: true }); await settle();
+    assert.equal(w.api.turnsOf('p_a').length, 1, how);
+    assert.deepEqual([w.of('turn-done').map((e) => e.submissionId), w.bridge.state.turnActive], [[first], false]);
+    assert.deepEqual(w.of('turn-known').map((e) => [e.known, e.uncertain]), [[first, false]]);      // (these words are done: they do not go back to the input)
+    assert.equal(w.of('turn-failed').length, 0);
+    assert.deepEqual(w.errors, []);
   }
 });
 
-test('a missing voided turn is forgotten and the words are sent as a new turn', async () => {
+test('cancelled after an answer was lost: the page looks by itself and drops the turn; left before that, the next page does', async () => {
+  for (const next of [false, true]) {
+    const w = page(); await w.bridge.connect(); await settle(); w.holdNaps = true;
+    w.api.rule('POST /turns', { after: 'network' });
+    const sent = w.bridge.talk('守門人', '在嗎'); sent.catch(() => {}); await settle();
+    if (next) w.api.down = true;
+    assert.deepEqual(await w.bridge.cancel(), { requested: true }); await assert.rejects(sent, { code: 'stopped' });
+    assert.deepEqual(w.of('turn-failed').map((e) => [e.error.code, e.uncertain]), [['stopped', true]]);
+    if (!next) { await settle(80); assert.equal(w.api.count('DELETE /turns/t_1'), 1); continue; }
+    const kept = JSON.parse(JSON.stringify(w.bridge.remember())); w.bridge.close(); w.api.down = false;
+    const q = page({ api: w.api, recall: kept }); await q.bridge.connect(); await settle(80);
+    assert.equal(w.api.count('DELETE /turns/t_1'), 1);
+    assert.equal(w.api.turn('t_1').status, 'voided');
+  }
+});
+
+test('a repeat that nobody heard of, and the turn of before stands: found, it is dropped, and not a word of it is said', async () => {
+  const w = page({ recheckDelays: [] }); await w.bridge.connect(); w.holdNaps = true;
+  await w.bridge.talk('守門人', '在嗎'); await settle(); w.api.void('t_1', 'internal'); w.api.streams[0].now(); await settle();
+  const check = w.api.rule('GET /turns/t_1', { hold: true });
+  const sent = w.bridge.talk('守門人', '在嗎'); sent.catch(() => {}); await settle();
+  const list = w.api.rule(/^GET \/(me|turns)$/, { times: 9, before: 'network' });
+  await w.bridge.cancel(); await assert.rejects(sent, { code: 'stopped' });
+  w.api.commit('t_1', REPLY, { corrected: { code: 'corrected', message: '' } });
+  list.stop(); w.log.length = 0; await w.bridge.connect(); w.wake(); await settle(120);
+  check.release(); assert.equal(w.api.posts().length, 1);
+  assert.deepEqual([w.of('turn-done').map((e) => e.turnId), w.of('turn-void').map((e) => e.turnId)], [['t_1'], []]);
+});
+
+test('the sign-in was another one for something else, while words are on their way: what became of these is not known', async () => {
+  const w = page(); await w.bridge.connect(); await settle();
+  const post = w.api.rule('POST /turns', { hold: true, before: 'network' });
+  w.bridge.talk('守門人', '在嗎').catch(() => {}); await settle();
+  w.api.rule(/logout$/, { before: [409, 'view_changed'] });
+  await w.bridge.logout().catch(() => {}); await settle();
+  assert.deepEqual(w.of('turn-failed').map((e) => [e.error.code, e.uncertain]), [['view_changed', true]]);
+  post.release();
+});
+
+test('cancelled, and where the player is cannot be read: the turn is dropped once the list has it, or once its own answer comes after all', async () => {
+  for (const by of ['the list', 'its answer']) {
+    const w = page(); await w.bridge.connect(); await settle(); w.holdNaps = true;
+    w.api.rule('GET /me', { times: 99, before: 'network' });
+    if (by === 'its answer') w.api.rule(/^GET \/turns$/, { times: 99, before: 'network' });
+    const post = w.api.rule('POST /turns', by === 'the list' ? { after: 'network' } : { hold: true });
+    const real = globalThis.setTimeout; globalThis.setTimeout = (fn, ms, ...a) => real(fn, ms === 3000 ? 0 : ms, ...a);
+    try {
+      const sent = w.bridge.talk('守門人', '在嗎'); sent.catch(() => {}); await settle();
+      await w.bridge.cancel(); await new Promise((r) => { real(r, 5); }); await assert.rejects(sent, { code: 'stopped' });
+    } finally { globalThis.setTimeout = real; }
+    await settle(80);
+    assert.equal(w.api.count('DELETE /turns/t_1'), by === 'the list' ? 1 : 0, by);
+    post.release(); await settle(80);
+    assert.equal(w.api.count('DELETE /turns/t_1'), 1, by);
+    assert.equal(w.bridge.state.turnActive, false);
+  }
+});
+
+test('nobody answers the send, and the list has its turn: it is that one, and nothing is sent twice', async () => {
+  const w = page({ sendMs: 7 }); await w.bridge.connect(); await settle();
+  w.api.rule('POST /turns', { hold: true, times: 9 });
+  assert.deepEqual(await w.bridge.talk('守門人', '在嗎'), { turnId: 't_1', reused: true });
+  assert.equal(w.api.posts().length, 1); assert.equal(w.bridge.state.turnActive, true);
+});
+
+test('the cancellation itself says that the turn is over: that is its end, and its stream is not waited for any more', async () => {
+  const w = page(); await w.bridge.connect(); await w.bridge.talk('守門人', '在嗎'); await settle();
+  assert.deepEqual(await w.bridge.cancel(), { requested: true });       // (it was still in the queue: voided at once)
+  assert.deepEqual([w.of('turn-void').map((e) => e.error.code), w.bridge.state.turnActive, w.api.streams[0].signal.aborted], [['cancelled'], false, true]);
+  w.api.streams[0].now(); await settle(); assert.equal(w.of('turn-void').length, 1);
+});
+
+test('a turn that is being dropped is not taken up again, whoever names it; the player can go on', async () => {
+  const w = page(); await w.bridge.connect(); await settle(); w.holdNaps = true; w.api.atOnce = true;
+  w.api.rule('POST /turns', { after: 'network' }); const drop = w.api.rule('DELETE /turns/', { hold: true });
+  const sent = w.bridge.talk('守門人', '在嗎'); sent.catch(() => {}); await settle(); await w.bridge.cancel(); await assert.rejects(sent); await settle(80);
+  assert.equal(w.api.count('DELETE /turns/t_1'), 1); await w.bridge.connect(); await settle(80);
+  assert.deepEqual([w.bridge.state.turnActive, w.api.streams.length], [false, 0]); drop.release();
+});
+
+test('a turn is read to be taken up, and it is over by another answer: that is its end, and the late one changes nothing', async () => {
+  const api = playApi({ ids: true }); api.signIn('p_a'); api.otherTab('p_a', '看看四周', 'running');
+  const read = api.rule('GET /turns/t_1', { hold: true });
+  const w = page({ api }); await w.bridge.connect(); await settle(80); assert.equal(w.bridge.state.turnActive, true);
+  api.commit('t_1', REPLY); await w.bridge.connect(); await settle(80); assert.equal(w.bridge.state.turnActive, false);
+  read.release(); await settle(80);
+  assert.deepEqual([w.of('turn-done').map((e) => e.turnId), w.bridge.state.turnActive, w.errors, api.streams.length], [['t_1'], false, [], 0]);
+});
+
+test('sent again, and the page is loaded anew: the turn of before stands after all, and the second is dropped there too', async () => {
+  const w = page({ recheckDelays: [] }); await w.bridge.connect(); await w.bridge.talk('守門人', '在嗎'); await settle(); w.api.void('t_1', 'internal'); w.api.streams[0].now(); await settle();
+  await assert.rejects(w.bridge.talk('守門人', '在嗎'), { code: 'checking' }); await settle(); const kept = JSON.parse(JSON.stringify(w.bridge.remember())); w.bridge.close();
+  w.api.commit('t_1', REPLY, { corrected: { code: 'corrected', message: '' } });
+  const q = page({ api: w.api, recall: kept }); await q.bridge.connect(); await settle(120);
+  assert.equal(w.api.posts().length, 1); assert.equal(w.api.count('DELETE /turns/t_2'), 0);
+  assert.deepEqual([q.of('turn-done').map((e) => e.turnId), q.bridge.state.turnActive], [['t_1'], false]);
+});
+
+test('a turn that was told is told once: connected again and loaded again, it is nobody\u2019s to settle any more', async () => {
+  for (const ending of ['committed', 'voided', 'corrected']) {
+    const w = page({ api: playApi({ ids: true }) });
+    await w.bridge.connect();
+    await w.bridge.talk('守門人', '在嗎'); await settle();
+    if (ending === 'committed') await finish(w); else { w.api.void('t_1', ending === 'corrected' ? 'internal' : 'rule_violation'); w.api.streams.at(-1).now(); await settle(120); }
+    const left = ending === 'corrected' ? ['t_1'] : [];           // (one that may stand after all is not settled yet)
+    const open = () => w.bridge.remember().open.map((e) => e.turnId);
+    const over = ending === 'committed' ? 'turn-done' : 'turn-void';
+    assert.equal(w.of(over).length, 1, ending);
+    assert.deepEqual(open(), left, ending);
+    await w.bridge.connect(); await settle(120);                // the tab was looked at again
+    assert.deepEqual(open(), left, `${ending}: put back`);
+    if (ending === 'corrected') {                               // it stands after all: that is still heard, once
+      w.api.commit('t_1', REPLY); await w.bridge.connect(); await settle(120);
+      assert.equal(w.of('turn-done').length, 1);
+      await w.bridge.connect(); await settle(120); assert.equal(w.of('turn-done').length, 1);
+    }
+    const kept = JSON.parse(JSON.stringify(w.bridge.remember())); w.bridge.close();
+    assert.deepEqual(kept.open, [], ending);
+    const q = page({ api: w.api, recall: kept }); await q.bridge.connect(); await settle(120);
+    assert.deepEqual([q.of('turn-done').length, q.of('turn-void').length], [0, 0], `${ending}: told again`);
+    q.bridge.close();
+  }
+});
+
+test('kept too long, and another player signs in: that is another player, whatever is forgotten; the same one goes on with nothing', async () => {
+  for (const who of ['p_b', 'p_a']) {
+    let at = 0;
+    const w = page({ api: playApi({ ids: true }), now: () => at });
+    await w.bridge.connect(); await w.bridge.talk('守門人', '在嗎'); await settle();
+    w.api.signOut(); await w.bridge.connect(); await settle();
+    w.bridge.remember(1000);                                   // what the page keeps before the way to the sign-in, and until when
+    at = 2000; w.api.signIn(who); await w.bridge.connect(); await settle();
+    assert.deepEqual(w.of('identity').map((e) => e.reason), ['signed_out', who === 'p_b' ? 'player_changed' : 'expired']);
+    w.bridge.close();
+  }
+});
+
+test('the server is an older one by now and takes no `staging`: asked what it takes, and the same id goes once more without it', async () => {
+  const at = { staging: { scene: 'one', npcs: { guard: 'gate' } } };
+  const bodies = (w) => w.api.posts().map((r) => [r.body.client_turn_id, 'staging' in r.body, r.status]);
+  const newer = async () => { const w = page({ api: Object.assign(playApi({ ids: true }), { accepts: ['turn_zone', 'consent_version', 'turn_staging'] }) }); await w.bridge.connect(); await settle(); return w; };
+  { const w = await newer(); w.api.accepts = ['turn_zone', 'consent_version'];
+    await w.bridge.talk('守門人', '在嗎', at); await settle(); await finish(w);
+    assert.deepEqual(bodies(w), [['id1', true, 400], ['id1', false, 202]]);
+    await w.bridge.talk('守門人', '還在嗎', at);
+    assert.deepEqual(bodies(w).slice(2), [['id2', false, 202]]); w.bridge.close(); }
+  // It takes it still: the refusal was about something else, and is told as it is
+  { const w = await newer(); w.api.rule('POST /turns', { before: [400, 'bad_request'] });
+    await assert.rejects(w.bridge.talk('守門人', '在嗎', at), (e) => e.code === 'bad_request');
+    assert.equal(w.api.posts().length, 1); w.bridge.close(); }
+  // Somebody else is signed in, or the player is in another zone by now: nothing goes again
+  { const w = await newer(); w.api.accepts = ['turn_zone']; w.api.signIn('p_b');
+    await assert.rejects(w.bridge.talk('守門人', '在嗎', at)); await settle();
+    assert.equal(w.api.turnsOf('p_b').length + w.api.turnsOf('p_a').length, 0); w.bridge.close(); }
+  { const w = await newer(); w.api.accepts = ['turn_zone']; w.api.player('p_a').zone = 'z-2';
+    await assert.rejects(w.bridge.talk('守門人', '在嗎', at), (e) => e.code === 'zone_changed');
+    assert.equal(w.api.posts().length, 1); w.bridge.close(); }
+});
+
+test('words that never left are no send of long ago to the next page: they go', async () => {
+  const w = page({ api: playApi({ ids: true }) }); await w.bridge.connect(); await settle();
+  w.api.rule('POST /turns', { times: 1, before: [503, 'world_paused'] });
+  await assert.rejects(w.bridge.act('走回村子')); await settle();
+  const kept = JSON.parse(JSON.stringify(w.bridge.remember())); w.bridge.close();
+  assert.ok(kept.unsettled.every((e) => Number.isFinite(e.since)));
+  let n = 0; const q = page({ api: w.api, recall: kept, newId: () => `q${n += 1}` }); await q.bridge.connect(); await settle(120);
+  assert.equal((await q.bridge.act('走回村子')).reused, false); q.bridge.close();
+});
+
+test('a send of more than a day ago that nobody knows of: the next page asks for it too, and does not send it under the old id', async () => {
+  let at = 0;
+  const w = page({ api: playApi({ ids: true }), now: () => at });
+  await w.bridge.connect(); await settle();
+  w.api.rule('POST /turns', { times: 9, before: 'network' });
+  await assert.rejects(w.bridge.act('走回村子')); await settle(120);
+  at = 25 * 3600000;
+  const kept = JSON.parse(JSON.stringify(w.bridge.remember())); w.bridge.close(); w.api.releaseAll();
+  assert.equal(kept.unsettled.length, 1);
+  let n = 0; const q = page({ api: w.api, recall: kept, now: () => at + 1000, newId: () => `q${n += 1}` }); const before = w.api.posts().length;
+  await q.bridge.connect(); await settle(120);
+  await assert.rejects(q.bridge.act('走回村子'), (e) => e.code === 'aged');
+  assert.deepEqual([w.api.posts().length, q.of('turn-failed').at(-1).uncertain], [before, true]);
+  await assert.rejects(q.bridge.act('走回村子'), { code: 'aged' });
+  assert.equal(w.api.posts().length, before);
+  q.bridge.close();
+});
+
+test('what is around the player is asked for again soon when it is lost on the way, not a minute later', async () => {
+  for (const [name, how] of [['/world is lost', ['GET /world', { before: 'network', times: 1 }]], ['/npcs is lost', ['GET /npcs', { before: 'network', times: 1 }]],
+    ['the server has no time', ['GET /world', { before: [503, 'server_busy'], times: 3 }]]]) {
+    const w = page();
+    w.api.hours['z-1'] = { period: 'night', weather: 'rain' };
+    w.api.rule(...how);
+    await w.bridge.connect();
+    await settle(60);
+    assert.deepEqual([w.bridge.state.here?.period, w.bridge.state.status], ['night', Status.READY], name);
+    assert.ok(w.nextAnnouncements, `${name}: before the next round`);
+  }
+});
+
+test('... but not without end, nor what was asked for since, nor what is refused', async () => {
+  const count = (w, line) => w.api.requests.filter((r) => r.line === line).length;
+  const w = page();
+  w.api.rule('GET /world', { before: [503, 'server_busy'], times: Infinity });
+  await w.bridge.connect(); await settle(80);
+  assert.deepEqual([count(w, 'GET /world'), w.naps.filter((ms) => [1000, 3000, 8000].includes(ms)), w.bridge.state.here], [4, [1000, 3000, 8000], null]);
+  const late = page(); late.holdNaps = true;
+  const busy = late.api.rule('GET /world', { before: [503, 'server_busy'], times: 1 });
+  await late.bridge.connect(); await settle(40);
+  await late.bridge.connect(); await settle(40);                                        // (looked at anew meanwhile: that one counts)
+  const before = count(late, 'GET /world');
+  late.wake(); await settle(40);
+  assert.deepEqual([busy.times, late.bridge.state.here?.period, count(late, 'GET /world')], [0, 'dawn', before]);
+  const no = page();
+  no.api.rule('GET /world', { before: [403, 'not_member'], times: 1 });
+  await no.bridge.connect(); await settle(40);
+  assert.equal(count(no, 'GET /world'), 1);
+});
+
+test('who is around the player and the hour there are asked for apart: neither waits for the other, nor keeps it from being tried again', async () => {
+  const count = (w, line) => w.api.requests.filter((r) => r.line === line).length;
+  for (const [name, how] of [['/npcs does not answer', { hold: true }], ['/npcs is refused each time', { before: [503, 'server_busy'], times: Infinity }]]) {
+    const w = page(); w.api.hours['z-1'] = { period: 'night', weather: 'rain' };
+    const slow = w.api.rule('GET /npcs', how);
+    await w.bridge.connect(); await settle(80);
+    assert.deepEqual([w.bridge.state.here?.period, count(w, 'GET /world')], ['night', 1], name);
+    assert.equal(count(w, 'GET /npcs'), how.hold ? 1 : 4, name);
+    slow.release?.();
+  }
+  const w = page(); w.api.known['z-1'] = ['守門人'];
+  w.api.rule('GET /world', { before: [503, 'server_busy'], times: Infinity });
+  await w.bridge.connect(); await settle(80);
+  assert.deepEqual([w.bridge.state.npcs, count(w, 'GET /npcs'), count(w, 'GET /world')], [['守門人'], 1, 4]);
+});
+
+test('both lost in the same moment are one sign that the server is away, not two', async () => {
+  const w = page(); w.holdNaps = true;
+  for (const line of ['GET /npcs', 'GET /world']) w.api.rule(line, { before: 'network', times: 1 });
+  await w.bridge.connect(); await settle(40);
+  assert.equal(w.bridge.state.status, Status.READY);
+  w.wake(); await settle(40);
+  assert.deepEqual([w.bridge.state.here?.period, w.bridge.state.npcs], ['dawn', []]);
+});
+
+test('the server cannot say for a moment where the player is: it is asked again soon, a few times, and what was known of the zone stays', async () => {
+  const count = (w) => w.api.requests.filter((r) => r.line === 'GET /world').length;
+  const w = page(); w.api.hours['z-1'] = { period: 'night', weather: 'rain' };
+  w.api.unplaced = 2;
+  await w.bridge.connect(); await settle(80);
+  assert.deepEqual([w.bridge.state.here?.period, count(w)], ['night', 3]);
+  w.api.unplaced = Infinity;
+  await w.bridge.connect(); await settle(80);
+  assert.deepEqual([w.bridge.state.here?.period, count(w)], ['night', 7]);                 // (not without end)
+  Object.assign(w.api.player('p_a'), { zone: 'z-2', version: 9 });
+  await w.bridge.connect(); await settle(80);
+  assert.equal(w.bridge.state.here, null);                     // (and never for another zone)
+});
+
+test('a successful retry followed by a failed private read is found the next day, never paid again', async () => {
+  for (const path of ['GET /session', 'GET /turns']) for (const [status, code, reason] of [[401, 'unauthenticated', 'signed_out'], [403, 'not_member', 'not_member']]) {
+    let at = 1000000000;
+    const w = page({ now: () => at });
+    await w.bridge.connect(); await settle();
+    w.api.rule('POST /turns', { before: [503, 'world_paused'] });
+    await assert.rejects(w.bridge.act('買燈油'), { code: 'world_paused' });
+    w.api.unchecked = true;
+    w.api.rule(path, { before: [status, code] });
+    await assert.rejects(w.bridge.act('買燈油'), { code: reason });
+    assert.equal(w.api.posts().at(-1).status, 202);
+    w.api.commit('t_1');
+    w.api.signIn('p_a'); w.holdNaps = true;
+    const lost = w.api.rule(/^GET \/turns$/, { before: 'network', times: 10 });
+    await w.bridge.connect(); await settle(80);
+    lost.stop(); w.holdNaps = false; at += 86401000;
+    w.api.player('p_a').byClient.clear();                 // the real server compares ids for a day
+    const result = await w.bridge.act('買燈油');
+    assert.deepEqual([result.turnId, result.reused, w.api.posts().length, w.api.turnsOf('p_a').length], ['t_1', true, 2, 1], path);
+    w.bridge.close();
+  }
+});
+
+test('a 202 followed by a broken or stalled lookup cannot trigger another automatic POST', async () => {
+  for (const broken of [false, true]) {
+    const w = page({ sendMs: 35, lookMs: 200 });
+    await w.bridge.connect(); await settle();
+    w.api.unchecked = true;
+    const bad = w.api.rule(/^GET \/turns$/, { ...(broken ? { before: 'network' } : { hold: true }), times: 10 });
+    try {
+      await w.bridge.act('買燈油').catch(() => {});
+      assert.deepEqual(w.api.posts().map((r) => r.status), [202]);
+    } finally { bad.release(); w.bridge.close(); }
+  }
+});
+
+test('a missing voided turn is not proof of refusal', async () => {
   const w = page({ recheckDelays: [] });
   await w.bridge.connect();
   await w.bridge.act('走');
@@ -1746,8 +2146,8 @@ test('a missing voided turn is forgotten and the words are sent as a new turn', 
   const { submissionId } = w.of('turn-void')[0];
   assert.ok(w.bridge.holds([submissionId]));
   w.api.rule('GET /turns/t_1', { before: [404, 'turn_not_found'] });
-  assert.deepEqual(await w.bridge.act('走'), { turnId: 't_2', reused: false });
-  assert.equal(w.bridge.holds([submissionId]), false);
+  await assert.rejects(w.bridge.act('走'), { code: 'turn_not_found' });
+  assert.ok(w.bridge.holds([submissionId])); assert.equal(w.api.posts().length, 1);
   w.bridge.close();
 });
 
@@ -1790,11 +2190,11 @@ test('a void corrected during backoff is delivered instead of sending again', as
   await w.bridge.connect();
   await w.bridge.act('走'); await settle();
   w.api.void('t_1'); w.api.streams.at(-1).now(); await settle();
-  const post = w.api.rule('POST /turns', { before: [503, 'zone_busy'], hold: true });
+  const post = w.api.rule('GET /turns/t_1', { hold: true });
   const sending = w.bridge.act('走'); await settle(80);
   assert.equal(post.held.length, 1);
   w.api.commit('t_1', REPLY, { corrected: { code: 'corrected' } });
-  post.release();
+  await w.bridge.connect(); post.release();
   assert.deepEqual(await sending, { turnId: 't_1', reused: true });
   assert.equal(w.api.turnsOf('p_a').length, 1);
   assert.equal(w.of('turn-done').length, 1);
@@ -1822,7 +2222,9 @@ test('a day asleep after a lost response: the bridge finds the turn without anot
   const send = w.bridge.act('買一個'); await settle(80);
   w.api.commit('t_1', REPLY);
   now += 86401000; w.wake();
-  assert.equal((await send).turnId, 't_1');
+  await assert.rejects(send, { code: 'late' }); // the two-minute send is over; recovery is by reading
+  await settle(100);
+  assert.deepEqual(w.of('turn-done').map((e) => e.turnId), ['t_1']);
   assert.equal(w.api.posts().length, 1);
 });
 
@@ -1843,7 +2245,7 @@ test('an unsettled send kept without its time is looked up but never posted agai
   LOST(w.api);
   await assert.rejects(w.bridge.act('買一個'));
   const recall = w.bridge.remember();
-  delete recall.unsettled[0].sentAt;
+  delete recall.unsettled[0].since;
   w.bridge.close();
   w.api.commit('t_1');
   for (let i = 0; i < 20; i += 1) w.api.commit(w.api.otherTab('p_a', '走').id);
@@ -1868,7 +2270,7 @@ test('an expired explicit refusal also renews the id kept by the bridge', async 
   const kept = w.bridge.remember().unsettled[0];
   late.release(); await pending;
   assert.deepEqual(w.api.posts().map((r) => r.body.client_turn_id), ['id1', 'id2']);
-  assert.deepEqual([kept.clientTurnId, kept.sentAt], ['id2', now]);
+  assert.deepEqual([kept.clientTurnId, kept.since], ['id2', now]);
 });
 
 test('only a known refusal can renew an expired id across a reload', async () => {
@@ -1884,7 +2286,7 @@ test('only a known refusal can renew an expired id across a reload', async () =>
     w.bridge.close();
     const v = page({ api: w.api, who: null, recall, now: () => now, newId: () => 'fresh' });
     await v.bridge.connect(); await settle();
-    if (legacy) await assert.rejects(v.bridge.act('走'), { code: 'retry_expired' });
+    if (legacy) await assert.rejects(v.bridge.act('走'), { code: 'aged' });
     else assert.equal((await v.bridge.act('走')).reused, false);
     assert.deepEqual(w.api.posts().map((r) => r.body.client_turn_id), legacy ? ['id1'] : ['id1', 'fresh']);
   }
@@ -1990,4 +2392,166 @@ test('an accepted retry is not a refusal when reading it back ends the login', a
       w.api.turnsOf('p_a').length], [false, 't_1', true, ['id1', 'id1'], 1]);
     w.bridge.close();
   }
+});
+
+test('answers stay in order and a late location read cannot undo the last answer', async () => {
+  const w = page();
+  w.api.player('p_a').consent = { ...ASKED(1), state: 'granted', version: 1 };
+  await w.bridge.connect(); await settle();
+  const old = w.api.rule('GET /me', { hold: true });
+  const locating = w.bridge.locate(); await settle();
+  const first = w.api.rule('PUT /me/consent', { hold: true });
+  const yes = w.bridge.answerConsent(true, { version: 1 });
+  const no = w.bridge.answerConsent(false, { version: 1 });
+  await settle();
+  assert.equal(w.api.count('PUT /me/consent'), 1);
+  first.release(); await Promise.all([yes, no]);
+  old.release(); await locating;
+  assert.deepEqual(w.api.requests.filter((r) => r.line === 'PUT /me/consent').map((r) => r.body.collect), [true, false]);
+  assert.equal(w.bridge.state.consent.state, 'declined');
+});
+
+test('the background refresh after a completed cancellation still ends a lost login', async () => {
+  const w = page();
+  await w.bridge.connect(); await w.bridge.act('走'); await settle();
+  const read = w.api.rule('GET /me', { hold: true, before: [401, 'unauthenticated'] });
+  assert.deepEqual(await w.bridge.cancel(), { requested: true });
+  await settle();
+  assert.equal(w.of('turn-void').length, 1);
+  assert.equal(read.held.length, 1);
+  read.release(); await settle();
+  assert.equal(w.bridge.state.status, Status.LOGIN);
+});
+
+test('cancelled while the player was signed out: that it had begun is known of the submission, also on the next page', async () => {
+  for (const next of [false, true]) {
+    const w = page(); await w.bridge.connect();
+    await w.bridge.act('走'); await settle(); w.api.run('t_1'); w.api.streams[0].send(1001, 'started'); await settle();
+    w.api.signOut(); await w.bridge.connect(); w.api.void('t_1', 'cancelled');
+    const v = next ? page({ api: w.api, who: null, recall: JSON.parse(JSON.stringify(w.bridge.remember())) }) : w;
+    w.api.signIn('p_a'); await v.bridge.connect(); await settle(80);
+    assert.deepEqual(v.of('turn-void').map((e) => [e.error.code, e.began]), [['cancelled', true]], String(next));
+  }
+});
+
+test('streamed endings carry the sequence of the accepted turn', async () => {
+  const w = page();
+  await w.bridge.connect();
+  await w.bridge.talk('守門人', '一');
+  await settle(); await finish(w);
+  await w.bridge.talk('守門人', '二');
+  await settle(); w.api.void('t_2', 'cancelled'); w.api.streams.at(-1).now(); await settle();
+  assert.deepEqual([w.of('turn-done')[0].seq, w.of('turn-void')[0].seq], [1, 2]);
+  w.bridge.close();
+});
+
+test('regression: bridge announce reconnection while still waiting for a character', async () => {
+  const w = page({ who: null });
+  w.api.signIn('p_a', { character: false });
+  w.holdNaps = true;
+  await w.bridge.connect();
+  w.api.down = true;
+  await w.bridge.connect();
+  w.api.down = false;
+  await w.bridge.connect();
+  assert.equal(w.bridge.state.status, Status.NO_CHARACTER);
+  assert.deepEqual(w.of('connection').map((e) => e.online), [false, true]);
+  w.api.player('p_a').character = true;
+  await w.bridge.connect();
+  assert.equal(w.bridge.state.status, Status.READY);
+  assert.equal(w.of('connection').length, 2);
+});
+
+test('a delayed list cannot bring back a trade after a newer turn ends', async () => {
+  const { api, bridge } = page();
+  api.otherTab('p_a', '買茶');
+  api.commit('t_1', '茶', { trade: { gave: '5', got: '茶' } });
+  const list = api.rule('GET /turns', { hold: true });
+  await bridge.connect(); await settle();
+  await bridge.act('走'); await settle();
+  api.commit('t_2');
+  api.streams[0].now(); await settle();
+  list.release(); await settle(100);
+  assert.equal(bridge.state.dealt, null);
+  bridge.close();
+});
+
+test('a missed turn delivered by stream before the list does not hide a newer trade', async () => {
+  const { api, bridge, of } = page();
+  await bridge.connect(); await settle();
+  await bridge.act('走'); await settle();
+  api.commit('t_1');
+  api.otherTab('p_a', '買茶');
+  api.commit('t_2', '茶', { trade: { gave: '5', got: '茶' } });
+  const list = api.rule('GET /turns', { hold: true });
+  await bridge.connect(); await settle();
+  api.streams[0].now(); await settle();
+  assert.deepEqual(of('turn-done').map((e) => e.turnId), ['t_1']);
+  list.release(); await settle(100);
+  assert.deepEqual(bridge.state.dealt, { id: 't_2', gave: '5', got: '茶' });
+  bridge.close();
+});
+
+test('the first reconnect reports both a missed turn and a newer trade from another tab', async () => {
+  const { api, bridge, of } = page();
+  await bridge.connect(); await settle();
+  await bridge.act('走'); await settle();
+  api.commit('t_1');
+  api.otherTab('p_a', '買茶');
+  api.commit('t_2', '茶', { trade: { gave: '5', got: '茶' } });
+  await bridge.connect(); await settle(100);
+  assert.deepEqual(of('turn-done').map((e) => e.turnId), ['t_1']);
+  assert.deepEqual(bridge.state.dealt, { id: 't_2', gave: '5', got: '茶' });
+  bridge.close();
+});
+
+test('another tab finishes around a delayed 409, on the first send or a retry', async () => {
+  for (const retry of [false, true]) for (const [order, reason, done] of [
+    ['finish focus reply', 'turn_in_progress', 1],
+    ['finish reply focus', 'turn_in_progress', 1],
+    ['reply finish focus', 'turn_in_progress', 1],
+    ['login finish reply', 'view_changed', 1],
+    ['finish login reply', 'view_changed', 0],                  // the new view never followed this turn
+    ['finish reply login', 'turn_in_progress', 1],
+    ['reply login finish', 'turn_in_progress', 1],
+    ['finish focus reply repeat', 'turn_in_progress', 1],
+  ]) {
+    const { api, bridge, of } = page();
+    const label = `${order}, retry=${retry}`;
+    await bridge.connect(); await settle();
+    if (retry) {
+      api.rule('POST /turns', { before: [503, 'world_paused'] });
+      await assert.rejects(bridge.act('走'), { code: 'world_paused' });
+      await settle();
+    }
+    api.otherTab('p_a', '買茶');
+    const held = api.rule('POST /turns', { hold: true });
+    const sent = bridge.act('走').catch((err) => err.code);
+    await settle();
+    for (const action of order.split(' ')) {
+      if (action === 'finish') { api.commit('t_1', '茶'); api.streams.at(-1)?.now(1); }
+      if (action === 'focus') await bridge.connect();
+      if (action === 'login') { api.signIn('p_a'); await bridge.connect(); }
+      if (action === 'reply') { held.release(); assert.equal(await sent, reason, label); }
+      if (action === 'repeat') {
+        api.rule('POST /turns', { before: [409, 'turn_in_progress', { details: { turn_id: 't_1' } }] });
+        await assert.rejects(bridge.act('走'), { code: 'turn_in_progress' });
+      }
+      await settle(80);
+    }
+    assert.deepEqual([of('state').at(-1).turnActive, bridge.state.turnActive, of('turn-done').map((e) => e.turnId)],
+      [false, false, done ? ['t_1'] : []], label);
+    if (retry) assert.equal(api.posts()[0].body.client_turn_id, api.posts()[1].body.client_turn_id, label);
+    assert.equal(api.turnsOf('p_a').length, 1, label);
+    bridge.close();
+  }
+});
+
+test('a refused combat order offers the available targets without sending one', async () => {
+  const w = page(), moves = ['攻擊石蟹', '攻擊野狼'];
+  await w.bridge.connect(); await settle();
+  w.api.rule('POST /turns', { before: [422, 'fight_move', { details: { moves } }] });
+  await assert.rejects(w.bridge.act('攻擊牠'));
+  assert.deepEqual(w.bridge.state.suggestions, moves);
+  w.bridge.close();
 });

@@ -6,10 +6,14 @@ zone_id: "zone-001"
 recommended_level: 5
 repeatable: false
 # 選填：until_flags（寫法和下面的 requires_flags 相同）：列出的旗標有任何一個成立，這個任務就結束，不再送給模型，它的旗標也不能再成立。
+# 選填：during（本區的事件 id，或「事件 id/階段 id」）：這個任務只在那件事進行時出現，例如 during: ["still-water/alarm"]。
+# 選填：afterwards（自己的旗標 → 一句話）：那個旗標成立的下一回合，玩家若還在場會看到什麼。不寫獎勵，也不寫下一步，例如
+# afterwards: {zone001_bell_restored: "老人把手貼在鐘上，等它完全不抖了才放開。"}
 # 選填：flag_rules（旗標的成立條件）。不寫就沒有條件：旗標只要規劃者判定玩家的行動夠格，隨時都能成立；
 #   但任務還在等前置旗標、或標題寫到還沒登場的 NPC 時，沒有 trigger 的旗標不能成立（有 trigger 的可以），所以建議每個旗標都寫 trigger。
+# 規則裡還可以寫 requires_any_flags：列出的旗標（至少兩個）有一個已成立就行，例如兩個結局之後都有的事；和 requires_flags 一起寫時兩邊都要滿足。
 # 要加條件時，取消下面整段的註解。鍵是旗標名稱（下方「世界編年史旗標」那一行宣告的，或在這裡直接宣告新的）。
-# 每條規則必須是 mapping，只接受這五個鍵，而且都選填；完全沒有條件就寫成 {}（例如 zone001_bell_restored: {}），不能留空。
+# 每條規則必須是 mapping，只接受下面這些鍵，而且都選填；完全沒有條件就寫成 {}（例如 zone001_bell_restored: {}），不能留空。
 # flag_rules:
 #   zone001_bell_restored:
 #     requires_flags: []   # 這些旗標都已成立才行（本區已宣告的旗標名稱，不能是它自己）

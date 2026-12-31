@@ -112,6 +112,24 @@ class Keys:
 
 # --------------------------------------------------------------------------------------------------- profiles as data
 
+class CatalogErrorTests(unittest.TestCase):
+    def test_catalog_queries_do_not_extend_cached_tracebacks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            catalog = ProfileCatalog.load(Path(tmp) / "profiles")
+        error = catalog.domains_error
+        self.assertIsNotNone(error)
+        individual = ProfileCatalog({}, {"standard_melee_v1": error}, None)
+        for source in (catalog, individual):
+            with self.subTest(source=source):
+                original = error.__traceback__
+                for _ in range(3):
+                    self.assertIn(str(error), source.audit_problem("standard_melee_v1"))
+                self.assertIs(error.__traceback__, original)
+                with self.assertRaises(ProfileError) as caught:
+                    source.get("standard_melee_v1")
+                self.assertEqual(caught.exception.missing, error.missing)
+
+
 class ProfileTests(unittest.TestCase):
     def test_every_profile_of_the_repository_loads_and_the_package_ships_the_same_files(self):
         shipped = sorted(p.name for p in default_dir().glob("*.yaml"))

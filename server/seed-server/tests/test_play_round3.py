@@ -428,7 +428,7 @@ class RecallCallTests(unittest.TestCase):
 
     def test_a_recall_call_given_up_holds_its_slot_and_its_player_until_it_returns(self):
         """A turn cancelled while its embedding or decision call runs: the call is given up (TimeoutError at once),
-        keeps its slot and makes its player `abandoned_by` until the upstream answers."""
+        keeps its slot and is its player's (`left_by`) until the upstream answers."""
         from theseed_server.play import ModelCalls
         for inner in (HeldEmbedding(), HeldDecision()):
             with self.subTest(model=type(inner).__name__):
@@ -437,9 +437,9 @@ class RecallCallTests(unittest.TestCase):
                 threading.Thread(target=lambda: (inner.started.wait(10), cancelled.set()), daemon=True).start()
                 with self.assertRaises(TimeoutError):
                     self.ask(model)
-                self.assertEqual((calls.live, calls.abandoned_by("p_me")), (1, True))
+                self.assertEqual((calls.live, calls.left_by("p_me")), (1, 1))
                 inner.release.set()
-                self.assertTrue(wait_for(lambda: calls.live == 0 and not calls.abandoned_by("p_me")))
+                self.assertTrue(wait_for(lambda: calls.live == 0 and not calls.left_by("p_me")))
 
     def test_a_recall_model_says_of_itself_what_it_says_and_binds_to_a_session_bounded(self):
         from theseed_server.play import DeadlineDecision, DeadlineEmbedding, ModelCalls
@@ -475,7 +475,7 @@ class RecallServiceTests(PlayCase):
         self.assertEqual(a.call("DELETE", f"/play/v1/turns/{turn_id}")[0], 202)
         turn = self.wait_turn(a, turn_id)
         self.assertEqual((turn["status"], turn["error"]["code"]), ("voided", "cancelled"))
-        self.assertTrue(self.service.calls.abandoned_by(a.player_id))
+        self.assertEqual(self.service.calls.left_by(a.player_id), 1)
         busy = self.assert_error(self.act(a, "#look 看看"), 503, "server_busy")
         self.assertIn("上一個回合", busy["message"])
         embedding.release.set()

@@ -4,6 +4,7 @@ import unittest
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 for src in sorted(HERE.parent.glob("*/src")):
@@ -26,6 +27,55 @@ def world():
 
 
 class UnseenEntityTests(unittest.TestCase):
+    def test_choices_share_one_scan_of_the_visible_history(self):
+        from theseed.session import engine
+        w = World(load_zone(MISTWEIR, "zones/zone-001"), start_minute=25)
+        w.npcs.append(replace(w.npcs[0], id="npc-wolf", name="白 狼"))
+        choices = ["去找白 狼", "問白 狼", "往前走"]
+        answer = {"narration": "風停了，堤邊的船靠了岸。", "present": [], "dialogue": [], "set_flags": [], "choices": choices}
+        session = Session(w, SimpleNamespace(configured=True, chat_json=lambda *args, **kw: answer), plan=False, attempts=1)
+        history = [{"role": "user", "content": "岸" * 2000 + "白"}, {"role": "assistant", "content": "狼"}]
+        original = engine._NameSet.in_text
+        scans = []
+
+        def counted(people, text, *args, **kw):
+            if kw.get("calling") and answer["narration"] in text:
+                scans.append(text)
+            return original(people, text, *args, **kw)
+
+        for messages, hidden in ((history, ()), (history, (1,)), (history[:1], ()),
+                                 ([history[0], {"role": "assistant", "content": "鳥"}], ()), ([], ()), (history, ())):
+            with self.subTest(length=len(messages), hidden=hidden):
+                session.history, session.withheld = messages.copy(), frozenset(hidden)
+                seen = "\n".join(m["content"] for m in session.told_history())
+                expected = [c for c in choices if not unseen_entities(c, world_entity_names(w), seen)]
+                scans.clear()
+                with mock.patch.object(engine._NameSet, "in_text", counted):
+                    result = session.act("我沿著堤走。")
+                self.assertEqual(result.choices, tuple(expected), result.notes)
+                self.assertEqual(len(scans), 1)
+        for names, offered in ((set(), choices), ({"白 狼"}, [])):
+            answer["choices"] = offered
+            session.history = history.copy()
+            scans.clear()
+            with mock.patch.object(engine, "world_entity_names", return_value=names), mock.patch.object(engine._NameSet, "in_text", counted):
+                session.act("我沿著堤走。")
+            self.assertFalse(scans)
+
+    def test_only_a_chosen_action_can_introduce_a_name(self):
+        w = World(load_zone(MISTWEIR, "zones/zone-001"), start_minute=25)
+        w.npcs.append(replace(w.npcs[0], id="npc-wolf", name="白狼"))
+        answer = {"narration": "風停了，堤邊的船靠了岸。", "present": [], "dialogue": [], "set_flags": [],
+                  "choices": ["往前走", "回頭看", "問白狼"]}
+        for selected in ("往前走", "去找白狼"):
+            with self.subTest(selected=selected):
+                session = Session(w, SimpleNamespace(configured=True, chat_json=lambda *args, **kw: answer), plan=False, attempts=1)
+                session.history = [{"role": "user", "content": "看海"},
+                                   {"role": "assistant", "content": "浪打上岸。\n\n你可以：往前走／去找白狼"}]
+                result = session.act(selected)
+                self.assertTrue(result.committed, result.notes)
+                self.assertEqual("問白狼" in result.choices, selected == "去找白狼")
+
     def test_name_comparisons_ignore_marks_but_respect_words(self):
         from theseed.core.text import legacy_name_key, tells_of
         for a, b in (("İvan", "Ivan"), ("Ivan", "I\u0307van")):
@@ -317,10 +367,10 @@ class CharacterBlockTests(unittest.TestCase):
 
     def test_the_character_is_a_json_block_before_the_players_line(self):
         from theseed.session import prompts
-        from unittest import mock
-        world = SimpleNamespace(places={}, elsewhere=(), last_reply="", zone=SimpleNamespace(readme_body=""))
+        world = SimpleNamespace(places={}, elsewhere=(), last_reply="", clock_rate=None, meanwhile=None, foes={}, zone=SimpleNamespace(readme_body="", carries=(), items=None))
         with mock.patch.object(prompts, "scene_state", return_value={}), \
                 mock.patch.object(prompts, "npc_roster", return_value=[]), \
+                mock.patch.object(prompts, "living_sections", return_value=[]), \
                 mock.patch.object(prompts, "quest_board", return_value=[]), \
                 mock.patch.object(prompts, "settable_flag_descriptions", return_value=[]):
             text = prompts.build_turn_message(world, "四處看看", False,

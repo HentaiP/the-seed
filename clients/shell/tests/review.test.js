@@ -55,11 +55,11 @@ test('the same player comes back and has written nothing: the draft is in the in
   input(p).write('甲的話'); await p.press('talk', '離開');
   p.api.signOut(); await look(p); assert.equal(p.told.at(-1), PUT_AWAY); assert.doesNotMatch(p.told.join(), /的對話有草稿/);
   p.api.signIn('p_a'); await look(p);
-  assert.match(p.told.join(), /守門人的對話有草稿/);
+  assert.match(p.told.join(), /與守門人的對話有草稿/);
   await meet(p); assert.equal(input(p).value, '甲的話');
 });
 
-test('words on their way when the sign-in ends: they come back to that player only', async () => {
+test('words on their way when the sign-in ends: a doubtful turn never comes back as a draft', async () => {
   const p = await talking({ scenes: HERE });
   await say(p, '在嗎'); p.api.void('t_1', 'server_restarted'); p.api.streams.at(-1).now(); await pass(120);
   const late = p.api.rule('GET /turns/t_1', { hold: true });     // asked about before they are sent again
@@ -67,7 +67,7 @@ test('words on their way when the sign-in ends: they come back to that player on
   p.api.signOut(); await look(p); late.release(); await pass(160);
   assert.doesNotMatch(body(p), /在嗎/);
   p.api.signIn('p_a'); await look(p); await pass(100);
-  assert.equal(input(p).value, '在嗎');
+  assert.equal(input(p).value, '');
 });
 
 test('a guest writes after a player was out, and the page goes: both are kept apart, and each for as long as it is old', async () => {
@@ -220,14 +220,19 @@ test('the text client is one press away at the door, whatever is shown there', a
   assert.deepEqual([...views].sort(), ['front', 'name', 'not_member', 'travel']);
 });
 
-test('pressed while it loads: that it opens by itself is said, and the button is done', async () => {
-  const p = await open({ who: null, supports: { progress: true } });
+test('pressed while it loads: the button says that it opens by itself, and keeps the focus; that is heard as well, and to sign in can still be chosen', async () => {
+  const p = await open({ who: null, scenes: HERE, supports: { progress: true } });
   p.link.progress(0.3); await pass();
-  const before = text(p, 'door');
-  await p.press('door', '先逛逛');
-  const button = p.$('door').querySelectorAll('button').find((b) => b.textContent === '先逛逛');
-  assert.ok(button.disabled && !main(p).disabled);
-  assert.notEqual(text(p, 'door'), before);
+  const all = () => p.$('door').querySelectorAll('button').map((b) => [b.textContent, b.disabled, b.getAttribute('aria-disabled')]);
+  const heard = () => p.$('door').querySelector('.load').textContent; assert.equal(heard(), '載入中 30%');
+  const at = p.$('door').querySelectorAll('button')[1]; at.focus(); at.click(); await pass();
+  assert.deepEqual(all(), [['Discord 登入', false, null], ['載入後自動進場', false, 'true']]); assert.ok(p.document.activeElement === at);
+  assert.equal(p.$('door').querySelector('.load').getAttribute('role'), 'status'); assert.equal(heard(), '載入中 30%載入後自動進場');
+  at.click(); p.link.progress(0.6); await pass(); assert.deepEqual(all()[1], ['載入後自動進場', false, 'true']);
+  main(p).click(); await pass(); assert.equal(p.windows.length, 1); assert.equal(all()[1][0], '先逛逛登入才能說話');           // (now they sign in: it does not open by itself)
+  p.link.progress(1); await pass(); assert.equal(state(p), 'door');
+  const q = await open({ who: null, supports: { progress: true } }); q.link.progress(0.3); await pass(); await q.press('door', '先逛逛');
+  q.link.failed(); await pass(); await q.press('door', '重試'); q.load(); await pass(120); q.link.progress(1); await pass(); assert.equal(state(q), 'walk');       // (asked for once: also of the scene that is loaded again)
 });
 
 // ───────────────────────────────── 5: offline is not signed out
@@ -244,7 +249,7 @@ test('loaded again without a connection: drafts and what is under way are there 
   assert.ok(JSON.stringify(kept).includes('送到一半'));
   down.stop();
   p = await again(p); await p.door(); await meet(p);
-  assert.equal(input(p).value, '送到一半');
+  assert.equal(input(p).value, '');
 });
 
 test('the sign-in opens in another window: what is written is in the tab by then, in case this page does not live to see its end', async () => {
@@ -297,7 +302,32 @@ test('an answer nobody has heard is said to go too', async () => {
   await say(p, '在嗎'); await p.press('talk', '離開'); await answer(p);
   await menu(p); p.$('menu').querySelectorAll('button').at(-1).click(); await pass();
   assert.equal(p.api.count('POST /auth/logout'), 0);
-  assert.match(text(p, 'toast'), /未讀/);
+  assert.match(text(p, 'menu'), /未讀/);
+});
+
+test('what goes with signing out is said in the window, and anew each time the menu is there again, or when it is more by now', async () => {
+  const p = await talking(); const out = async () => { p.$('menu').querySelectorAll('button').at(-1).click(); await pass(); };
+  const note = () => p.$('menu').querySelector('.menu-note'); const gone = () => p.api.count('POST /auth/logout');
+  p.link.carries(true); await say(p, '在嗎'); await p.press('talk', '離開');
+  await menu(p); await out(); assert.match(note().textContent, /登出會清除本層進度。/); assert.equal(note().getAttribute('role'), 'alert'); assert.equal([...note().parentNode.children].at(-2).textContent, '登出');
+  assert.ok(p.$('toast').hidden); assert.doesNotMatch(p.told.join(), /登出/);                          // (nothing of it is outside the window)
+  await p.press('menu', '設定'); await p.press('menu', '返回選單'); assert.equal(note(), null);
+  await out(); assert.equal(gone(), 0); assert.match(note().textContent, /登出會清除本層進度。/);
+  await answer(p); await out(); assert.equal(gone(), 0); assert.match(note().textContent, /登出會清除本層進度、未讀回覆。/); assert.equal(p.$('menu').querySelectorAll('.menu-note').length, 1);
+  await out(); assert.equal(gone(), 1); await pass(120);
+});
+
+test('the question about the data from the settings, closed again: one is at its line, and the scene has the keys once the menu is closed', async () => {
+  const api = playApi({ ids: true }); api.signIn('p_a').consent = { state: 'declined', version: 1, current_version: 1, question: '可以嗎？', notice: '說明' };
+  for (const how of ['closed', 'answered']) {
+    const p = await inside({ api, who: null, slow: how === 'closed' }); p.$('btn-menu').dispatchEvent({ type: 'click', detail: 0, preventDefault() {} }); await pass(); await p.press('menu', '設定'); await p.press('menu', '資料使用');
+    assert.ok(p.$('consent-dialog').open && p.iframe.inert);
+    if (how === 'closed') p.$('btn-consent-close').onclick(); else { await pass(); p.$('btn-consent-agree').click(); }
+    await pass(160); assert.ok(!p.$('consent-dialog').open); assert.equal(p.document.activeElement.textContent, '資料使用', how); assert.equal(p.$('menu').getAttribute('aria-label'), '設定');
+    for (let i = 0; i < 2; i += 1) { p.document.activeElement.key('Escape'); await pass(); }
+    assert.ok(p.$('menu').hidden); assert.equal(p.document.activeElement.id, 'btn-menu'); p.document.activeElement.key('F6'); await pass();
+    assert.ok(!p.iframe.inert); assert.equal(p.shell.keys.holder, 'scene'); p.shell.dispose();
+  }
 });
 
 test('the sign-in ends while the menu is open: it says who is here now', async () => {
@@ -372,7 +402,7 @@ test('nobody answers the look before a repeat: it ends after a while, and the pa
   p.api.rule('GET /me', { hold: true, times: 1e6 });
   await say(p, '在嗎'); await pass(600);
   assert.ok(p.shell.player.keep());
-  assert.equal(input(p).value, '在嗎');
+  assert.equal(input(p).value, '');
 });
 
 test('a scene whose review was taken back goes from an open page too', async () => {
@@ -406,6 +436,39 @@ for (const result of [[401, 'unauthenticated'], [503, 'logged_out_unsaved']]) {
     if (result[0] === 503) assert.match(p.told.at(-1), /已登出.*重試/);
   });
 }
+
+test('character generation: same account, new sign-in, with and without a reset while away', async () => {
+  for (const change of ['login', 'remake', 'legacy']) {
+    const api = playApi({ ids: true }); api.generations = change !== 'legacy';
+    const p = await talking({ scenes: HERE, api });
+    input(p).write('之前的草稿');
+    p.window.dispatchEvent(event('pagehide'));
+    const tab = p.window.sessionStorage;
+    const saved = tab.getItem(KEY);
+    assert.match(saved, /之前的草稿/);
+    assert.ok(!saved.includes(api.view()) && !saved.includes('csrf'));
+    if (api.generations) assert.match(JSON.parse(saved).turns.character_generation, /^[a-f0-9]{32}$/);
+    p.shell.dispose();
+    if (change === 'remake') api.reset('p_a');
+    api.generations = true;
+    api.signIn('p_a');
+    const q = await open({ scenes: HERE, api, who: null, tab });
+    assert.equal(q.shell.book.draft('守門人').text, change === 'login' ? '之前的草稿' : '', change);
+    assert.equal(api.posts().length, 0);
+    q.shell.dispose();
+  }
+});
+
+test('character generation: making a first character does not lose their own draft', async () => {
+  const api = playApi({ ids: true }); api.generations = true;
+  api.signIn('p_a', { character: false });
+  const p = await talking({ scenes: HERE, api, who: null });
+  input(p).write('還沒送出的話');
+  const q = await again(p);
+  await q.shell.bridge.createCharacter('旅人甲', '紅髮');
+  api.signIn('p_a'); await look(q);
+  assert.equal(q.shell.book.draft('守門人').text, '還沒送出的話');
+});
 
 test('a draft kept before a first character survives a reload and the player can still make one', async () => {
   const api = playApi({ ids: true }); api.signIn('p_a').character = false;
@@ -466,4 +529,187 @@ test('an older tab with no character flag keeps the draft before first creation'
   assert.equal(q.shell.book.draft('守門人').text, '還沒說');
   await q.shell.bridge.createCharacter('旅人甲');
   assert.equal(api.player('p_a').name, '旅人甲');
+});
+
+test('R7: taking up another tab’s turn leaves a cancelled draft in place', async () => {
+  const p = await talking({ scenes: HERE });
+  await say(p, '問路');
+  await p.press('foot', '取消'); await pass(160);
+  assert.equal(input(p).value, '問路');
+  p.api.otherTab('p_a', '我對守門人說：「早安」');
+  await look(p); await answer(p, 't_2');
+  assert.equal(input(p).value, '問路');
+  const q = await again(p);
+  assert.equal(q.shell.book.draft('守門人').text, '問路');
+});
+
+test('R7: another sign-in keeps a live conversation, a pending claim and an in-flight drink', async () => {
+  const api = playApi({ ids: true }); api.generations = true;
+  const me = api.signIn('p_a');
+  me.hunts = [{ foe: '山豬', hp: 160, strike: 62, through: 70, left: 2 }];
+  me.loop = { potion: { name: '回復藥水', left: 2, heals: 200 }, hand: '', rest: null, learned: [] };
+  let resume;
+  const p = await inside({ api, who: null, supports: { hunts: true, loop: true }, scenes: list({ foes: { boar: '山豬' } }),
+    hunts: { wait: () => new Promise((go) => { resume = go; }) } });
+  api.rule(/\/won$/, { before: [409, 'hunt_too_soon'] });
+  p.link.hunt('boar'); await pass(); p.link.beaten('boar'); await pass(160);
+  assert.equal(typeof resume, 'function');
+  const slow = api.rule('POST /drinks', { hold: true });
+  p.link.life(44); p.link.drank(1); await pass(160);
+  assert.equal(me.loop.potion.left, 1);
+  await meet(p); await say(p, '問路');
+  const stream = api.streams.at(-1), talk = p.shell.talk;
+  api.signIn('p_a'); await look(p);
+  slow.release(); resume(); await pass(240);
+  assert.deepEqual([me.hunts[0].left, p.sceneSaid('drunk'), stream.signal.aborted, talk === p.shell.talk], [1, [[1, true]], false, true]);
+  assert.equal(api.count('POST /drinks'), 1);
+  assert.equal(api.requests.filter((r) => r.line.endsWith('/won')).at(-1).view, api.view());
+  await answer(p, stream.turnId);
+});
+
+test('R7: a drink refused for an old view is retried only for the same character', async () => {
+  for (const change of ['login', 'remake', 'other']) {
+    const api = playApi({ ids: true }); api.generations = true;
+    const me = api.signIn('p_a');
+    me.loop = { potion: { name: '回復藥水', left: 2, heals: 200 }, hand: '', rest: null, learned: [] };
+    const p = await inside({ api, who: null, supports: { loop: true } });
+    if (change === 'remake') api.reset('p_a');
+    api.signIn(change === 'other' ? 'p_b' : 'p_a');
+    p.link.drank(1); await pass(240);
+    const posts = api.requests.filter(r => r.line === 'POST /drinks');
+    assert.equal(posts.length, change === 'login' ? 2 : 1, change);
+    assert.equal(new Set(posts.map(r => r.body.id)).size, 1);
+    if (change === 'login') assert.deepEqual([me.loop.potion.left, p.sceneSaid('drunk')], [1, [[1, true]]]);
+    p.shell.dispose();
+  }
+});
+
+test('R8: another tab’s turn settles during take-up without consuming the cancelled draft', async () => {
+  const p = await talking({ scenes: HERE });
+  await say(p, '問路');
+  await p.press('foot', '取消'); await pass(160);
+  assert.equal(input(p).value, '問路');
+  p.api.otherTab('p_a', '我對守門人說：「早安」');
+  p.api.rule('GET /turns/t_2', { first: () => p.api.commit('t_2') });
+  await look(p);
+  assert.equal(input(p).value, '問路');
+  const q = await again(p);
+  assert.equal(q.shell.book.draft('守門人').text, '問路');
+});
+
+test('R8: pagehide keeps the submission id of the input, not the first matching text', async () => {
+  const p = await talking({ scenes: HERE });
+  const pending = p.api.rule('POST /turns', { hold: true });
+  await say(p, '問路');
+  const id = p.shell.book.waiting.id;
+  const remember = p.shell.bridge.remember;
+  p.shell.bridge.remember = (...args) => {
+    const turns = remember(...args);
+    turns.unsettled.unshift({ ...turns.unsettled[0], id: 'earlier', clientTurnId: 'earlier' });
+    return turns;
+  };
+  p.window.dispatchEvent(event('pagehide'));
+  const saved = JSON.parse(p.window.sessionStorage.getItem(KEY));
+  pending.release(); await pass(160);
+  assert.ok(saved.turns.unsettled.some((x) => x.id === id && x.words === '問路'));
+  assert.equal(saved.words?.drafts.length ?? 0, 0);
+});
+
+test('R10: tab data from an older page cannot restore its unresolved submission', async () => {
+  const p = await talking({ scenes: HERE });
+  p.api.rule('POST /turns', { before: 'network' });
+  await say(p, '買燈');
+  p.window.dispatchEvent(event('pagehide'));
+  const tab = p.window.sessionStorage;
+  const kept = JSON.parse(tab.getItem(KEY));
+  const { id } = kept.turns.unsettled[0];
+  const draft = { mode: 'talk', text: '買燈' };
+  kept.words = { drafts: [['守門人', { ...draft, from: { ...draft, ids: [id] } }]], failed: [] };
+  tab.setItem(KEY, JSON.stringify(kept));
+  p.shell.dispose(); const q = await open({ scenes: HERE, api: p.api, who: null, tab }); await q.door(); await meet(q);
+  assert.equal(input(q).value, '');
+  assert.equal(q.api.posts().length, 1);
+});
+
+for (const before of [null, [422, 'fight_move'], [401, 'unauthenticated']]) {
+  test(`R11: reload after ${before?.[1] ?? 'cancel before send'} keeps the draft and its id`, async () => {
+    const p = await talking({ scenes: HERE, popup: false });
+    if (before) {
+      p.api.rule('POST /turns', { before });
+      await say(p, '問路');
+    } else {
+      const check = p.api.rule('GET /session', { hold: true });
+      await look(p);
+      await say(p, '問路');
+      await p.press('foot', '取消');
+      check.release(); await pass(160);
+    }
+    const { clientTurnId } = p.shell.bridge.remember().unsettled[0];
+    assert.equal(p.api.posts().length, before ? 1 : 0);
+    const q = await again(p, { who: 'p_a' });
+    await q.door(); await meet(q);
+    assert.equal(input(q).value, '問路');
+    await say(q, '問路');
+    assert.deepEqual(q.api.posts().map((r) => r.status), before ? [before[0], 202] : [202]);
+    assert.equal(q.api.posts().at(-1).body.client_turn_id, clientTurnId);
+  });
+}
+
+async function busy(reason) {
+  let resume;
+  const sleep = (ms) => new Promise((go) => { if (ms === 1000) resume = go; });
+  const p = await talking({ scenes: HERE, player: { bridge: { sleep } } });
+  p.api.rule('POST /turns', { before: [503, 'server_busy', { details: { reason } }] });
+  await say(p, '問路');
+  assert.equal(typeof resume, 'function');
+  return { p, resume };
+}
+
+for (const reason of ['last_turn', 'full', 'maintenance']) {
+  test(`R11: reload during ${reason} restores the typed submission, not a second copy`, async () => {
+    const { p } = await busy(reason);
+    const { id, clientTurnId } = p.shell.bridge.remember().unsettled[0];
+    const q = await again(p);
+    await q.door(); await meet(q);
+    assert.equal(input(q).value, '問路');
+    assert.deepEqual(q.shell.book.draft('守門人').from.ids, ['k' + id]);
+    assert.equal(q.api.posts().length, 1);
+    await say(q, '問路');
+    assert.deepEqual(q.api.posts().map((r) => r.body.client_turn_id), [clientTurnId, clientTurnId]);
+    assert.equal(q.api.turnsOf('p_a').length, 1);
+  });
+}
+
+test('R11: a newer draft wins during a retry delay', async () => {
+  const { p } = await busy('full');
+  p.shell.book.write('守門人', { text: '新稿' });
+  const q = await again(p);
+  await q.door(); await meet(q);
+  assert.equal(input(q).value, '新稿');
+});
+
+test('R11: a hidden tab retires the saved retry draft before another POST leaves', async () => {
+  const { p, resume } = await busy('full');
+  const saved = () => JSON.parse(p.window.sessionStorage.getItem(KEY));
+  p.document.visibilityState = 'hidden';
+  p.document.dispatchEvent(event('visibilitychange'));
+  assert.equal(saved().words?.drafts[0]?.[1].text, '問路');
+  const late = p.api.rule('POST /turns', { hold: true });
+  resume(); await pass(160);
+  assert.equal(p.api.posts().length, 2);
+  assert.equal(saved().turns.unsettled[0].refused, false);
+  assert.equal(saved().words?.drafts.length ?? 0, 0);
+  late.release(); await pass(160);
+});
+
+test('R11: a hidden tab keeps a refusal that arrives after it was hidden', async () => {
+  const p = await talking({ scenes: HERE, player: { bridge: { sleep: () => new Promise(() => {}) } } });
+  const late = p.api.rule('POST /turns', { hold: true, before: [503, 'server_busy', { details: { reason: 'full' } }] });
+  await say(p, '問路');
+  p.document.visibilityState = 'hidden';
+  p.document.dispatchEvent(event('visibilitychange'));
+  late.release(); await pass(160);
+  const saved = JSON.parse(p.window.sessionStorage.getItem(KEY));
+  assert.equal(saved.turns.unsettled[0].refused, true);
+  assert.equal(saved.words.drafts[0][1].text, '問路');
 });

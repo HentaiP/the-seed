@@ -140,7 +140,7 @@
             "name": "AI エージェントはどうやって安全にワールド領域を作成できますか？",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "オフライン JSON-RPC 2.0 stdio の seed-mcp と Docker HTTP 版 seed-server はすべて読み取り／検証専用で（scaffold_zone は内容を返すだけ、validate_zone_files は検証後に破棄されるプライベート一時ディレクトリのみ使用）、サーバー側はワールドパックへ書き込みません。「ドラフト生成 → 一時検証 → 合格後にエージェントが書き込み」のフローで動作します。kernel/skills/the-seed-kernel/SKILL.md と10本の参照ドキュメントも同梱しています。"
+              "text": "オフライン JSON-RPC 2.0 stdio の seed-mcp と Docker HTTP 版 seed-server はすべて読み取り／検証専用で（scaffold_zone は内容を返すだけ、validate_zone_files は検証後に破棄されるプライベート一時ディレクトリのみ使用）、サーバー側はワールドパックへ書き込みません。「ドラフト生成 → 一時検証 → 合格後にエージェントが書き込み」のフローで動作します。kernel/skills/the-seed-kernel/SKILL.md と13本の参照ドキュメントも同梱しています。"
             }
           }
         ]
@@ -395,8 +395,8 @@
             <div class="sim-controls">
               <label for="nexus-target-select">元ワールド：無魔法・垂直浮遊城 → 移行先ルールセット</label>
               <select id="nexus-target-select" class="sim-select">
-                <option value="ballistic_frontier">SF弾道フロンティア（energy_blade 85%）</option>
-                <option value="winged_fantasy">有翼ファンタジー大陸（direct 100%）</option>
+                <option value="ballistic_frontier">SF弾道フロンティア（photon_melee_blade 85%）</option>
+                <option value="winged_fantasy">有翼ファンタジー大陸（melee_blade 95%）</option>
                 <option value="social_crafting_v1">Townplace 群島（social_crafting_v1 · 85%）</option>
               </select>
               <div id="nexus-skill-rows" aria-live="polite"></div>
@@ -525,6 +525,7 @@
 cd the-seed
 
 python scripts/validate_world.py
+python -m pip install pyyaml
 python scripts/nexus_convert.py --test
 python scripts/nexus_convert.py --demo</pre>
           </div>
@@ -571,7 +572,7 @@ server/run_linux.sh &lt;packs_dir&gt; &lt;config_dir&gt; &lt;data_dir&gt;</pre>
           </details>
           <details class="faq-item">
             <summary>AI エージェントはどうやって安全にワールド領域を作成できますか？</summary>
-            <p>オフライン JSON-RPC 2.0 stdio の seed-mcp と Docker HTTP 版 seed-server はすべて読み取り／検証専用で（scaffold_zone は内容を返すだけ、validate_zone_files は検証後に破棄されるプライベート一時ディレクトリのみ使用）、サーバー側はワールドパックへ書き込みません。「ドラフト生成 → 一時検証 → 合格後にエージェントが書き込み」のフローで動作します。kernel/skills/the-seed-kernel/SKILL.md と10本の参照ドキュメントも同梱しています。</p>
+            <p>オフライン JSON-RPC 2.0 stdio の seed-mcp と Docker HTTP 版 seed-server はすべて読み取り／検証専用で（scaffold_zone は内容を返すだけ、validate_zone_files は検証後に破棄されるプライベート一時ディレクトリのみ使用）、サーバー側はワールドパックへ書き込みません。「ドラフト生成 → 一時検証 → 合格後にエージェントが書き込み」のフローで動作します。kernel/skills/the-seed-kernel/SKILL.md と13本の参照ドキュメントも同梱しています。</p>
           </details>
         </div>
       </div>

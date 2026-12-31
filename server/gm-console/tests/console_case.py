@@ -29,7 +29,7 @@ GM = "gm@example.com"
 #: a Discord id as they are, eighteen digits: four of them turn up in a hash or an id of a log by chance
 STONE_DISCORD = "100100100100100100"
 #: the writes that are about one character of a player: the page sends which one it showed
-ABOUT_A_CHARACTER = re.compile(r"\A(/api/players/p_[0-9a-f]{20})/(?:reset|delete-actions|move)\Z")
+ABOUT_A_CHARACTER = re.compile(r"\A(/api/players/p_[0-9a-f]{20})/(?:reset|delete-actions|move|content)\Z")
 
 
 def new_op(at: float) -> str:

@@ -520,7 +520,7 @@ def _link_below(path: Path, root) -> bool:
         return False
 
 
-def read_limited(path: Path, limit: int, root=None) -> bytes:
+def read_limited(path: Path, limit: int, root=None, *, record: bool = True) -> bytes:
     """At most `limit + 1` bytes of the file at `path`: one more than the caller accepts, so a file that is too large is
     recognised without reading the rest of it. With `root` (the trusted pack root, a PackRoot or a path) `path` must lie
     plainly below it, every component a plain name (OSError EXDEV or EINVAL before anything is opened, whatever the
@@ -531,7 +531,8 @@ def read_limited(path: Path, limit: int, root=None) -> bytes:
     every component is looked at with lstat first (`_fallback_kind`: a link on the way or at the end, or anything but a
     regular file at the end, is refused) and the file is then opened by path, without following a link where the
     platform can say so, and checked with fstat: the race between the look and the open remains. Without `root` it is
-    the caller's own file, read the same bounded way (a regular file only, never waiting on a FIFO). Raises OSError
+    the caller's own file, read the same bounded way (a regular file only, never waiting on a FIFO). `record` False: a look
+    at a file that may be nobody's here, which is not among the `reads` of the root. Raises OSError
     (ValueError for a closed root)."""
     _live(root)
     if root is None:
@@ -550,7 +551,7 @@ def read_limited(path: Path, limit: int, root=None) -> bytes:
             raise OSError(errno.ELOOP if kind == "link" else errno.ENOENT if kind is None else errno.EINVAL,
                           "not a regular file below the root", str(path))
         data = _read_regular(_base(root).joinpath(*parts), limit)
-    if isinstance(root, PackRoot) and root.reads is not None and len(data) <= limit:
+    if record and isinstance(root, PackRoot) and root.reads is not None and len(data) <= limit:
         root.reads["/".join(parts)] = "sha256:" + hashlib.sha256(data).hexdigest()
     return data
 

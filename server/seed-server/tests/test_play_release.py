@@ -506,6 +506,29 @@ class WhoseRecordTests(ReleaseCase):
                 self.assertEqual(list((self.data / "play" / "quarantine").iterdir()), [])
                 self.stopper()
 
+    def test_cross_generation_copies(self):
+        a, b, _ = self.with_a_conversation()
+        self.start()
+        self.play_turn(a, "#look 看看")
+        self.stopper()
+        folder = self.data / "play" / "quarantine"
+        folder.mkdir(exist_ok=True)
+        copy = self.play_file(f"turns/{a.player_id}.json")
+        del copy["turns"][0]["player_id"]  # damaged record; only the envelope can still identify it
+        name = f"quarantine/{b.player_id}.json.{int(self.now())}"
+        self.write_play_file(name + ".1.turns.bad", copy)
+        self.write_play_file(name + ".2.support.bad", self.play_file(f"support/{a.player_id}.json"))
+        copy.pop("player_id", None)
+        unknown = name + ".3.turns.bad"
+        self.write_play_file(unknown, copy)
+        self.start()
+        self.service.reset_character(a.player_id)
+        self.service.create_character(a.player_id, {"name": "阿石"})
+        self.restart()
+        result = self.service.delete_actions(a.player_id)
+        self.assertEqual((result["set_aside"], result.get("unattributed")), (2, 1))
+        self.assertEqual(list(folder.iterdir()), [self.data / "play" / unknown])
+
     def test_a_deletion_takes_the_players_turns_set_aside_under_anothers_name(self):
         self.play_overrides = {}
         self.start()
@@ -562,6 +585,27 @@ class WhoseRecordTests(ReleaseCase):
             deleting.join(20)
         self.assertEqual(done[0]["messages"], 1)
 
+    def test_unattributed_quarantine_is_reported_without_guessing_or_logging_words(self):
+        a, b, _ = self.with_a_conversation()
+        self.start()
+        sent = b.call("POST", "/play/v1/support/messages", {"client_message_id": str(uuid.uuid4()), "text": "小滿的信"})
+        self.wait_message(b, sent[3]["message"]["id"])
+        self.stopper()
+        folder = self.data / "play" / "quarantine"
+        folder.mkdir(exist_ok=True)
+        both = [self.play_file(f"support/{p.player_id}.json")["messages"][0] for p in (a, b)]
+        for suffix, messages in (("a", both), ("b", [{"id": "unknown", "text": "陌生信件"}])):
+            self.write_play_file(f"quarantine/other.json.{int(self.now())}.{suffix}.support.bad", {"messages": messages})
+        self.start()
+        result = self.service.delete_actions(a.player_id)
+        self.assertEqual(result.get("unattributed"), 2)
+        self.assertEqual(len(list(folder.glob("*.bad"))), 2)
+        self.assertNotIn("陌生信件", self.log.getvalue())
+        self.assertNotIn("小滿的信", repr(result))
+        self.restart()
+        self.assertEqual(self.service.delete_actions(b.player_id).get("unattributed"), 2)
+        self.assertEqual(len(list(folder.glob("*.bad"))), 2)
+
     def test_erasures_can_be_read_past_the_old_size_limit(self):
         self.start()
         entry = {"player_id": "p_test", "kind": "delete", "at": "2026-12-20T03:00:00Z"}
@@ -581,10 +625,10 @@ class WhoseRecordTests(ReleaseCase):
         self.write_play_file(name, old)
         read = play_module.Files.read_there
 
-        def denied(files, rel, **kw):
+        def denied(files, rel, *args, **kw):
             if rel == name:
                 raise PermissionError
-            return read(files, rel, **kw)
+            return read(files, rel, *args, **kw)
 
         with mock.patch.object(play_module.Files, "read_there", denied):
             self.start()
@@ -625,6 +669,104 @@ class WhoseRecordTests(ReleaseCase):
         self.assertEqual(self.service.delete_actions(a.player_id)["set_aside"], 1)
         self.assertFalse((self.data / "play" / name).exists())
 
+    def test_unrepresentable_number_preserves_the_legacy_copy_and_its_evidence(self):
+        a, b, _ = self.with_a_conversation()
+        self.start()
+        sent = b.call("POST", "/play/v1/support/messages", {"client_message_id": str(uuid.uuid4()), "text": "小滿的信"})
+        self.wait_message(b, sent[3]["message"]["id"])
+        self.stopper()
+        old = self.play_file(f"support/{a.player_id}.json")
+        del old["player_id"]
+        name = f"quarantine/{b.player_id}.json.{int(self.now())}.12345678.support.bad"
+        path = self.data / "play" / name
+        path.parent.mkdir(exist_ok=True)
+        raw = (json.dumps(old)[:-1] + ',"extra":1e400}').encode()
+        path.write_bytes(raw)
+        self.start()
+        self.assertEqual(path.read_bytes(), raw)
+        self.service.sweep_retention()
+        self.assertEqual(path.read_bytes(), raw)
+        self.assertEqual(self.service._unmatched, {old["messages"][0]["id"]: a.player_id})
+        self.assertEqual(self.service.delete_actions(a.player_id)["set_aside"], 1)
+        self.assertFalse(path.exists())
+
+    def test_full_inbox_skips_the_oldest_if_it_identifies_a_copy(self):
+        a, b, _ = self.with_a_conversation()
+        old = self.play_file(f"support/{a.player_id}.json")
+        del old["player_id"]
+        name = f"quarantine/{b.player_id}.json.{int(self.now())}.12345678.support.bad"
+        path = self.data / "play" / name
+        path.parent.mkdir(exist_ok=True)
+        raw = (json.dumps(old)[:-1] + ',"extra":1e400}').encode()
+        path.write_bytes(raw)
+        self.start()
+        client = self.login("1001")
+        with mock.patch.object(play_module, "SUPPORT_RECORDS_KEPT", 2):
+            for text in ("第二封", "第三封"):
+                self.clock[0] += 60
+                sent = client.call("POST", "/play/v1/support/messages", {"client_message_id": str(uuid.uuid4()), "text": text})
+                self.assertEqual(sent[0], 202)
+                self.wait_message(client, sent[3]["message"]["id"])
+        kept = self.play_file(f"support/{a.player_id}.json")["messages"]
+        self.assertEqual([m["id"] for m in kept], [old["messages"][0]["id"], sent[3]["message"]["id"]])
+        self.assertEqual(path.read_bytes(), raw)
+        self.assertEqual(self.service.delete_actions(a.player_id)["set_aside"], 1)
+        self.assertFalse(path.exists())
+
+    @unittest.skipUnless(os.scandir in os.supports_fd, "requires descriptor directory scans")
+    def test_large_quarantine_can_shrink_without_guessing_ownership(self):
+        a, b, _ = self.with_a_conversation()
+        self.start()
+        folder = self.data / "play" / "quarantine"
+        folder.mkdir(exist_ok=True)
+        old = folder / f"{a.player_id}.json.1.aaaa.support.bad"
+        fresh = folder / f"{b.player_id}.json.{int(self.now())}.bbbb.turns.bad"
+        link = folder / f"{a.player_id}.json.1.cccc.bad"
+        old.touch()
+        fresh.touch()
+        link.symlink_to(fresh.name)
+        other = folder / "operator"
+        other.touch()
+        listing = play_module.PackRoot.listdir
+
+        def small(root, rel, *args, **kw):
+            if rel == "quarantine" and kw.get("limit") == 65536:
+                kw["limit"] = 3
+            return listing(root, rel, *args, **kw)
+
+        with mock.patch.object(play_module.PackRoot, "listdir", small):
+            with self.assertRaises(play_module.PlayError) as caught:
+                self.service.delete_actions(a.player_id)
+            self.assertEqual(caught.exception.code, "delete_incomplete")
+            self.service.sweep_retention()
+            self.assertFalse(old.exists())
+            self.assertTrue(fresh.exists() and link.is_symlink() and other.exists())
+            link.unlink()
+            self.assertEqual(self.service.delete_actions(b.player_id)["set_aside"], 1)
+
+    def test_large_quarantine_defers_identification_until_the_next_sweep(self):
+        a, b, _ = self.with_a_conversation()
+        old = self.play_file(f"support/{a.player_id}.json")
+        del old["player_id"]
+        name = f"quarantine/{b.player_id}.json.{int(self.now())}.12345678.support.bad"
+        folder = self.data / "play" / "quarantine"
+        folder.mkdir(exist_ok=True)
+        self.write_play_file(name, old)
+        (folder / "another").touch()
+        listing = play_module.PackRoot.listdir
+
+        def small(root, rel, *args, **kw):
+            if rel == "quarantine" and kw.get("limit") == 65536:
+                kw["limit"] = 1
+            return listing(root, rel, *args, **kw)
+
+        with mock.patch.object(play_module.PackRoot, "listdir", small):
+            self.start()
+            self.assertIn("BudgetSpent", self.log.getvalue())
+            self.assertNotIn("player_id", self.play_file(name))
+        self.service.sweep_retention()
+        self.assertEqual(self.play_file(name)["player_id"], a.player_id)
+
     def test_damaged_text_in_a_legacy_copy(self):
         a, b, place = self.with_a_conversation()
         old = self.play_file(f"support/{a.player_id}.json")
@@ -642,15 +784,26 @@ class WhoseRecordTests(ReleaseCase):
         path = "/play/v1/support/messages"
         mid = a.call("POST", path, {"client_message_id": str(uuid.uuid4()), "text": "問題"})[3]["message"]["id"]
         self.wait_message(a, mid)
+        for kind, ident in (("turn", turn["id"]), ("message", mid)):
+            self.service.check_stream(a.player_id, kind, ident)
         self.clock[0] += 86401
         a = self.login("1001")
+        for kind, ident in (("turn", turn["id"]), ("message", mid)):
+            with self.subTest(stream=kind):
+                self.assertEqual(self.service.wait_stream(a.player_id, "unused", kind, ident, 0, 0), ([], True))
+        self.assertEqual(a.call("GET", "/play/v1/turns")[3]["items"], [])
         for url in (path + "/" + mid, "/play/v1/turns/" + turn["id"]):
             with self.subTest(url=url):
                 self.assertEqual(a.call("GET", url)[0], 404)
                 self.assertEqual(self.events(a, url + "/events")[0], 404)
         self.assertEqual(a.call("GET", path)[3]["items"], [])
         self.assertEqual(self.service.support_context(a.player_id).turns, ())
+        self.assertEqual(self.service.support_context(a.player_id).conversation, ())
         self.assertIn(mid, self.service.message_index)
+        # Even a stream still waiting for a reply must end at expiry, independently of sign-in.
+        with mock.patch.object(self.service, "session_live", return_value=True), \
+                mock.patch.dict(self.service.message_index[mid][1], status="pending"):
+            self.assertEqual(self.service.wait_stream(a.player_id, "unused", "message", mid, 0, 0), ([], True))
 
     def test_delete_after_the_original_message_expired_also_takes_a_legacy_copy(self):
         a, b, place = self.with_a_conversation()
@@ -1905,6 +2058,38 @@ class ViewTests(ReleaseCase):
         self.assertEqual(all_headers(answer[1], "set-cookie"), [])                    # the browser keeps its session too
         self.assertEqual(a.call("GET", "/play/v1/session")[0], 200)
         self.assertEqual(a.call("POST", "/play/v1/auth/logout", headers={"X-Seed-View": self.view(a)})[0], 204)
+
+    def test_character_generation(self):
+        self.start()
+        a = self.login("1001")
+        session = lambda client: client.call("GET", "/play/v1/session")[3]["session"]  # noqa: E731
+        empty = session(a)
+        made = a.call("POST", "/play/v1/character", {"name": "阿石"})[3]
+        first = session(a)
+        mark = first["character_generation"]
+        self.assertRegex(mark, r"^[0-9a-f]{32}$")
+        self.assertNotIn(mark, (empty["character_generation"], first["view"], first["csrf"], self.service.players[a.player_id]["view"]))
+        self.assertEqual(made["character_generation"], mark)
+        other = session(self.login("1001"))
+        self.assertNotEqual(other["view"], first["view"])
+        self.assertEqual(other["character_generation"], mark)
+        self.restart()
+        self.assertEqual(session(a)["character_generation"], mark)
+        self.service.reset_character(a.player_id)
+        self.assertNotIn(session(a)["character_generation"], (mark, empty["character_generation"]))
+        self.service.create_character(a.player_id, {"name": "阿石"})
+        self.assertNotEqual(session(a)["character_generation"], mark)
+        self.stopper()
+        data = self.play_file("players.json")
+        rec = data["players"][a.player_id]
+        del rec["view"], rec["character"]["view"]
+        self.write_play_file("players.json", data)
+        self.start()
+        legacy = session(a)["character_generation"]
+        self.assertEqual(session(self.login("1001"))["character_generation"], legacy)
+        self.service.reset_character(a.player_id)
+        self.service.create_character(a.player_id, {"name": "阿石"})
+        self.assertNotEqual(session(a)["character_generation"], legacy)
 
     def test_no_view_comes_back(self):
         self.start()

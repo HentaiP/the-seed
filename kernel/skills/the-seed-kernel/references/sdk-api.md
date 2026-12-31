@@ -188,7 +188,9 @@ committed () ('plan_flag',)
 The refused flag cost the second turn its flag, not the turn: the plan was asked for again (`retries`), and the writer told of
 what happened without it.
 
-- `World(zone, seed=0, start_minute=0)` (a zone with errors raises `ValueError`). Also: `advance(minutes)`, `phase()`,
+- What a world does by itself, and the host's part in it (`set_weather`, `start_event`, `stop_event` of `World`, `Session` and `SharedWorld`): [living-world.md](living-world.md).
+- `World(zone, seed=0, start_minute=0, weather_pace=WeatherPace())` (a zone with errors raises `ValueError`). Also: `advance(minutes)`, `phase()`,
+  `phases_ahead()`,
   `active_phases()`, `temperature()`, `weather()`, `settable_flags()`, `check_flags(proposals, cast)`,
   `clock_text()`, `snapshot()`, `restore(snapshot)`.
 - `Session(world, models, *, memory=None, plan=True, attempts=2, history_turns=6, minutes_per_turn=5,

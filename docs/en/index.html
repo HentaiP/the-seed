@@ -140,7 +140,7 @@
             "name": "How can AI coding agents safely author valid zones with The Seed?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "Via seed-mcp (offline JSON-RPC 2.0 stdio MCP server) and seed-server (Docker HTTP), agents follow a draft → scratch validation → agent writes on pass flow. All MCP tools are read-only or validating (scaffold_zone only returns content and validate_zone_files verifies inside a private scratch directory that is deleted afterward); the server never writes to pack files, and writing is performed by the agent itself. The repo also ships kernel/skills/the-seed-kernel/SKILL.md and 10 reference specs verified against code."
+              "text": "Via seed-mcp (offline JSON-RPC 2.0 stdio MCP server) and seed-server (Docker HTTP), agents follow a draft → scratch validation → agent writes on pass flow. All MCP tools are read-only or validating (scaffold_zone only returns content and validate_zone_files verifies inside a private scratch directory that is deleted afterward); the server never writes to pack files, and writing is performed by the agent itself. The repo also ships kernel/skills/the-seed-kernel/SKILL.md and 13 reference specs verified against code."
             }
           },
           {
@@ -360,7 +360,7 @@
               <p>Zero-SDK-dependency JSON-RPC 2.0 stdio MCP server (<code>seed-mcp</code>) plus containerized HTTP <code>seed-server</code>. All MCP tools are read-only or validating — <code>scaffold_zone</code> only returns content without writing files, following a “draft → scratch validation → agent writes on pass” flow with zero server-side pack writes.</p>
               <ul>
                 <li><code>validate_zone_files</code> runs in a private scratch dir then cleans up — server never writes to the pack</li>
-                <li><code>kernel/skills/the-seed-kernel/SKILL.md</code> + 10 verified refs</li>
+                <li><code>kernel/skills/the-seed-kernel/SKILL.md</code> + 13 verified refs</li>
                 <li>Linux, macOS, and Windows Docker launcher scripts</li>
               </ul>
               <div class="card-foot"><a class="arrow-link" href="../MCP.md">docs/MCP.md</a></div>
@@ -438,8 +438,8 @@
             <div class="sim-controls">
               <label for="nexus-target-select">Origin: Zero-Magic Vertical Tower → Destination Ruleset</label>
               <select id="nexus-target-select" class="sim-select">
-                <option value="ballistic_frontier">Ballistic Frontier (Sci-Fi · energy_blade 85%)</option>
-                <option value="winged_fantasy">Winged Fantasy Realm (direct 100%)</option>
+                <option value="ballistic_frontier">Ballistic Frontier (Sci-Fi · photon_melee_blade 85%)</option>
+                <option value="winged_fantasy">Winged Fantasy Realm (melee_blade 95%)</option>
                 <option value="social_crafting_v1">Townplace Archipelago (social_crafting_v1 · 85%)</option>
               </select>
               <div id="nexus-skill-rows" aria-live="polite"></div>
@@ -568,6 +568,7 @@
 cd the-seed
 
 python scripts/validate_world.py
+python -m pip install pyyaml
 python scripts/nexus_convert.py --test
 python scripts/nexus_convert.py --demo</pre>
           </div>
@@ -614,7 +615,7 @@ server/run_linux.sh &lt;packs_dir&gt; &lt;config_dir&gt; &lt;data_dir&gt;</pre>
           </details>
           <details class="faq-item">
             <summary>How can AI coding agents safely author valid zones with The Seed?</summary>
-            <p>Via seed-mcp (offline JSON-RPC 2.0 stdio MCP server) and seed-server (Docker HTTP), agents follow a draft → scratch validation → agent writes on pass flow. All MCP tools are read-only or validating (scaffold_zone only returns content and validate_zone_files verifies inside a private scratch directory that is deleted afterward); the server never writes to pack files, and writing is performed by the agent itself. The repo also ships kernel/skills/the-seed-kernel/SKILL.md and 10 reference specs verified against code.</p>
+            <p>Via seed-mcp (offline JSON-RPC 2.0 stdio MCP server) and seed-server (Docker HTTP), agents follow a draft → scratch validation → agent writes on pass flow. All MCP tools are read-only or validating (scaffold_zone only returns content and validate_zone_files verifies inside a private scratch directory that is deleted afterward); the server never writes to pack files, and writing is performed by the agent itself. The repo also ships kernel/skills/the-seed-kernel/SKILL.md and 13 reference specs verified against code.</p>
           </details>
           <details class="faq-item">
             <summary>What license covers The Seed and how does the IP firewall work?</summary>

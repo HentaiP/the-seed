@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import errno
+import hashlib
 import http.client
 import ipaddress
 import json
@@ -51,7 +52,7 @@ def read_upto(fd: int, size: int) -> bytes:
     return b"".join(chunks)
 
 
-def read_token(path: str) -> bytes:
+def read_token(path: str, *, expected: str | None = None) -> bytes:
     """At most READ bytes of the token file, read once, from the file itself.
 
     The token file and the directory it is in are taken as themselves; what is above that directory is the host's and
@@ -80,7 +81,8 @@ def read_token(path: str) -> bytes:
     finally:
         os.close(directory)
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or (expected is not None and expected != f"{info.st_dev}:{info.st_ino}"):
             raise NotItself
         return read_upto(fd, READ)
     finally:
@@ -145,7 +147,20 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--token-file", required=True, help="<data>/secrets/token of the server")
     ap.add_argument("--zone", default="zones/zone-001", help="a zone below the server's pack root to validate")
+    ap.add_argument("--fingerprint-of", metavar="DEVICE:INODE", help="shell launchers: only fingerprint this POSIX file, offline")
     args = ap.parse_args(argv)
+    if args.fingerprint_of is not None:
+        if os.name != "posix":
+            return 1
+        try:
+            raw = read_token(args.token_file, expected=args.fingerprint_of)
+        except NotItself:
+            print("changed")
+        except OSError:
+            print("read-failed")
+        else:
+            print("fingerprint:" + hashlib.sha256(raw).hexdigest()[:8] if TOKEN_RE.match(raw) else "invalid")
+        return 0
     if not args.allow_remote and not loopback(args.host):
         ap.error(f"--host {args.host!r} is not a loopback address (127.0.0.0/8 or ::1, written as an address: a name "
                  "is never looked up), and the token would go to it in cleartext: nothing was read or sent; give "

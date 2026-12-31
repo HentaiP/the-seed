@@ -17,6 +17,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import unittest
 import urllib.error
 import uuid
@@ -200,12 +201,13 @@ class IsolationTests(SecurityCase):
         ("theseed.session.engine", "Session.__init__"): {"'chat_json'": 1},          # whether what it is given is a model
         ("theseed.session.engine", "Session._plan"): {"chat_json()": 1},
         ("theseed.session.engine", "Session._act"): {"_plan()": 1, "chat_json()": 1},
+        ("theseed.session.engine", "Session._asked_together"): {"ask_ahead()": 1},
+        ("theseed.memory.ahead", "TurnVectors._made"): {"embed()": 1},
+        ("theseed.session.flagcheck", "did_it"): {"evaluate()": 1},                  # a flag is asked of once more
+        ("theseed.session.donecheck", "tells_it"): {"evaluate()": 1},
+        ("theseed.session.engine", "Session._fight_text"): {"chat_json()": 1},
         ("theseed.memory.stores", "_StoreLogic.recall"): {"_similarity()": 1, "_decide()": 1},
-        ("theseed.memory.stores", "_StoreLogic._similarity"): {"embed()": 1, "_vectors()": 1},
         ("theseed.memory.stores", "_StoreLogic._decide"): {"evaluate()": 1},
-        ("theseed.memory.stores", "_embedded"): {"embed()": 1},
-        ("theseed.memory.stores", "_embedded_in"): {"_embedded()": 1},
-        ("theseed.memory.stores", "SqliteStore._vectors"): {"_embedded_in()": 1},
         ("theseed.llm.decision", "TextBackedDecision.evaluate"): {"chat_json()": 1},
         ("theseed_server.play", "DeadlineText.chat_json"): {"chat_json()": 1},
         ("theseed_server.play", "DeadlineDecision.evaluate"): {"evaluate()": 1},
@@ -217,13 +219,24 @@ class IsolationTests(SecurityCase):
         ("theseed_server.play_support", "ModelSupport.answer"): {"chat_json()": 1}}
     REQUESTS = {"turn_plan", "turn", "decision", "embedding", "support_reply"}
     #: ... and those no server goes through: a store in memory alone (the server's is `SqliteStore`)
-    ELSEWHERE = {("theseed.memory.stores", "InMemoryStore._vectors"): {"_embedded_in()": 1}}
+    ELSEWHERE = {("theseed.memory.stores", "InMemoryStore._vectors"): {"_embedded_in()": 1},
+                 # ... and what a recall asks by itself: a turn's vectors are asked for before its recalls begin (`TurnVectors`),
+                 # which find them held and send nothing (`sdk/python/tests/test_memory_ahead.py`)
+                 ("theseed.memory.stores", "_StoreLogic._similarity"): {"embed()": 1, "_vectors()": 1},
+                 ("theseed.memory.stores", "_StoreLogic.to_compare"): {"_vectors()": 1},
+                 ("theseed.memory.stores", "_StoreLogic.keep_vectors"): {"_vectors()": 1},
+                 ("theseed.memory.stores", "_embedded"): {"embed()": 1},
+                 ("theseed.memory.stores", "_embedded_in"): {"_embedded()": 1},
+                 ("theseed.memory.stores", "SqliteStore._vectors"): {"_embedded_in()": 1}}
+    #: the one of those called where another is met
+    HELD = {("theseed.memory.stores", "_StoreLogic.recall", "_similarity()")}
     #: packages no server imports (`test_what_is_left_out_of_the_scan_is_no_part_of_a_server`): the GM console is a
     #: process of its own, and asks no model anything
     APART = ("theseed.probe", "theseed.cli", "theseed_gm")
-    HANDS_ON = {"_plan", "_similarity", "_decide", "_vectors", "_embedded", "_embedded_in"}
+    HANDS_ON = {"_plan", "ask_ahead", "_similarity", "_decide", "_vectors", "_embedded", "_embedded_in"}
     #: the modules that speak HTTP at all: a request to a model is made nowhere else
-    NETWORK = {"theseed.llm.client", "theseed_server.app", "theseed_server.play_discord"}
+    #: (play_presence.py: the players' WebSockets, which its hub is handed and never opens)
+    NETWORK = {"theseed.llm.client", "theseed_server.app", "theseed_server.play_discord", "theseed_server.play_presence"}
 
     @staticmethod
     def sources():
@@ -303,7 +316,7 @@ class IsolationTests(SecurityCase):
     def test_no_request_holds_anything_of_another_players(self):
         from theseed.llm import FakeEmbedding, ModelSet, TextBackedDecision
         from theseed_server.play_support import ModelSupport
-        story, asked, failing = self.model, [], []
+        story, asked, failing, undone = self.model, [], [], []
         met: set = set()                          # where the program stood whenever a model was asked
 
         class Recorder:
@@ -314,7 +327,7 @@ class IsolationTests(SecurityCase):
                 asked.append((name, json.dumps([messages, schema], ensure_ascii=False)))
                 IsolationTests.stack_of(met)
                 if name == "decision":
-                    return {key: {"yes": True} for key in schema["properties"]}
+                    return {key: {"yes": key != "undone" or bool(undone and undone.pop())} for key in schema["properties"]}
                 if name == "support_reply":
                     return {"reply": f"收到：{messages[-1]['content']}"}
                 reply = story.chat_json(messages, schema, name, temperature)
@@ -322,9 +335,13 @@ class IsolationTests(SecurityCase):
 
         bounded = play_module._DeadlineModel._bounded
 
-        def noted(model, fn):                     # a turn's call goes on in a thread of its own: who asked is seen here
+        def noted(model, fn, *name, **more):                     # a turn's call goes on in a thread of its own: who asked is seen here
             IsolationTests.stack_of(met)
-            return bounded(model, fn)
+            if isinstance(model, play_module.DeadlineEmbedding):
+                asking.update(frame.name for frame in traceback.extract_stack())
+            return bounded(model, fn, *name, **more)
+
+        asking: set = set()                       # the functions an embedding request came from
 
         class Vectors(FakeEmbedding):
             def embed(self, texts):
@@ -334,9 +351,17 @@ class IsolationTests(SecurityCase):
         recorder = Recorder()
         self.model = ModelSet(text=recorder, decision=TextBackedDecision(recorder), embedding=Vectors())
         self.support = ModelSupport(recorder, "你是測試用的嚮導。")
+        self.play_overrides = {**self.play_overrides, "check_flags": True}
         patched = mock.patch.object(play_module._DeadlineModel, "_bounded", noted)
         patched.start()
         self.addCleanup(patched.stop)
+        pack, settings = self.base / "pack", self.settings               # (with somebody to fight in it)
+        shutil.copytree(test_play.PACK, pack, ignore=shutil.ignore_patterns("__pycache__"))
+        (pack / "zones" / "zone-a" / "foes.json").write_text(json.dumps({
+            "schema": "the-seed/foes/v1", "hero": {"level": 1, "hp": 9, "attack": 9, "wields": "一把短劍"}, "wakes": "你醒來。", "foes": [
+                {"id": "crab", "name": "石蟹", "level": 1, "hp": 1, "won": "石蟹縮回水裡。", "moves": [{"id": "pinch", "tell": "石蟹張開大螯。", "hit": 1}]}]},
+            ensure_ascii=False), "utf-8")
+        self.settings = lambda **play: replace(settings(**play), root=pack)
         self.start()
         clients = []
         for n, (user, mark) in enumerate(self.MARKS.items()):
@@ -369,7 +394,8 @@ class IsolationTests(SecurityCase):
                      "turn_events": f"turns/{turns[0]['id']}/events", "messages": "support/messages",
                      "message": f"support/messages/{box[-1]['id']}",
                      "message_events": f"support/messages/{box[-1]['id']}/events"}
-            self.assertEqual(set(paths), {kind for _, kind, methods in play_http.ROUTES if "GET" in methods})
+            # (`presence` is a WebSocket, off here: what it says of another player is `test_play_presence.py`'s)
+            self.assertEqual({*paths, "presence"}, {kind for _, kind, methods in play_http.ROUTES if "GET" in methods})
             told = {}
             for kind, path in paths.items():
                 status, _, told[kind] = self.events(client, f"/play/v1/{path}") if kind.endswith("_events") else \
@@ -399,6 +425,17 @@ class IsolationTests(SecurityCase):
                 if rounds:                                         # (the marks do travel: to their own player alone)
                     self.assertTrue(any(own in said for name, said in asked if name == "decision"), "recalled")
                 check(client, lambda: self.play_turn(client, "#bell 敲鐘" if rounds == 0 else "#look 看看"))
+                if rounds == 0 and n == 0:                         # (the bell is rung once: its flag was asked of, with what came before)
+                    self.assertTrue(any("玩家這一回合寫的" in said and own in said for name, said in asked if name == "decision"), "the flag")
+                if rounds == 0:                                    # a step that is found not done, whose text says it is: that is asked of, twice
+                    undone[:] = [True]
+                    story.scripts["#lamp"] = (plan("點燈", [], ["lantern_lit"]), scene("燈亮了。"))
+                    check(client, lambda: self.assertIn("（這件事還沒有完成。）", self.play_turn(client, f"#lamp 我把{own}的燈點亮")["narration"]))
+                    self.assertEqual(sum("燈亮了。" in said and own in said for name, said in asked if name == "decision"), 2)
+                story.scripts["！！！"] = story.scripts["#look"]
+                for blow in ("我攻擊石蟹！！！", "攻擊！！！"):
+                    check(client, lambda: self.assertEqual(self.play_turn(client, blow)["status"], "committed"))
+                    self.assertEqual([name for name, _ in asked], ["turn"])
                 check(client, lambda: self.assertEqual(
                     VoidCapTests.ask(self, client, f"還有誰知道{own}？")["reply"], f"收到：還有誰知道{own}？"))
                 read(client)
@@ -408,8 +445,9 @@ class IsolationTests(SecurityCase):
         check(clients[0], lambda: self.play_turn(clients[0], "#look 看看"))
         self.assertTrue(clients[0].call("GET", "/play/v1/announcements")[3]["items"])          # (somebody rang the bell)
         self.assertEqual(set(kinds), self.REQUESTS)
+        self.assertFalse(any(function == "_similarity" for function in asking), "a recall asked by itself")
         for module, where, what, node, path in self.mentions():        # each call by itself, not its function or its kind
-            if what.endswith("()") and (module, where) not in self.ELSEWHERE:
+            if what.endswith("()") and (module, where) not in self.ELSEWHERE and (module, where, what) not in self.HELD:
                 first, last = (node.lineno, node.col_offset), (node.end_lineno, node.end_col_offset)
                 self.assertTrue(any(file == str(path) and first <= (line, column) and (end, end_column) <= last
                                     for file, line, end, column, end_column in met), f"never met: {what} in {module} {where}")
@@ -541,6 +579,29 @@ class ResetWaitsTests(SecurityCase):
         self.assertEqual(held["status"], "failed")
         self.assert_error(a.call("GET", f"/play/v1/support/messages/{sent['id']}"), 404, "message_not_found")
 
+    def test_a_stop_that_ends_the_turn_it_waits_for_is_a_stop_all_the_same(self):
+        """The stop and the end of the turn are both seen as the wait goes on, in one look: nothing is begun."""
+        self.start()
+        a = self.player("1001", "阿石")
+        for command, call in (("delete-actions", self.service.delete_actions), ("reset", self.service.reset_character)):
+            looks = []
+
+            def active(pid):
+                looks.append(pid)
+                if len(looks) == 1:
+                    return object()
+                self.service.closing = True
+                return None
+            with self.subTest(command=command), mock.patch.object(self.service, "_active", active):
+                try:
+                    with self.assertRaises(play_module.NotStarted) as caught:
+                        call(a.player_id)
+                    self.assertIn("沒有開始", caught.exception.message)
+                finally:
+                    self.service.closing = False
+            self.assertEqual((self.service.deleting, self.service.busy), (set(), set()))
+        self.assertEqual(a.call("GET", "/play/v1/me")[0], 200)
+
     @staticmethod
     def leaping(real):
         """A clock that goes on by a minute each time it is asked."""
@@ -617,6 +678,93 @@ class ResetWaitsTests(SecurityCase):
 
 class VoidCapTests(SecurityCase):
     limited = RateLimits(enabled=True, turns_per_minute=1000, support_per_minute=1000, turns_per_day=200, support_per_day=200)
+
+    def test_replays_have_their_own_window_before_settling_the_player_file(self):
+        self.start(rate_limits=self.limited)
+        a = self.player("1001", "阿石")
+        turn = self.play_turn(a, "#look 看看")
+        cid = turn["client_turn_id"]
+        reads = self.service.reads.remaining(a.player_id, self.clock[0])
+        world = self.service.world
+        with mock.patch.object(world, "settle_player", wraps=world.settle_player) as check:
+            for _ in range(29):
+                self.assertEqual(self.act(a, "#look 看看", cid)[3]["turn"], turn)
+            self.assert_error(self.act(a, "不同", cid), 409, "idempotency_conflict")
+            response = self.act(a, "#look 看看", cid)
+            self.assert_error(response, 503, "server_busy")
+            self.assertNotIn("reason", response[3]["error"].get("details", {}))
+            self.assertEqual(header(response[1], "retry-after"), "60")
+            self.assertEqual(self.service.reads.remaining(a.player_id, self.clock[0]), reads)
+            self.clock[0] += 60
+            self.assertEqual(self.act(a, "#look 看看", cid)[0], 200)
+            check.assert_not_called()
+        self.assertEqual(self.left(a), 199)
+        self.assertEqual(self.play_turn(a, "#look 看看")["status"], "committed")
+
+    def test_isolated_failure_after_a_response_counts_even_when_playing_alone(self):
+        self.start(voided_turns_per_hour=10)
+        a = self.player("1001", "阿石")
+        for n in range(2):
+            self.assertEqual(self.play_turn(a, "#look 看看")["status"], "committed")
+            for _ in range(3):
+                with mock.patch.object(self.model, "chat_json", side_effect=TimeoutError):
+                    self.assertEqual(self.voided(a, "#look 看看"), "model_unavailable")
+            self.assertEqual(self.service.voids.remaining(a.player_id, self.clock[0]), 9 - n)
+
+    def test_late_response_after_cancellation_breaks_the_silence(self):
+        self.start(voided_turns_per_hour=10, turn_timeout_seconds=20)
+        a = self.player("1001", "阿石")
+        real = self.model.chat_json
+        arrived, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def hang(*args, **kw):
+            arrived.set()
+            release.wait(10)
+            return real(*args, **kw)
+
+        self.model.chat_json = hang
+        with mock.patch.object(play_module, "CANCEL_OUTAGE_SECONDS", 0):
+            for left in (10, 9):
+                tid = self.act(a, "#look 看看")[3]["turn"]["id"]
+                self.assertTrue(arrived.wait(5))
+                self.assertIn(a.call("DELETE", f"/play/v1/turns/{tid}")[0], (200, 202))
+                self.assertEqual(self.wait_turn(a, tid)["error"]["code"], "cancelled")
+                self.assertEqual(self.service.voids.remaining(a.player_id, self.clock[0]), left)
+                release.set()
+                with self.service.calls.cond:
+                    self.assertTrue(self.service.calls.cond.wait_for(lambda: not self.service.calls.running, 5))
+                release.clear()
+                arrived.clear()
+
+    def test_only_support_using_the_turns_model_can_confirm_it_is_answering(self):
+        from theseed_server.play_support import ModelSupport
+
+        self.start(voided_turns_per_hour=10)
+        a = self.player("1001", "阿石")
+        for model, left in [(test_play.StoryModel(), 10), (self.model, 9)]:
+            self.service.support = ModelSupport(model, "嚮導")
+            with mock.patch.object(model, "chat_json", return_value={"reply": "ok"}):
+                body = {"client_message_id": str(uuid.uuid4()), "text": "?"}
+                mid = a.call("POST", "/play/v1/support/messages", body)[3]["message"]["id"]
+                self.assertEqual(self.wait_message(a, mid)["status"], "answered")
+            self.assertEqual(self.voided(a, "沒有劇本的行動"), "model_unavailable")
+            self.assertEqual(self.service.voids.remaining(a.player_id, self.clock[0]), left)
+
+    def test_support_replays_do_not_spend_turn_replays_even_with_limits_off(self):
+        self.support = EchoSupport()
+        self.start()
+        a = self.player("1001", "阿石")
+        cid = self.play_turn(a, "#look 看看")["client_turn_id"]
+        body = {"client_message_id": str(uuid.uuid4()), "text": "?"}
+        send = lambda: a.call("POST", "/play/v1/support/messages", body)  # noqa: E731
+        mid = send()[3]["message"]["id"]
+        self.wait_message(a, mid)
+        for _ in range(30):
+            self.assertEqual(send()[0], 200)
+        self.assert_error(send(), 503, "server_busy")
+        self.assertEqual(self.act(a, "#look 看看", cid)[0], 200)
+        self.assertEqual(len(self.support.seen), 1)
 
     def test_ten_voids_an_hour_give_the_count_back_and_no_more(self):
         self.start(rate_limits=self.limited)
@@ -2048,7 +2196,7 @@ class OpeningCardTests(unittest.TestCase):
     def test_a_quest_is_told_unless_a_flag_it_waits_for_is_missing(self):
         def quest(title, rules=None, **meta):
             rules = rules or {}
-            return SimpleNamespace(meta={"title": title, **meta}, rules=rules, flags=list(rules), until_flags=())
+            return SimpleNamespace(meta={"title": title, **meta}, rules=rules, flags=list(rules), until_flags=(), during=())
         other = quest("別的任務", {"met": {}, "flag-seen": {}})
         shared = {"shared_flags": {"gate": {"owner": "zone-a"}, "flag_a": {"owner": "zone-a"}}}
         cases = [("開場", quest("開場", {"first": {"requires_flags": []}, "done": {"requires_flags": ["first"]}}), None),
@@ -2062,7 +2210,7 @@ class OpeningCardTests(unittest.TestCase):
                  ("寫明別區的旗標二", quest("寫明別區的旗標二", prerequisites=["zone-a/flag_a"]), "zone-a/flag_a"),
                  ("空的條件", quest("空的條件", prerequisites=[]), None)]
         for title, one, needs in cases:
-            zone = SimpleNamespace(name="區", quests=[one, other], world=shared)
+            zone = SimpleNamespace(name="區", quests=[one, other], readme_meta={}, world=shared)
             told = lambda *held: PlayService._opening_of(SimpleNamespace(zones={"z": zone}, _intros={"z": ""}),    # noqa: E731
                                                          "z", frozenset(held))
             with self.subTest(title):
@@ -2095,6 +2243,40 @@ class OpeningFlagTests(SecurityCase):
                 self.assertEqual(self.play_turn(c, "#look 看看")["status"], "committed")
                 self.service.move_player(a.player_id, "zone-b")
                 self.assertEqual((told(a), told(b)), (["潮時石的刻痕"], ["潮時石的刻痕"] if whose == "world" else []))
+                self.stopper()
+
+    def test_one_of_several_flags_opens_a_quest_and_a_name(self):
+        """`requires_any_flags` (RFC-0009): the world's flag opens it for everybody, a player's own for them alone. The NPC card waits for
+        nothing else, so their zone counts as one with somebody who waits: a title of another zone that names them is kept back with them."""
+        pack = self.base / "pack"
+        shutil.copytree(test_play.PACK, pack)
+        some = 'requires_any_flags: ["zone-a/relic_found", "zone-a/keepsake_received"]'
+        npcs = pack / "zones" / "zone-b" / "npcs"
+        for zone, name, title, rule in (("zone-b", "any", "霧裡的鐘", f"{{{some}, trigger: 玩家在霧裡敲鐘}}"),
+                                        ("zone-a", "named", "沈青的木筏", "{trigger: 玩家紮好木筏}")):
+            (pack / "zones" / zone / "quests" / f"quest-{name}.md").write_text(
+                                                     f'---\nquest_id: "q-{name}"\ntitle: "{title}"\ntype: "side_story"\nzone_id: "{zone}"\n'
+                                                     f'flag_rules:\n  {name}_done: {rule}\n---\n\n# {title}\n', "utf-8")
+        npcs.mkdir(exist_ok=True)
+        text = (pack / "zones" / "zone-a" / "npcs" / "npc-harbor-keeper.md").read_text("utf-8")
+        (npcs / "npc-shen.md").write_text(f'# 沈青\n\n```yaml\nnpc_id: "npc-shen"\nname: "沈青"\nrole: "船工"\nis_ai_npc: true\nappears_when: {{{some}}}\n'
+                                          'persona:\n  speech_style: "短"\n  knowledge_scope: {knows: ["木筏"], does_not_know: ["外海"]}\n'
+                                          f'  daily_routine: {{morning: "紮木筏"}}\n```\n', "utf-8")
+        plain = self.settings
+        self.settings = lambda **play: replace(plain(**play), root=pack).check()
+        for whose in ("world", "own"):
+            with self.subTest(whose):
+                shutil.rmtree(self.base / "data", True)
+                self.start()
+                self.model.scripts["#keepsake"] = (plan("收下信物", ["老船家"], ["keepsake_received"]),
+                                                   scene("老船家把貝殼放進你手裡。", ["老船家"], [("老船家", "收好。")]))
+                a, b = self.player("1001", "阿石"), self.player("1002", "小滿", "zone-b")
+                told = lambda who: set(who.call("GET", "/play/v1/me")[3]["me"]["opening"]["quests"]) & {"霧裡的鐘", "沈青的木筏"}     # noqa: E731
+                self.assertEqual((told(a), told(b)), (set(), set()))
+                self.assertEqual(self.play_turn(a, "#relic 翻找木箱" if whose == "world" else "#keepsake 收下信物")["status"], "committed")
+                self.assertEqual(told(b), {"霧裡的鐘"} if whose == "world" else set())
+                self.service.move_player(a.player_id, "zone-b"), self.service.move_player(b.player_id, "zone-a")
+                self.assertEqual((told(a), told(b)), ({"霧裡的鐘"}, {"沈青的木筏"} if whose == "world" else set()))
                 self.stopper()
 
     def test_what_a_flag_ended_is_on_no_card_and_no_list_of_whom_it_ended_for(self):
@@ -2231,7 +2413,7 @@ class AnnouncedTitleTests(SecurityCase):
                        path=self.pack / "zones" / "zone-a" / "npcs" / "npc-harbor-keeper.md")
 
     def test_the_opening_card_of_somebody_new_and_an_announcement_judge_a_title_alike(self):
-        """Whoever holds no flag is told by neither or by both (`_tells_too_soon`, the one judgement)."""
+        """Whoever holds no flag is told by neither or by both (`Reader.quest`, the one judgement)."""
         card = self.pack / "zones" / "zone-a" / "npcs" / "npc-harbor-keeper.md"
         quest, keeper = self.quest.read_text("utf-8"), card.read_text("utf-8")
         for name, edit, told in (("as it is", lambda: None, True),

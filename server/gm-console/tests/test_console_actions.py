@@ -9,22 +9,26 @@ what must be recorded is recorded first.
 from __future__ import annotations
 
 import errno
+import io
 import json
 import os
+import shutil
 import sys
 import threading
 import time
 import unittest
 import unittest.mock
 import uuid
+from dataclasses import replace
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from console_case import GM, STONE_DISCORD, ConsoleCase, new_op  # noqa: E402
+from console_case import GM, PACK, STONE_DISCORD, ConsoleCase, new_op  # noqa: E402
 
 from theseed.fs import SaveRoot  # noqa: E402
 from theseed_gm.actions import ActionError  # noqa: E402
+from theseed_server import play_admin  # noqa: E402
 
 REASON = "玩家來信要求"
 
@@ -90,6 +94,14 @@ class ActionTests(ConsoleCase):
         self.assertEqual(self.ask("POST", f"{self.base_path}/reset", body)[1]["state"], "done")
         time.sleep(0.3)
         self.assertEqual(self.me()[0], 200)
+
+    def test_a_deletion_reports_unattributed_copies_without_returning_their_contents(self):
+        folder = self.base / "data/play/quarantine"
+        folder.mkdir(exist_ok=True)
+        (folder / "other.json.1800000000.12345678.support.bad").write_text('{"messages":[{"id":"m_other","text":"private"}]}')
+        status, answer = self.ask("POST", f"{self.base_path}/delete-actions", {"op": self.op(), "confirm": "阿石", "reason": REASON})
+        self.assertEqual((status, answer["state"], answer.get("code")), (200, "done", "unattributed"))
+        self.assertNotIn("private", repr(answer))
 
     def test_a_deletion(self):
         self.play_turn(self.stone, "#secret 鑰匙藏在石板下")
@@ -171,6 +183,56 @@ class ActionTests(ConsoleCase):
 
     # -- what is not known, and what was refused
 
+    def test_a_cli_command_and_its_answer_need_only_two_months(self):
+        from theseed_gm.actions import MONTHS_REMEMBERED
+        self._stop_ticking()
+        for _ in range(6):
+            self.clock[0] += 32 * 86400
+            self.gm.audit.write(event="view", login=GM)
+        self.assertEqual(play_admin.main(["--data", str(self.base / "data"), "--wait", "0", "pause"],
+                                         io.StringIO(), io.StringIO()), 0)
+        root = self.gm.audit.root
+        for stage in ("inbox", "done"):
+            with self.subTest(stage):
+                self.assertTrue(list((self.base / "data" / "play" / "admin" / stage).glob("*.json")))
+                with unittest.mock.patch.object(root, "opened_alone", wraps=root.opened_alone) as opened:
+                    self.assertEqual(len(list(self.gm.actions._history())), MONTHS_REMEMBERED)
+                    self.assertEqual(opened.call_count, MONTHS_REMEMBERED)
+            self.service.inbox.run(self.service)
+
+    def test_a_cancelled_command_stays_cancelled_after_restart(self):
+        self._stop_ticking()
+        ident = self.op()
+        self.gm.actions.ask(ident, GM, "pause", None, None, wait=0)
+        self.gm.actions.cancel(ident, GM)
+        self.close_console()
+        self.console()
+        self.assertEqual(self.gm.actions.ask(ident, GM, "pause", None, None)["state"], "cancelled")
+        self.assertEqual(self.gm.actions.pending(), [])
+        self.assertEqual([e["event"] for e in self.audit_lines()], ["request", "cancel", "outcome"])
+
+    def test_old_completed_commands_do_not_accumulate_or_return_to_the_queue(self):
+        self._stop_ticking()
+        actions = self.gm.actions
+        pending = self.op()
+        actions.ask(pending, GM, "pause", None, None, wait=0)
+        old = self.op()
+        for month in range(12):
+            ident = self.op() if month else old
+            actions.ask(ident, GM, "resume", None, None, wait=0)
+            actions.cancel(ident, GM)
+            self.clock[0] += 32 * 86400
+        self.assertLessEqual(len(actions.ops), 4)
+        self.assertEqual(actions.cancel(pending, GM)["state"], "cancelled")
+        with self.assertRaises(ActionError) as caught:
+            actions.ask(old, GM, "resume", None, None, wait=0)
+        self.assertEqual(caught.exception.code, "op_expired")
+
+    def test_old_nonfinite_audit_values_do_not_hide_the_record(self):
+        path = self.base / "gm" / "audit-2020-01.jsonl"
+        path.write_bytes(b'{"event":"view","values":[NaN,Infinity,-Infinity,1e999,1.25]}\n')
+        self.assertEqual(self.gm.audit.newest(1), [{"event": "view", "values": [None, None, None, None, 1.25]}])
+
     def test_a_leftover_answer_does_not_reopen_an_old_command(self):
         ident = self.op()
         self.do("/api/world/pause", op=ident)
@@ -184,6 +246,18 @@ class ActionTests(ConsoleCase):
         op = self.gm.actions.ops[ident]
         self.assertEqual((op["state"], op["open"]), ("done", False))
         self.assertEqual(sum(e.get("op") == ident and e["event"] == "outcome" for e in self.audit_lines()), 1)
+
+    def test_an_unknown_answer_is_not_a_timeout_to_be_collected_again(self):
+        ident = self.op()
+        with self.failing_write("state.json"):
+            self.do("/api/world/pause", op=ident, until=("unknown",))
+        name = self.gm.actions.ops[ident]["file"]
+        self.close_console()
+        (self.base / "data" / "play" / "admin" / "done" / name).write_bytes(b'{"ok":false,"error":"OSError"}')
+        self.console()
+        answer = self.gm.actions.get(ident, GM)
+        self.assertEqual((answer["state"], answer["code"]), ("unknown", "other"))
+        self.assertEqual([e["event"] for e in self.audit_lines()], ["request", "outcome"])
 
     def test_a_command_waiting_across_three_months_can_still_be_cancelled(self):
         self._stop_ticking()
@@ -1044,6 +1118,102 @@ class ActionTests(ConsoleCase):
         new = {p for p in (self.base / "data").rglob("*") if p.is_file()} - set(before)
         self.assertEqual([p.parent.name for p in new], ["inbox"])
         self.assertEqual(json.loads(next(iter(new)).read_text("utf-8")), {"command": "pause"})
+
+
+class EventTests(ConsoleCase):
+    """The event that is on, on the page of the world, and the one button that stops it."""
+
+    STILL = {"schema": "the-seed/world-event/v1", "event_id": "still-water", "title": "水不動的那幾天",
+             "counts": {"kept": {"name": "攔下來的人", "goal": 3, "flags": ["lantern_lit"]}}, "stages": [
+                 {"id": "alarm", "minutes": 200, "signs": [{"say": "水面底下有什麼繞著船底轉。"}], "done_when": {"counts": ["kept"]}},
+                 {"id": "after", "minutes": 100, "closing": True, "signs": [{"say": "水又開始拍石階了。"}]}]}
+
+    def setUp(self):
+        super().setUp()
+        self.pack = self.base / "pack"
+        shutil.copytree(PACK, self.pack, ignore=shutil.ignore_patterns("__pycache__"))
+        (self.pack / "zones/zone-a/events").mkdir()
+        (self.pack / "zones/zone-a/events/still-water.yaml").write_text(json.dumps(self.STILL, ensure_ascii=False), "utf-8")
+        self.start()
+        self.console(pack=str(self.pack))
+
+    def settings(self, **play):
+        return replace(super().settings(**play), root=self.pack)
+
+    def event(self) -> dict | None:
+        return self.get("/api/world")["event"]
+
+    def refused(self, mark: str) -> None:
+        self.assertEqual(self.do("/api/world/stop-event", until=("refused",), event=mark)["code"], "event_changed")
+
+    def test_what_is_on_is_shown_and_stopped_and_stopped_again(self):
+        self.assertIsNone(self.event())
+        self.service.start_event("still-water")
+        self.service.world.advance_clock(50)
+        shown = self.event()
+        self.assertEqual({key: value for key, value in shown.items() if key != "mark"}, {
+            "zone": "zone-a", "zone_name": "石燈港", "id": "still-water", "stage": "alarm", "stopped": False,
+            "pack": {"title": "水不動的那幾天", "left": 150, "stops_to": "after", "counts": [{"name": "攔下來的人", "have": 0, "goal": 3}]}})
+        self.do("/api/world/stop-event", event=shown["mark"])
+        after = self.event()
+        self.assertEqual((after["stage"], after["stopped"], after["pack"]["stops_to"]), ("after", True, None))
+        self.assertNotEqual(after["mark"], shown["mark"])
+        self.do("/api/world/stop-event", event=after["mark"])
+        self.assertIsNone(self.event())
+        self.assertEqual(self.service.world_now()["events"][0]["ended"], "stopped")
+
+    def test_two_operators_with_one_page_each_stop_it_once(self):
+        """The second saw it before the first stopped it: what the first left to close goes on."""
+        self.service.start_event("still-water")
+        mark = self.event()["mark"]
+        self.do("/api/world/stop-event", event=mark)
+        self.refused(mark)
+        self.assertEqual(self.event()["stage"], "after")
+        self.service.world.advance_clock(100)
+        self.refused(mark)                    # (over)
+
+    def test_a_stage_that_went_on_meanwhile_is_the_same_event(self):
+        """It is stopped at any stage, whatever stage the page showed."""
+        self.service.start_event("still-water")
+        mark = self.event()["mark"]
+        self.service.world.advance_clock(200)
+        self.do("/api/world/stop-event", event=mark)
+        self.assertIsNone(self.event())
+
+    def test_only_what_the_page_showed_is_taken_and_the_log_says_who(self):
+        self.service.start_event("still-water")
+        for body in ({}, {"event": "still-water"}, {"event": None}, {"event": "0" * 31}, {"event": "0" * 32, "reason": "x"}):
+            self.assertEqual(self.ask("POST", "/api/world/stop-event", {"op": self.op(), **body}), (400, {"error": "bad_request"}), body)
+        self.refused("0" * 32)
+        self.assertEqual(self.event()["stage"], "alarm")
+        lines = [entry for entry in self.get("/api/audit")["entries"] if entry["action"] == "event-stop"]
+        self.assertEqual([(e["login"], e["event"], e.get("result")) for e in lines], [(GM, "outcome", "refused"), (GM, "request", None)])
+
+    def test_a_world_without_its_pack_still_says_which_and_can_be_stopped(self):
+        self.service.start_event("still-water")
+        self.close_console()
+        self.console(pack=None)
+        shown = self.event()
+        self.assertEqual((shown["id"], shown["stage"], shown["pack"]), ("still-water", "alarm", None))
+        self.do("/api/world/stop-event", event=shown["mark"])
+        self.assertEqual(self.event()["stage"], "after")
+
+    def test_a_pack_that_is_not_the_worlds_says_nothing_of_how_it_ends(self):
+        """The console still holds another version of the pack, in which the event closes otherwise: it says which event, and guesses nothing."""
+        self.service.start_event("still-water")
+        self.close_console()
+        other = self.base / "other"
+        shutil.copytree(self.pack, other)
+        path = other / "zones/zone-a/events/still-water.yaml"
+        path.write_text(json.dumps({**self.STILL, "stages": self.STILL["stages"][:1]}, ensure_ascii=False), "utf-8")
+        self.console(pack=str(other))
+        page = self.get("/api/world")
+        self.assertEqual((page["pack"], page["event"]["id"], page["event"]["pack"]), ("other", "still-water", None))
+
+    def test_the_word_is_of_a_stop_alone(self):
+        for command in ({"command": "pause"}, {"command": "notice", "text": "a"}, {"command": "event-start", "event": "still-water"}):
+            with self.assertRaisesRegex(ValueError, "not_understood"):
+                play_admin.execute(self.service, {**command, "only": {"event": "0" * 32}})
 
 
 if __name__ == "__main__":

@@ -119,7 +119,7 @@ class ModelCallTests(PlayCase):
         slot = calls.take("p_other", threading.Event(), time.monotonic() + 1)
         self.assertIsNone(slot)                                  # full: a new call is refused its slot
         self.model.release.set()
-        self.assertTrue(self.wait_for(lambda: not calls.live and not calls.abandoned))
+        self.assertTrue(self.wait_for(lambda: not calls.live and not calls.left_by()))
 
     def test_the_ceiling_is_a_setting_of_its_own(self):
         settings = play_from_config({"model_call_factor": 3, "max_running_turns": 2})
@@ -532,6 +532,25 @@ class TurnZoneTests(PlayCase):
         status, _, _, body = self.send(a, "zone-b", cid)
         self.assertEqual((status, body["turn"]["client_turn_id"]), (202, cid))
         self.assertEqual(self.wait_turn(a, body["turn"]["id"])["state"]["location"]["zone"], "zone-b")
+
+    def test_a_move_that_begins_elsewhere_is_none(self):
+        """`POST /travel` may say where it begins: one that comes late, after another device moved them, moves nobody and counts nothing."""
+        self.start()
+        a = self.player("1001", "阿石")
+        self.assertIn("travel_from", a.call("GET", "/play/v1/session")[3]["session"]["accepts"])
+        self.assertEqual(a.call("POST", "/play/v1/travel", {"zone_id": "zone-b", "from_zone": "zone-a"})[0], 200)
+        path = self.base / "data" / "play" / "world" / "players" / f"{a.player_id}.json"
+        before = path.read_bytes()
+        for zone_id, start in (("zone-a", "zone-a"), ("zone-a", "zone-x"), ("zone-a", ""), ("zone-b", "zone-a")):
+            with self.subTest(zone_id=zone_id, start=start):
+                for _ in range(play_module.TRAVELS_PER_MINUTE):
+                    self.assert_error(a.call("POST", "/play/v1/travel", {"zone_id": zone_id, "from_zone": start}), 409, "zone_changed")
+        for bad in (None, 3, ["zone-b"]):
+            with self.subTest(bad=bad):
+                self.assert_error(a.call("POST", "/play/v1/travel", {"zone_id": "zone-a", "from_zone": bad}), 400, "bad_request")
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(a.call("POST", "/play/v1/travel", {"zone_id": "zone-a", "from_zone": "zone-b"})[0], 200)
+        self.assertEqual(a.call("POST", "/play/v1/travel", {"zone_id": "zone-b"})[0], 200)      # (a client of before says nothing of it)
 
     def test_what_was_taken_is_answered_wherever_the_player_is_now_and_without_a_zone_nothing_changes(self):
         self.start()

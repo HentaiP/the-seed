@@ -15,6 +15,7 @@ import datetime
 import errno
 import itertools
 import json
+import math
 import os
 import re
 import threading
@@ -25,6 +26,11 @@ from theseed.fs import PackRoot, SaveRoot
 FILE_RE = re.compile(r"\Aaudit-[0-9]{4}-[0-9]{2}\.jsonl\Z")
 LOCK = "console.lock"
 BLOCK = 256 * 1024                  # also more than the longest line the console writes
+
+
+def _finite(text: str) -> float | None:
+    value = float(text)
+    return value if math.isfinite(value) else None
 
 
 def _backwards(f):
@@ -127,7 +133,7 @@ class Audit:
                     if not one.strip():
                         continue
                     try:
-                        entry = json.loads(one.decode("utf-8"))
+                        entry = json.loads(one.decode("utf-8"), parse_float=_finite, parse_constant=_finite)
                         yield entry if isinstance(entry, dict) else None
                     except (UnicodeDecodeError, ValueError, RecursionError):
                         yield None

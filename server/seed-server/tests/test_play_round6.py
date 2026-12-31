@@ -405,7 +405,7 @@ class GateLogTests(PlayCase):
         kept = self.play_turn(a, "#look 看看")
         self.assertEqual((kept["status"], kept["suggestions"]), ("committed", ["往前走"]))
         waiting.set()
-        self.assertTrue(wait_for(lambda: not self.service.calls.abandoned))
+        self.assertTrue(wait_for(lambda: not self.service.calls.left_by()))
         self.assertRegex(self.log.getvalue(), r"a turn was committed short of choices: bad_output_choices \(1 offered, turn "
                          + kept["id"] + r", request \S+, zone zone-a, after bad_output_choices, service, as it was\)")
         waiting.clear()
@@ -414,7 +414,7 @@ class GateLogTests(PlayCase):
         a.call("DELETE", f"/play/v1/turns/{sent}")
         self.assertEqual(self.wait_turn(a, sent)["error"]["code"], "cancelled")
         waiting.set()
-        self.assertTrue(wait_for(lambda: not self.service.calls.abandoned))
+        self.assertTrue(wait_for(lambda: not self.service.calls.left_by()))
         waiting.clear()
         doubtful[0] = False
         self.assertEqual(self.play_turn(a, "#look 看看")["error"]["code"], "turn_timeout")
@@ -892,7 +892,7 @@ class HalfOpenStreamTests(PlayCase):
         service = self.service
         sent = [0]
 
-        def flood(pid, key, kind, ident, after, wait):
+        def flood(pid, key, kind, ident, after, wait, held):
             sent[0] += 1
             return [{"id": after + 1, "event": "segment", "data": {"text": "潮" * 60000}}], False
         service.wait_stream = flood

@@ -36,7 +36,7 @@ def find_zone_dirs(root, errors: list[str] | None = None, max_zones: int | None 
     caller has the root open already (the paths returned are then still spelled from `root`), else ROOT opened here."""
     if isinstance(root, PackRoot):
         pack, root = root, root.path
-    root = root if Path(root).is_absolute() else Path(os.getcwd()) / root
+    root = Path(root).absolute()
     if pack is not None:
         return _find_zone_dirs(root, pack, errors, max_zones, meter)
     try:

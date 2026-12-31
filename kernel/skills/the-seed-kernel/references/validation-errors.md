@@ -3,6 +3,7 @@
 The strict loader (`theseed.pack`) lists **every** problem of a zone and runs nothing until the list is empty.
 `seed validate`, `seed audit`, `seed play`, `seed preview`, `seed probe` and the MCP tools `validate_zone`,
 `validate_zone_files` and `audit_pack` all print the same messages, because they run the same code.
+The messages of `foes.json` are in [fights.md](fights.md).
 
 How to read this page:
 
@@ -152,6 +153,14 @@ Every mapping with a spec reports unknown keys and wrong types the same way.
 | `<where>: frontmatter is not terminated` | an opening `---` without a closing `---` line (README, quest or persona) | close the frontmatter |
 | `<where>: frontmatter is larger than 64 KiB` | the frontmatter of a README or a quest is over 64 KiB | shorten it |
 | `<where>: frontmatter must be a mapping` | the frontmatter is a list or a scalar | write keys |
+| `world-pack.yaml newcomer: must be {carries: [lines]}` | another key, or a list alone | write `newcomer: {carries: ["…"]}` |
+| `world-pack.yaml newcomer.carries: must be a list of 1 to 5 lines` | none, too many, or one text | keep what matters in the first minutes |
+| `world-pack.yaml newcomer.carries[0] must be one line of 1 to 40 characters that does not begin with a section marker (【 or =====)` | it is empty, too long or of several lines | shorten it |
+| `world-pack.yaml newcomer.carries: it counts things, and the pack has no items.yaml beside it; write lines alone` | the counted form needs [`items.yaml`](trades.md) | write lines, or the file |
+| `world-pack.yaml newcomer.carries speaks of '小芮' (zones/zone-001/npcs/npc-g.md), who is not always there (appears_when): everybody has these things from the first turn; leave them out of it` | everybody would read that name | leave the name out |
+| `README.md: opening_quests: 'quest-x' is not the quest_id of a quest of this zone` | the list names another quest, or a file | write the `quest_id` of a quest of this zone |
+| `README.md: near: 'zone-001' is this zone itself` | a zone is not beside itself | leave it out |
+| `zones/zone-001/README.md: near: 'zone-009' is not a zone of this world pack; nobody is told of it` | a warning: the id is not one of the pack's (or the pack is a part of a larger one) | write an id the pack has |
 | `README.md: zone_id 'zone-01' does not match environment.yaml 'zone-001'` | the two state different zone ids | make them equal |
 | `environment.yaml: zone_id is required when README.md or a quest declares a zone_id` | a README or quest states `zone_id` and `environment.yaml` does not | add `zone_id` to `environment.yaml` |
 
@@ -165,6 +174,8 @@ Every mapping with a spec reports unknown keys and wrong types the same way.
 | `npcs/npc-a.md: npc_id 'player' is what the engine calls whoever plays (their words, as the NPCs remember them): give the NPC another id` | an NPC card, or its folder of memories, would be the player's | give the NPC another id |
 | `<where>: npc_id is required` | `npc_id` or `name` is missing | add it |
 | `<where>: appears_when must be {requires_flags: [flag names or <zone_id>/<flag> references], until_flags: [the same]}, either or both, and with until_flags afterwards: a line of text` | another key, or entries that are neither flag names nor `<zone_id>/<flag>` | write `appears_when: {requires_flags: [...], until_flags: [...]}` |
+| `<where>: appears_when.requires_any_flags must be a list of two or more flag names or <zone_id>/<flag> references, each once (for one flag write requires_flags)` | one flag, none, one twice, or an entry that is no flag name | list the flags one of which will do; for one flag write `requires_flags` |
+| `npcs/npc-g.md: appears_when: requires_flags has a flag of requires_any_flags already, so that list asks for nothing: leave it out of one` | that flag has to hold in any case, so the choice is none | take it out of the list it is not meant for |
 | `<where>: appears_when.afterwards is what is said once until_flags ended it: there are none` | `afterwards` without `until_flags` | add the flags that end it, or remove the line |
 | `<where>: appears_when.afterwards must be one line of 1 to 120 characters that does not begin with a section marker (【 or =====)` | it is empty, too long, broken over lines or no text | write one short sentence |
 | `<where>: persona must be a mapping` | `persona` is missing or not a mapping | add the `persona:` section |
@@ -188,10 +199,10 @@ Every mapping with a spec reports unknown keys and wrong types the same way.
 | Message | Meaning | Fix |
 | :--- | :--- | :--- |
 | `<where>: personas need frontmatter (templates/persona.md)` | no frontmatter | start from `templates/persona.md` |
-| `<where>: frontmatter is larger than 4 KiB` | the persona frontmatter is over 4 KiB | keep only the six keys |
-| `personas/npc-d.md: license is required` | one of the six keys is missing (`persona_id`, `npc_id`, `tier`, `version`, `source`, `license`) | add it |
+| `<where>: frontmatter is larger than 4 KiB` | the persona frontmatter is over 4 KiB | keep only the six required keys and optional `period` |
+| `personas/npc-d.md: license is required` | one of the six required keys is missing (`persona_id`, `npc_id`, `tier`, `version`, `source`, `license`) | add it |
 | `<where>: npc_id 'npc-x' is not an NPC of this zone` | the persona's `npc_id` names no NPC card | use the card's exact `npc_id` |
-| `<where>: npc_id <id> already has a persona (<file>)` | two personas for one NPC | merge them |
+| `<where>: npc_id <id> already has a persona (<file>)` | two base personas for one NPC | merge them or specify the matching `period` on the replacement |
 | `persona_id <id> is used by both <file> and <file>` | a repeated `persona_id` | rename one |
 | `<where>: body is larger than 256 KiB before HTML comments are stripped` | the raw body is over 256 KiB | shorten it |
 | `<where>: HTML comment is not terminated` | a `<!--` without `-->` | close the comment |
@@ -233,6 +244,7 @@ The `測試錨點` (test anchor) section:
 | `quests/q-b.md flag_rules.plain: must be a mapping (write {} for an unconditional rule)` | a rule that is not a mapping | write `{}` or a mapping of rule keys |
 | `<where> flag_rules.<flag>.<key>: must be a list of names` | `phases` or `npc_present` is not a list of names | fix the list |
 | `<where> flag_rules.<flag>.<key>: must be a list of flag names or <zone_id>/<flag> references` | `requires_flags` or `excludes_flags` has an entry that is neither a flag name nor `<zone>/<flag>` | fix the list |
+| `<where> flag_rules.<flag>.requires_any_flags: must be a list of two or more flag names or <zone_id>/<flag> references, each once (for one flag write requires_flags)` | one flag, none, one twice, or an entry that is no flag name | list the flags one of which will do; for one flag write `requires_flags` |
 | `flag_rules.harbor_bell_rung.excludes_flags: 'lantern_lit' is scope player and 'harbor_bell_rung' scope world: the two ends of an exclusive pair must be of one scope` | an `excludes_flags` pair of a `world` flag and a `player` flag (RFC-0003 §2.5); across zones the same message, under `## ✗ shared flags` and after `zones/<zone_id>/quests/<file>: `, judges a `<zone_id>/<flag>` by its owner zone's `scope` | give both ends one scope, or express the change with a new flag of the same scope |
 | `<where> flag_rules.<flag>.trigger: must be text` | an empty or non-text trigger | write the condition |
 | `flag_rules.door_open.requires_flags: 'ghost_flag' is not declared in this zone` | a required or excluded flag no quest declares | declare it, or fix the name |
@@ -241,6 +253,8 @@ The `測試錨點` (test anchor) section:
 | `flag 'relic_found' is a shared flag of 'zone-a': this zone may not declare it` | a non-owner zone declaring a shared flag's name | let the owner zone declare it; read it as `zone-a/relic_found` |
 | `flag_rules.lights_on.requires_flags: refers to itself` | a rule that requires or excludes its own flag | remove it |
 | `flag_rules.torn: a flag cannot be both required and excluded` | the same flag in both lists | keep one |
+| `flag_rules.torn: requires_flags has a flag of requires_any_flags already, so that list asks for nothing: leave it out of one` | that flag has to hold in any case, so the choice is none | take it out of the list it is not meant for |
+| `flag_rules.torn: a flag of requires_any_flags is excluded too, so it is no way to this one: leave it out` | the rule asks for one of several flags and excludes one of them | keep it in one of the two lists |
 | `flag_rules.door_open.phases: 'noon' is not a phase of this zone` | a phase id the zone does not have | use the zone's phase ids |
 | `flag_rules.door_open.npc_present: 'npc-z' is not an NPC of this zone` | an NPC id the zone does not have | use an `npc_id` of the zone |
 | `flag_rules.<flag>: defined in both <file> and <file>` | two quests define a rule for the same flag | keep the rule in one quest |
@@ -263,6 +277,9 @@ a shared world another player may have established it (RFC-0003 §2.5). A pair o
 | `npcs/npc-g.md: appears_when: until_flags 'door_open' holds as soon as its requires_flags do (the NPC can never appear)` | what the NPC waits for needs the very flag that ends it | swap the two, or end it with a later flag |
 | `flag_rules.key_found: needs 'door_open', and once that holds quests/quest-key.md is over (it can never be established)` | the rule's own quest, or an NPC of its `npc_present`, ends with a flag the rule needs | end it with a later flag, or drop the need |
 | `flag_rules.key_found: once what it needs holds, every quest that declares it is over (it can never be established)` | more than one quest declares the flag, and each of them ends with a flag it needs | let one of them go on, or drop the need |
+| `flag_rules.epilogue: can never be set: whichever flags of requires_any_flags hold, what it needs includes mutually exclusive flags, this flag itself first, or what ends its quest or somebody it needs on stage` | every way to the flag is shut, each perhaps by something else; the choice may be in the rule of a flag it needs. Only the flag at which the ways end is named, not those that wait for it | open one of the ways: change what one of the flags of the list needs or excludes, or what this rule needs beside it |
+| `npcs/npc-g.md: appears_when: whichever flag of requires_any_flags holds, what the NPC waits for includes mutually exclusive flags (the NPC can never appear)` | the same of an NPC card | as above |
+| `npcs/npc-g.md: appears_when: whichever flag of requires_any_flags holds, one of until_flags holds by then (the NPC can never appear)` | each of the flags the NPC may begin with needs, or is, one that ends them | end them with a later flag, or let one of the list do without it |
 | `flag_rules.key_found: once 'door_open' holds quests/quest-key.md is over, though that does not wait for this flag and flag_rules.chest_open does: whoever comes to the end first can never go on there` | a warning: the end may come before a flag that is still waited for | let the end need that flag, or let what waits do without it |
 | `README.md: the zone has no opening line: the quotation that begins '河霧<b>每天…' is not used: it has more than text in it (html_inline); an opening is a quotation of plain text, by itself, before the first `## `` | a warning: something in the first quotation is no text or emphasis (the Markdown parser's word for it stands in brackets: `html_inline`, `link`, `bullet_list`, `fence`…), so nobody is told it; the reason may also be an HTML tag before it | write it as plain text |
 | `README.md: the zone has no opening line: the first quotation, '歡迎。', comes after a `## ` heading; an opening is a quotation of plain text, by itself, before the first `## `` | a warning: the opening is looked for before the first `## ` alone | move it up |

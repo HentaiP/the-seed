@@ -38,7 +38,7 @@ import threading
 import time
 
 from theseed.fs import SaveRoot, kind_beneath
-from theseed_server.play_admin import COMMANDS, DONE, DONE_SECONDS, INBOX, TAKEN, take_back
+from theseed_server.play_admin import COMMAND_RE, COMMANDS, DONE, DONE_SECONDS, INBOX, TAKEN, from_cli, take_back
 from theseed_server.play_store import MAX_FILE_BYTES, PLAY_DIR, encode
 
 from .audit import Audit, AuditError
@@ -56,9 +56,10 @@ KEEP_LOOKING = DONE_SECONDS + 3600          # for a command that is nowhere to b
 ID_SECONDS = 86400                          # how old an id may be when it is first used, and
 ID_AHEAD = 600                              # how far ahead of this clock
 MONTHS_REMEMBERED = 2                       # of the audit log: how far back an id sent again is known
+KEEP_CLOSED = 31 * MONTHS_REMEMBERED * 86400
 #: the answers that are given before anything is changed; whatever is not here may have come after part of the work
 REFUSED = ("turn_in_progress", "no_character", "invalid_destination", "no_such_player", "server_restarted", "expired",
-           "character_changed", "not_understood", "left_over")
+           "character_changed", "event_changed", "not_understood", "left_over")
 WARN_EVERY = 60.0                           # seconds between two lines of what goes on failing
 #: the answers that say a command was begun and not finished
 PARTLY = ("delete_incomplete", "reset_incomplete")
@@ -93,6 +94,7 @@ class Actions:
         self.log = log or (lambda line: None)
         self.cond = threading.Condition(threading.RLock())
         self.ops: dict[str, dict] = {}
+        self.next_prune = 0.0
         self.closing = False
         self.warned = (-WARN_EVERY, 0)              # when the last such line was, and how many were not written since
         self._remember()
@@ -113,7 +115,8 @@ class Actions:
         try:
             with SaveRoot.open(self.data) as data, data.sub(PLAY_DIR) as root:
                 for folder in (INBOX, TAKEN, DONE):
-                    pending.update(e.name for e in root.listdir(folder) if e.kind == "file")
+                    pending.update(e.name for e in root.listdir(folder) if e.kind == "file" and COMMAND_RE.match(e.name)
+                                   and not from_cli(root, f"{folder}/{e.name}"))
         except FileNotFoundError:
             pass
         for entry in self.audit.lines(MONTHS_REMEMBERED):
@@ -161,7 +164,7 @@ class Actions:
         for op in self.ops.values():
             op["state"] = op["state"] or "unknown"
             op["said_unknown"] = True
-            op["open"] = op["state"] == "unknown"     # (`_collect` lets go of one that is old and nowhere)
+            op["open"] = op["state"] == "unknown" and op["code"] is None  # no reply yet; a coded unknown is final
 
     @staticmethod
     def _age(entry: dict) -> float:
@@ -174,15 +177,16 @@ class Actions:
     # -- asking
 
     def ask(self, op_id, login: str, action: str, target: str | None, reason: str | None, *,
-            wait: float = 2.0, character: str | None = None, server: str | None = None, **args) -> dict:
+            wait: float = 2.0, character: str | None = None, server: str | None = None, event: str | None = None,
+            **args) -> dict:
         """Hand one command to the server, once; what is known of it after at most `wait` seconds. `character`: it is for
-        this one of the player's alone. `server`: it is for this start of the server alone, and for `REMOVAL_SECONDS`."""
+        this one of the player's alone. `event`: for this event alone. `server`: it is for this start of the server alone, and for `REMOVAL_SECONDS`."""
         if not isinstance(op_id, str) or not OP_ID_RE.match(op_id):
             raise ActionError(400, "bad_request")
         command = {"command": action, **({"player": target} if target is not None else {}), **args}
         if set(command) - {"command"} != set(COMMANDS[action]):
             raise ValueError("not what the command takes")
-        only = {} if character is None else {"character": character}
+        only = {**({} if character is None else {"character": character}), **({} if event is None else {"event": event})}
         mark = fingerprint({**command, **only})
         until = None if server is None else self.now() + REMOVAL_SECONDS
         if until is not None:
@@ -190,6 +194,12 @@ class Actions:
         if only:
             command["only"] = only
         with self.cond:
+            now = self.now()
+            if now >= self.next_prune:
+                self.next_prune = now + 86400
+                self.ops = {key: op for key, op in self.ops.items()
+                            if op["open"] or not op["recorded"] or now - op["at"] <= KEEP_CLOSED
+                            or (OP_ID_RE.match(key) and now - made_at(key) <= ID_SECONDS)}
             known = self.ops.get(op_id)
             if known is not None:
                 if known.get("print") != mark or known.get("login") != login:
@@ -448,7 +458,12 @@ class Actions:
         except (UnicodeDecodeError, ValueError, RecursionError):
             return "unknown", "answer_unreadable"
         if answer["ok"]:
-            return "done", "not_checked" if bound and answer.get("bound") is not True else None
+            if bound and answer.get("bound") is not True:
+                return "done", "not_checked"
+            result = answer.get("result")
+            if action == "delete-actions" and isinstance(result, dict) and result.get("unattributed"):
+                return "done", "unattributed"
+            return "done", None
         said = str(answer.get("error") or "")
         if said.startswith("interrupted:"):
             return "unknown", "interrupted"

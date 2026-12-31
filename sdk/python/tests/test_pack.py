@@ -140,6 +140,18 @@ class PackTreeCase(unittest.TestCase):
 
 
 class LoadZoneTests(PackTreeCase):
+    def test_windows_root_spelling_is_rebased_like_a_windows_path(self):
+        from pathlib import PureWindowsPath
+        from unittest.mock import Mock, patch
+        from theseed.pack import loader
+
+        root = Mock(spec=PackRoot)
+        root.given = root.path = PureWindowsPath(r"C:\Games\Pack")
+        with patch.object(loader, "Path", PureWindowsPath), patch.object(loader, "_load_zone") as load:
+            load_zone_at(r"C:\games\pack\zones\zone-001", root)
+        load.assert_called_once_with(root.path / ZONE, root, None, None)
+        self.assertEqual(load.call_args.args[0].parts, (root.path / ZONE).parts)
+
     def test_a_zone_is_named_relative_to_an_open_root(self):
         with PackRoot.open(self.pack) as root:
             zone = load_zone(root, ZONE)
@@ -165,6 +177,16 @@ class LoadZoneTests(PackTreeCase):
 
 
 class ValidateZoneTests(PackTreeCase):
+    def test_invalid_zone_lists_are_diagnostics(self):
+        readme = self.pack / ZONE / "README.md"
+        plain = readme.read_text(encoding="utf-8")
+        for line in ("near: true", "opening_quests: 1", "opening_quests: [[x]]"):
+            with self.subTest(line):
+                readme.write_text(plain.replace("---\n", "---\n" + line + "\n", 1), encoding="utf-8")
+                result = validate_zone(self.pack, ZONE)
+                self.assertFalse(result.ok)
+                self.assertIn("README.md: " + line.split(":")[0], "\n".join(result.errors))
+
     def test_it_never_raises_and_says_why(self):
         self.env("unknown_one: 1\n")
         result = validate_zone(self.pack, ZONE)
@@ -248,7 +270,37 @@ class IdentityOrderTests(PackTreeCase):
                 self.assertTrue(all("npc-x.md and npc-y.md" in message for message in said), said)
 
 
+class ProbeReportTests(unittest.TestCase):
+    def test_report_output_respects_a_narrow_stdout_encoding(self):
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        from unittest.mock import patch
+        from theseed.probe import boundary
+
+        def result(*args, **kw):
+            return boundary.Result(args[2], "測試", "PASS")
+
+        with tempfile.TemporaryDirectory() as folder, io.TextIOWrapper(io.BytesIO(), encoding="cp1252") as out:
+            path = Path(folder) / "結果.md"
+            err = io.StringIO()
+            with patch.object(boundary, "make_llm"), patch.object(boundary, "probe_npc", side_effect=result), \
+                    redirect_stdout(out), redirect_stderr(err):
+                code = boundary.main(["--pack-root", str(EXAMPLE), "--zone", str(EXAMPLE / ZONE),
+                                      "--base-url", "http://127.0.0.1:31011", "--model", "demo", "--strict", "--out", str(path)])
+            self.assertIn("測試", path.read_text(encoding="utf-8"))
+            self.assertNotIn("cannot write", err.getvalue())
+            self.assertEqual(code, 0)
+            out.flush()
+            self.assertIn(b"report written:", out.buffer.getvalue())
+
+
 class AuditTests(PackTreeCase):
+    def test_absolute_string_roots_work_like_paths(self):
+        from theseed.pack.auditing import find_zone_dirs, run_audit_report
+        root = str(self.pack.resolve())
+        self.assertEqual(find_zone_dirs(root), [self.pack.resolve() / ZONE])
+        self.assertEqual(run_audit_report(root, strict=True).text, run_audit_report(self.pack.resolve(), strict=True).text)
+
     def test_the_whole_pack_and_a_directory_below_it(self):
         report = audit(self.pack, strict=True)
         self.assertEqual((report.code, report.zones, report.failed), (0, 1, 0), report.text)
@@ -257,6 +309,22 @@ class AuditTests(PackTreeCase):
         self.assertIn("world-pack.yaml: not found", below.text)
         with PackRoot.open(self.pack) as root:
             self.assertEqual(audit(root, strict=True).text, report.text)
+
+    def test_what_somebody_new_is_shown_first_names_what_there_is(self):
+        """A zone README's `opening_quests` and `near` (docs: world-pack-format.md)."""
+        readme = self.pack / ZONE / "README.md"
+        plain = readme.read_text(encoding="utf-8")
+        for line, status, said in (('opening_quests: ["q-mw-shallows-lanterns"]', 0, ""),
+                                   ('opening_quests: ["no-such"]', 1, "opening_quests: 'no-such' is not the quest_id of a quest of this zone"),
+                                   ('opening_quests: "q-mw-shallows-lanterns"', 1, "README.md: opening_quests"),
+                                   ('near: ["zone-001"]', 1, "near: 'zone-001' is this zone itself"),
+                                   ('near: ["zone-002", "zone-002"]', 1, "README.md: near"),
+                                   ('near: ["zone-002"]', 0, "zones/zone-001/README.md: near: 'zone-002' is not a zone of this world pack")):
+            with self.subTest(line):
+                readme.write_text(plain.replace("---\n", "---\n" + line + "\n", 1), encoding="utf-8")
+                report = audit(self.pack, strict=True)
+                self.assertEqual(report.code, status, report.text)
+                self.assertIn(said, report.text)
 
     def test_what_cannot_be_audited_is_status_2(self):
         self.assertEqual(audit(self.base / "nowhere").code, 2)

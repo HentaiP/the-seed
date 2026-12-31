@@ -579,6 +579,11 @@ class UnwrittenTests(KnownCase):
 class PlaceListTests(unittest.TestCase):
     """What of a README is a place (`theseed.pack.places`)."""
 
+    def test_wrapped_place_names_keep_spaces_around_accented_letters(self):
+        for left, right in (("Café", "Noir"), ("Rue", "Émile"), ("Cafe\u0301", "Noir")):
+            body = f"## 地圖\n- **{left}\n  {right}**：咖啡館。"
+            self.assertEqual(list(extract_places(body)), [f"{left} {right}"])
+
     def test_comments_and_fences_are_the_authors_to_the_author(self):
         body = ("## 地圖\n\n- **水井**：打水的地方。<!-- 井底有暗門，第二章才開放 -->\n<!--\n- **密室**：還沒寫\n-->\n"
                 "```\n- **範例**：格式\n```\n- **橋**：石橋。\n- **菜田**：種著芥菜。\n\n## 任務\n\n- **地窖**：在任務裡。\n<!-- 沒有關上\n- **塔**：x")
@@ -618,17 +623,23 @@ class PlaceListTests(unittest.TestCase):
 
     def test_a_readme_is_read_to_a_limit_and_none_that_long_takes_long(self):
         """The units that cost the parser most, each repeated over all that is read, and what our own reading goes through
-        more than once: comments left open, bullets in bullets, blocks. And what stands after the limit is said to be lost."""
+        more than once: comments left open, bullets in bullets, blocks. And what stands after the limit is said to be lost.
+        How long is measured by an ordinary list of the same length, in time of the processor: a machine that has much else to do takes as
+        many times longer for both."""
         from theseed.pack.places import README_CHARS, opening
         units = ("![", "[a\n", "[", "[a](", "<!--", "<!-- a -->", "<a b='", "<a\u3000b=c\u3000", "&a", "*a **b ", "`a", "- **甲乙** ", "- **甲乙**：x\n", "> - ", "> a\nb\n", "```\n", "1. **隱藏**：x\n",
                  "## 地圖\n- **甲乙**\n", "<b>x</b>", "[a]: b\n", "<li><dd>x</b>", "<div hidden>\n\n", "<x-a>\n\n</b>\n\n", "<x/>", "<style>x</style>", "<textarea>", "".join("  " * k + "- **甲乙**：x\n" for k in range(40)), "".join("`" * k + "a" for k in range(1, 200)))
+
+        def takes(unit, before=""):
+            body = (before + unit * (README_CHARS // len(unit) + 1))[:README_CHARS]
+            began = time.thread_time()
+            notes_on_places(body), extract_places(body), opening(body)
+            return time.thread_time() - began
+        ordinary = max(takes("- **甲乙**：x\n") for _ in range(3))
         for unit in units:
             for before in ("", "## 地圖\n- **水井**："):
                 with self.subTest(unit[:20], before=before):
-                    body = (before + unit * (README_CHARS // len(unit) + 1))[:README_CHARS]
-                    began = time.monotonic()
-                    notes_on_places(body), extract_places(body), opening(body)
-                    self.assertLess(time.monotonic() - began, 6)                   # (one second here; versions of the parser before 4.3 take 20 for `<!--`, and no end for wide spaces in a tag)
+                    self.assertLess(takes(unit, before) / ordinary, 10)            # (3 at most; versions of the parser before 4.3 take 47 for `<!--`, and no end for wide spaces in a tag)
         body = "## 地圖\n" + "x\n" * (README_CHARS // 2 - 4) + "- **水井**：水。\n- **橋面**：石頭。\n"
         self.assertEqual(list(extract_places(body)), [])
         self.assertIn(f"longer than {README_CHARS} characters: what stands after line ", notes_on_places(body)[0])

@@ -12,6 +12,8 @@ import time
 
 from theseed.core.text import display_text, safe_line
 
+from .store import whole
+
 RETRY_SECONDS = 60.0                        # after a pack that does not match, twice as long after each one more
 RETRY_MOST = 3600.0
 NOTES_KEPT = 20
@@ -91,15 +93,36 @@ class Pack:
             zone = self.zones.get(zid)
         return safe_line(zone.name)[:120] if zone is not None else safe_line(zid)[:120]
 
-    def clock(self, zid: str, seed: int, minute: int) -> dict | None:
-        """The day, the time of day and the weather in a zone; None without the pack."""
-        from theseed.world import World
+    def event(self, zid: str, event: dict, minute: int) -> dict | None:
+        """What the pack says of the event the world is at: its title, how many minutes of the world its stage has left at the most, how far
+        its counts are, and to which stage a stop leads (None: it is over at once). None when this pack has no such event or stage."""
+        with self.lock:
+            zone = self.zones.get(zid)
+        held = next((one for one in zone.events if one.id == event["id"]), None) if zone is not None else None
+        here = next((i for i, stage in enumerate(held.stages) if stage.id == event["stage"]), None) if held is not None else None
+        if here is None:
+            return None
+        stage, counts = held.stages[here], event.get("counts")
+        after = None if stage.closing else next((one.id for one in held.stages[here + 1:] if one.closing), None)
+        return {"title": safe_line(held.title)[:120], "left": max(0, event["since"] + stage.minutes - minute), "stops_to": after,
+                "counts": [{"name": safe_line(count.name)[:60], "have": whole(counts.get(count.id)) if isinstance(counts, dict) else None, "goal": count.goal}
+                           for count in held.counts]}
+
+    def clock(self, zid: str, seed: int, minute: int, living: dict | None = None, play=None) -> dict | None:
+        """The day, the time of day and the weather in a zone, by the clock, by what the world keeps of it (`living`) and at the pace of
+        the server's settings (`play`; None: they are not known, and it is the default one); None without the pack."""
+        from theseed.world import WeatherPace, World
+        from theseed.world.living import check_living
         with self.lock:
             zone = self.zones.get(zid)
         if zone is None:
             return None
         try:
-            here = World(zone, seed=seed, start_minute=minute)
+            here = World(zone, seed=seed, start_minute=minute,
+                         weather_pace=WeatherPace(play.weather_minutes, play.weather_stay_percent) if play else WeatherPace())
+            if living:
+                check_living(here, living, of=("zone",))
+            here.hold_living(living or {})        # (the world has it where it stands: nothing is worked out anew)
             phase, _, day = here.phase()
             weather = here.weather()
             clock = time_of_day(here.phases, minute)

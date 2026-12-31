@@ -13,15 +13,20 @@ shown; every request says `User-Agent: the-seed/<version>` (`USER_AGENT`) unless
 library's own; extra headers (`check_headers`) are sent as configured, never shown, and `{session}` in one of their
 values is an id made once per Session (`new_session_id`, `bind_session`); a response is read up to a byte limit and no
 further; JSON is checked for nesting depth and Unicode before anyone walks it; and a failure says its category and HTTP
-status, never its message, its URL or its body: what the client raises is an HTTPError with a status alone or a
+status, never its message, its URL or its body: what the client raises is an HTTPError with a status alone (and, of a
+429 or 503 that said how long to wait, that number of seconds: `retry_after`) or a
 TransportFailure with a category alone, nothing chained to either, and a key or a URL a request could not carry is
 refused when the endpoint is made.
 """
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import copy
+import datetime
 import email.message
+import email.utils
 import errno
 import functools
 import http.client
@@ -239,12 +244,11 @@ def _split_endpoint(url) -> tuple[urllib.parse.SplitResult, str | None, int | No
     is created and the parser's one is not even kept as its implicit context."""
     try:
         parts = urllib.parse.urlsplit(url)
-        found = parts, parts.hostname, parts.port
+        if parts.port != 0 and not parts.netloc.endswith(":") and "\\" not in parts.netloc:
+            return parts, parts.hostname, parts.port
     except (ValueError, TypeError, AttributeError):
-        found = None
-    if found is None:
-        raise ValueError(BAD_BASE_URL) from None
-    return found
+        pass
+    raise ValueError(BAD_BASE_URL) from None
 
 
 def check_endpoint_url(url) -> tuple[urllib.parse.SplitResult, str]:
@@ -274,7 +278,9 @@ def endpoint_origin(url) -> tuple | None:
     except ValueError:
         return None
     scheme = parts.scheme.lower()
-    return scheme, (host or "").lower(), port or {"http": 80, "https": 443}.get(scheme)
+    if port is None:
+        port = {"http": 80, "https": 443}.get(scheme)
+    return scheme, (host or "").lower(), port
 
 
 def _shown_host(host: str) -> str | None:
@@ -309,13 +315,71 @@ def sanitize_endpoint(url: str) -> str:
     return f"{parts.scheme}://{shown}{':' + str(port) if port else ''}{path}"
 
 
-def _settled_error(code: int, reason: str) -> urllib.error.HTTPError:
-    """An HTTPError that holds a status code and nothing else: no URL (not even the endpoint's sanitised path: a status
+MAX_RETRY_AFTER = 86_400.0
+
+
+def _retry_after(headers) -> float | None:
+    """The seconds a `Retry-After` header says (RFC 9110: a whole number of them, or a date), from 0 to MAX_RETRY_AFTER; None without
+    one, or when it says neither. A number is all that is taken of it."""
+    said = headers.get("Retry-After") if isinstance(headers, email.message.Message) else None
+    said = said.strip() if isinstance(said, str) else ""
+    if re.fullmatch(r"[0-9]{1,9}", said):
+        return min(float(said), MAX_RETRY_AFTER)
+    try:
+        when = email.utils.parsedate_to_datetime(said)
+        if when.tzinfo is None:                   # (an HTTP date is GMT, whichever of its three forms says so or not: RFC 9110 §5.6.7)
+            when = when.replace(tzinfo=datetime.timezone.utc)
+        return min(max(0.0, when.timestamp() - time.time()), MAX_RETRY_AFTER)
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+
+
+def too_many(failure: BaseException) -> bool:
+    """Whether a service refused a call for being too many: 429, or 503 with a time to wait."""
+    return isinstance(failure, urllib.error.HTTPError) and (
+        failure.code == 429 or failure.code == 503 and getattr(failure, "retry_after", None) is not None)
+
+
+_REFUSALS: contextvars.ContextVar = contextvars.ContextVar("theseed_llm_refusals", default=None)
+
+
+@contextlib.contextmanager
+def told_of_refusals(listener):
+    """Give `listener` the seconds to wait (None: not said) of every request an `Endpoint` was refused for being too many (`too_many`)
+    while the block runs, in this thread, as it is refused, once: also of one whose adapter makes a result of it and raises nothing."""
+    token = _REFUSALS.set(listener)
+    try:
+        yield
+    finally:
+        _REFUSALS.reset(token)
+
+
+@contextlib.contextmanager
+def telling_refusals():
+    """Around a call of a model that may speak to its service by itself, not through an `Endpoint`: a refusal it raises is told, and goes on."""
+    try:
+        yield
+    except BaseException as failure:
+        _tell_refusal(failure)
+        raise
+
+
+def _tell_refusal(failure: BaseException) -> None:
+    """Tell the listener of `failure`, once, when it is such a refusal: its number, and nothing else of it."""
+    listener = _REFUSALS.get()
+    if listener is not None and too_many(failure) and not getattr(failure, "told", False):
+        failure.told = True
+        listener(getattr(failure, "retry_after", None))
+
+
+def _settled_error(code: int, reason: str, retry_after: float | None = None) -> urllib.error.HTTPError:
+    """An HTTPError that holds a status code, how long to wait when that was said (`retry_after`, a number), and nothing else: no URL (not even the endpoint's sanitised path: a status
     is the whole story, and an exception is logged), no headers, an empty body, and already closed, so a handler that
     only reports its category (all a handler may do with it) leaves nothing to clean up. `reason` is the caller's own
     constant, never the server's reason phrase."""
     error = urllib.error.HTTPError("", code, reason, email.message.Message(), io.BytesIO(b""))
     error.close()
+    error.retry_after = retry_after
     return error
 
 
@@ -347,7 +411,9 @@ class _QuietErrors(urllib.request.HTTPDefaultErrorHandler):
     def http_error_default(self, req, fp, code, msg, hdrs):
         if fp is not None:
             fp.close()
-        raise _settled_error(code, "HTTP error")
+        error = _settled_error(code, "HTTP error", _retry_after(hdrs) if code in (429, 503) else None)
+        _tell_refusal(error)
+        raise error
 
 
 def _time_left(deadline: float) -> float:
@@ -635,6 +701,9 @@ class Endpoint:
         req = urllib.request.Request(self.url(route), data=body, headers=headers, method="POST")
         failed = None
         try:
+            if not req.host.isascii() and not req.host.startswith("["):
+                host, colon, port = req.host.partition(":")
+                req.host = host.encode("idna").decode("ascii") + colon + port
             with self.opener.open(req, timeout=self.timeout) as resp:
                 data = resp.read(limit + 1)
                 info = getattr(resp, "headers", None)
@@ -694,6 +763,31 @@ class EndpointAdapter:
         return clone
 
 
+#: limits of a JSON schema that some endpoints refuse in a `strict` one, as the words that say each instead
+SCHEMA_LIMITS = {"minItems": "at least {} items", "maxItems": "at most {} items",
+                 "minLength": "at least {} characters", "maxLength": "at most {} characters",
+                 "minimum": "at least {}", "maximum": "at most {}"}
+
+
+def without_limits(schema):
+    """`schema` with every limit of `SCHEMA_LIMITS` told in the `description` of what it limits and not as a keyword: what
+    keys there are, of what type and out of which values stays the endpoint's to hold, and so does a list always empty. How many and how long is held by
+    whoever asked, as ever (the engine checks every reply against the schema it wrote)."""
+    if isinstance(schema, list):
+        return [without_limits(part) for part in schema]
+    if not isinstance(schema, dict):
+        return schema
+    if not isinstance(schema.get("type"), (str, list)):         # the names of `properties`, not a schema: one may be called `minimum`
+        return {key: without_limits(part) for key, part in schema.items()}
+    if schema.get("maxItems") == 0:             # nothing may be in it: no words hold a model to that as well as a type nobody means
+        return {"type": "array", "items": {"type": "null"}, "description": "always empty: []"}
+    kept = {key: without_limits(part) for key, part in schema.items() if key not in SCHEMA_LIMITS}
+    told = [words.format(schema[key]) for key, words in SCHEMA_LIMITS.items() if key in schema]
+    if told:
+        kept["description"] = "; ".join([*filter(None, [schema.get("description")]), *told])
+    return kept
+
+
 class OpenAICompatible(EndpointAdapter):
     """Any endpoint that serves an OpenAI-compatible `/chat/completions` API with `response_format: json_schema`: the
     `TextGeneration` the engine uses over the network. It talks through the one `Endpoint` client, whose rules hold: the
@@ -703,15 +797,22 @@ class OpenAICompatible(EndpointAdapter):
 
     tells_usage = True                          # every request it sends is told to a recorder (`theseed.llm.usage`)
 
-    def __init__(self, base_url: str, model: str, api_key: str | None = None, temperature: float = 0.8,
+    def __init__(self, base_url: str, model: str, api_key: str | None = None, temperature: float | None = 0.8,
                  max_tokens: int = DEFAULT_MAX_TOKENS, extra: dict | None = None, timeout: int = 600, *,
-                 user_agent: str | None = None, headers=None, session_id: str | None = None):
+                 user_agent: str | None = None, headers=None, session_id: str | None = None,
+                 extra_by_call: dict[str, dict] | None = None, schema_limits: bool = True):
         self.endpoint = Endpoint(base_url, api_key=api_key, timeout=timeout, user_agent=user_agent, headers=headers,
                                  session_id=session_id)
         self.url = self.endpoint.url("chat/completions")
+        #: a `temperature` of None: the model takes none, so none is sent, not even the one a call asks for
         self.model, self.temperature = model, temperature
+        self.schema_limits = schema_limits      # False: the endpoint refuses them (`without_limits`)
+        #: what the calls of one name (`chat_json`'s) carry besides, over what `extra` gives every call: a planner may
+        #: think where a writer does not. A name that is not here sends what it always did.
+        self.extra_by_call = extra_by_call or {}
         try:
-            check_extra_body(extra or {})
+            for fields in (extra or {}, *self.extra_by_call.values()):
+                check_extra_body(fields)
         except ValueError as e:
             raise ValueError(f"extra request body {e}") from None
         self.max_tokens, self.extra = max_tokens, extra or {}
@@ -734,11 +835,15 @@ class OpenAICompatible(EndpointAdapter):
     def chat_json(self, messages: list[dict], schema: dict, name: str, temperature: float | None = None) -> dict:
         # The fields this client controls come last, so nothing in `extra` can replace them
         # (the constructor refuses such keys; this order keeps that true even if `extra` is changed later).
-        body = {**request_parameters(self.extra, self.max_tokens),
+        extra = {**self.extra, **self.extra_by_call[name]} if name in self.extra_by_call else self.extra
+        body = {**request_parameters(extra, self.max_tokens),
                 "model": self.model, "messages": messages,
                 "temperature": self.temperature if temperature is None else temperature,
                 "response_format": {"type": "json_schema",
-                                    "json_schema": {"name": name, "strict": True, "schema": schema}}}
+                                    "json_schema": {"name": name, "strict": True,
+                                                    "schema": schema if self.schema_limits else without_limits(schema)}}}
+        if self.temperature is None:
+            del body["temperature"]
         # The envelope is not checked as a whole (its nesting depth still is, by the decoder): only the content is used,
         # and `parse_model_json` checks it while keeping the object it could decode, so that an unusable reply is still
         # judged.

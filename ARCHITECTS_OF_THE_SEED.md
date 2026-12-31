@@ -17,7 +17,7 @@
 
 ## 🌍 認證生態世界創始人（Certified World-Pack Founders）
 
-凡 Fork 或引用 `The Seed` 規範，建立獨立且可驗證（`validate_world.py` 通過）的外部世界包，經 PR 登記至 [`ECOSYSTEM.md`](./ECOSYSTEM.md) 後，將同步登錄於此榮譽牆！
+凡 Fork 或引用 `The Seed` 規範，建立獨立且可驗證（`python kernel/runtime/seed_runtime.py --audit ../my-world --strict` 通過）的外部世界包，經 PR 登記至 [`ECOSYSTEM.md`](./ECOSYSTEM.md) 後，將同步登錄於此榮譽牆！
 
 | 世界包 ID | 創始維護者 | 世界類型 | 倉庫連結 |
 | :--- | :--- | :--- | :--- |

@@ -66,3 +66,18 @@ export function consentBody(collect, version = null) {
   if (collect !== true && collect !== false) throw new TypeError('collect is true or false');
   return positive(version) === null ? { collect } : { collect, version };
 }
+
+/** Closing the notice must not let a second choice overtake the first, including its session check and retry.
+ * Web Locks, where available, also order the two clients in different tabs of this origin. */
+export function consentWriter(signal) {
+  let tail = Promise.resolve();
+  return (write) => {
+    const send = () => { signal.throwIfAborted(); return write(); };
+    // Join the origin's queue at the click, not when an earlier write in this tab finishes.
+    const locks = globalThis.window?.navigator?.locks;
+    if (locks) return locks.request('seed.play.consent', { signal }, send);
+    const result = tail.then(send);
+    tail = result.catch(() => {});           // the next choice goes even if this one failed
+    return result;
+  };
+}

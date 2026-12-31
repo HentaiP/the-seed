@@ -35,7 +35,7 @@ SERVER = Path(__file__).resolve().parents[1]
 COMPOSE = SERVER / "compose.yaml"
 ENV_FILE = SERVER / "compose.env"
 BUNDLE = ("run_linux.sh", "run_mac.sh", "run_windows.ps1", "compose.yaml", "compose.erasure.yaml",
-          "compose.options.yaml", "compose.env", "Dockerfile")
+          "compose.options.yaml", "compose.env", "Dockerfile", "check_server.py")
 ERASURE_COMPOSE = SERVER / "compose.erasure.yaml"
 WINDOWS = os.name == "nt"
 TOKEN = b"stand-in-token-6f1e2d-0123456789abcdefghijk"      # a token as the server makes one: 43 characters
@@ -210,7 +210,7 @@ class ScriptCase(unittest.TestCase):
         self.state.mkdir()
         (self.state / "standin.py").write_text(STANDIN, encoding="utf-8")
         if WINDOWS:
-            (self.state / "docker.cmd").write_text(f'@"{sys.executable}" -B "{self.state / "standin.py"}" %*\r\n'
+            (self.state / "docker.cmd").write_text('@"%SEED_STANDIN_PYTHON%" -B "%SEED_STANDIN%\\standin.py" %*\r\n'
                                                    "@exit /b %ERRORLEVEL%\r\n", encoding="ascii")
         else:
             launcher = self.state / "docker"
@@ -230,6 +230,9 @@ class ScriptCase(unittest.TestCase):
         env = {k: v for k, v in os.environ.items() if not k.upper().startswith("SEED_")}
         env["PATH"] = str(self.state) + os.pathsep + env.get("PATH", "")
         env["SEED_STANDIN"] = str(self.state)
+        if WINDOWS:                              # .cmd files stay ASCII even with non-ASCII paths
+            env["SEED_STANDIN_PYTHON"] = sys.executable
+            env["SEED_STANDIN_ROOT"] = str(self.root)
         env.update(extra or {})
         return env
 
@@ -831,7 +834,7 @@ class ScriptCase(unittest.TestCase):
 
 # --------------------------------------------------------------------------- Linux and macOS
 
-SHELL_SCRIPTS = {"run_linux.sh": "sha256sum", "run_mac.sh": "shasum"}
+SHELL_SCRIPTS = {"run_linux.sh": "python3", "run_mac.sh": "python3"}
 
 
 class ShellScript(ScriptCase):
@@ -1190,6 +1193,7 @@ class ShellScript(ScriptCase):
         secrets = os.path.realpath(self.dirs["data"]) + "/secrets"
         mark = self.state / "swapped"
         cases = {        # label -> (the path the look names, the swap made right after it)
+            "a FIFO in place of the token": ("token", 'mv token token.was && mkfifo token'),
             "the token, once it was looked at": ("token", f'mv token token.was && ln -s "{outside}/token" token'),
             "the secrets directory, once it was looked at":
                 (secrets, f'mv "{secrets}" "{secrets}.was" && ln -s "{outside}" "{secrets}"'),
@@ -1201,7 +1205,7 @@ class ShellScript(ScriptCase):
                                       f'if [ "$last" = "{looked}" ] && [ ! -e "{mark}" ]; '
                                       f'then : > "{mark}"; {swap}; fi ;; esac\nexit $status')
                 try:
-                    code, out, err, calls = self.run_script(self.start_args(), image="present")
+                    code, out, err, calls = self.run_script(self.start_args(), image="present", timeout=5)
                     self.assertTrue(mark.exists())                          # the swap was made
                     self.assertEqual(code, 1, out + err)
                     self.assertIn("changed while the token was read", err)
@@ -1209,6 +1213,8 @@ class ShellScript(ScriptCase):
                     self.assertNotIn("token fingerprint", out + err)
                     self.assertNotIn(hidden, out + err)
                 finally:
+                    if "FIFO" in label:
+                        self.release(Path(secrets) / "token")
                     (self.state / "stat").unlink()
                     mark.unlink(missing_ok=True)
                     self.clear_secrets()
@@ -1217,13 +1223,33 @@ class ShellScript(ScriptCase):
         code, out, err, calls = self.run_script(self.start_args(), image="present")         # the control
         self.check_started(code, out, err, calls, built=False)
 
+    def test_fingerprint_failures_do_not_advise_deletion(self):
+        secrets = self.dirs["data"] / "secrets"
+        cases = [("exit 1", "fingerprint helper failed"), ("exit 0", "fingerprint helper failed")]
+        if os.geteuid() != 0:
+            cases.append(('chmod 100 .; exec "$REAL" "$@"', "could not read"))
+        for body, reason in cases:
+            with self.subTest(body=body):
+                self.clear_secrets()
+                self.stand_in("python3", body)
+                try:
+                    code, out, err, _ = self.run_script(self.start_args(), image="present")
+                finally:
+                    secrets.chmod(0o700)
+                self.assertEqual((secrets / "token").read_bytes(), TOKEN)
+                self.assertEqual(code, 1, out + err)
+                self.assertNotIn("changed while the token was read", err)
+                self.assertNotIn("rm -rf", err)
+                self.assertNotIn("token fingerprint", out + err)
+                self.assertIn(reason, err)
+
     def test_the_fingerprint_is_of_the_bytes_that_were_judged(self):
         """The token is read once, and the fingerprint is of the very bytes that were judged: the file changed right
-        after that read (here, by a stand-in tr once it has done its work) never changes what is shown."""
+        after that read (here, by a stand-in python3 once it has done its work) never changes what is shown."""
         token = self.dirs["data"] / "secrets" / "token"
         other = b"o" * 50
         mark = self.state / "changed"
-        self.stand_in("tr", '"$REAL" "$@"; status=$?\n'
+        self.stand_in("python3", '"$REAL" "$@"; status=$?\n'
                             f'if [ -e "{token}" ] && [ ! -e "{mark}" ]; then : > "{mark}"; '
                             f'printf %s "{other.decode()}" > "{token}"; fi\nexit $status')
         code, out, err, calls = self.run_script(self.start_args(), image="present")
@@ -2216,6 +2242,11 @@ class PowerShellScript(ScriptCase):
                 self.assertEqual(calls, [])
                 self.assertEqual(readers(elsewhere), before)
 
+    def write_icacls(self, script: str) -> Path:
+        path = self.state / "icacls.cmd"
+        path.write_text(script.replace(str(self.root), "%SEED_STANDIN_ROOT%"), encoding="ascii")
+        return path
+
     def test_a_data_directory_replaced_while_it_is_repaired_is_refused_and_reported(self):
         """-ProtectData verifies the data directory's volume serial number and file id before and after the icacls
         call: a directory put in its place meanwhile (here, by an icacls that swaps it before answering) is refused and
@@ -2225,9 +2256,8 @@ class PowerShellScript(ScriptCase):
         replacement = self.root / "replacement"
         replacement.mkdir()
         saved = self.root / "data-before"
-        fake = self.state / "icacls.cmd"
-        fake.write_text(f'@echo off\r\nmove /Y "{data}" "{saved}" >nul\r\n'
-                        f'move /Y "{replacement}" "{data}" >nul\r\nexit /b 0\r\n', encoding="ascii")
+        fake = self.write_icacls(f'@echo off\r\nmove /Y "{data}" "{saved}" >nul\r\n'
+                                 f'move /Y "{replacement}" "{data}" >nul\r\nexit /b 0\r\n')
         try:
             code, out, err, calls = self.run_script([*self.start_args(), "-ProtectData"])
         finally:
@@ -2269,7 +2299,7 @@ class PowerShellScript(ScriptCase):
         swap = (f"[System.IO.Directory]::Move({quote(data)}, {quote(saved)});"
                 f" [void][System.IO.Directory]::CreateDirectory({quote(data)})")
         owner = f"& {quote(icacls_exe)} {quote(data)} /setowner '*{USERS}' | Out-Null"
-        repair = (f'"{icacls_exe}" "{saved}" /inheritance:r /grant:r "*{self.me}:(OI)(CI)F" "*{SYSTEM}:(OI)(CI)F" '
+        repair = (f'"%SystemRoot%\\System32\\icacls.exe" "{saved}" /inheritance:r /grant:r "*{self.me}:(OI)(CI)F" "*{SYSTEM}:(OI)(CI)F" '
                   f'"*{ADMINISTRATORS}:(OI)(CI)F" >nul')
         junction = (f'@echo off\r\nmove /Y "{data}" "{saved}" >nul\r\nmklink /J "{data}" "{saved}" >nul\r\n'
                     f'{repair}\r\nexit /b 0\r\n')
@@ -2290,7 +2320,7 @@ class PowerShellScript(ScriptCase):
                 icacls(str(data), "/grant", f"*{EVERYONE}:(OI)(CI)R")
                 args = [*self.start_args(), "-ProtectData"]
                 if fake:
-                    (self.state / "icacls.cmd").write_text(fake, encoding="ascii")
+                    self.write_icacls(fake)
                 try:
                     command = self.with_stand_in(args, stand_in[0], data, 2, stand_in[1]) if stand_in else None
                     code, out, err, calls = self.run_script(args, command=command)
@@ -2608,6 +2638,53 @@ class SecretsDeletionAdvice(unittest.TestCase):
 
 # --------------------------------------------------------------------------- what the bundle's own files say
 
+class KeepBags(unittest.TestCase):
+    def test_rollback_lists_the_play_keys_unknown_to_the_pre_bag_server(self):
+        text = (SERVER / "README.md").read_text(encoding="utf-8")
+        steps = text.split("退回沒有戰鬥與背包的舊版", 1)[1].split("keep_bags.py aside", 1)[0]
+        for key in ("fight_written", "fight_texts_per_minute", "hunts", "loop", "presence", "497e7bf"):
+            with self.subTest(key=key):
+                self.assertIn(f"`{key}`", steps)
+
+    def test_legacy_dialogue_stays_outside_zones(self):
+        with tempfile.TemporaryDirectory() as data:
+            play = Path(data) / "play"
+            world = play / "world"
+            (world / "players").mkdir(parents=True)
+            (play / "players.json").write_text('{"players": {"a": {}}}', encoding="utf-8")
+            (world / "world.json").write_text('{"commits": {"a": null}}', encoding="utf-8")
+            player = world / "players/a.json"
+            state = {"schema": "the-seed/player-save/v1", "player_id": "a", "name": "Ari", "zone": "zone-001",
+                     "personal_flags": {}, "shared_flags": [], "turns": 0, "cursor": 0, "world_version": 0,
+                     "commit": None, "history": [], "planner_history": [], "planner_recent": "", "last_outcome": None,
+                     "last_replies": {}, "zones": {"zone-001": {"consolidated_day": 0}}, "previous": None}
+            original = json.dumps({**state, "previous": state}).encode()
+            player.write_bytes(original)
+            for action in ("aside", "back"):
+                with self.subTest(action=action):
+                    subprocess.run([sys.executable, str(SERVER / "keep_bags.py"), action, data], capture_output=True, check=True)
+                    self.assertEqual(player.read_bytes(), original)
+
+    def test_redirected_report_on_a_western_code_page(self):
+        with tempfile.TemporaryDirectory() as data:
+            play = Path(data) / "play"
+            world = play / "world"
+            (world / "players").mkdir(parents=True)
+            (play / "players.json").write_text('{"players": {"a": {}}}', encoding="utf-8")
+            (world / "world.json").write_text('{"commits": {"a": 1}}', encoding="utf-8")
+            player = world / "players/a.json"
+            state = {"player_id": "a", "commit": 1, "living": {"bag": {"money": 12}}}
+            player.write_text(json.dumps(state), encoding="utf-8")
+            for action, message in (("aside", "收好 1"), ("back", "還給 1")):
+                with self.subTest(action=action):
+                    ran = subprocess.run([sys.executable, str(SERVER / "keep_bags.py"), action, data],
+                                         env={**os.environ, "PYTHONIOENCODING": "cp1252"}, capture_output=True)
+                    saved = json.loads(player.read_text(encoding="utf-8"))
+                    self.assertEqual(saved.get("living"), state["living"] if action == "back" else None)
+                    self.assertEqual(ran.returncode, 0, ran.stderr)
+                    self.assertIn(message, ran.stdout.decode("utf-8"))
+
+
 class BundleFiles(unittest.TestCase):
     """compose.yaml and the Dockerfile read as the files they are: what the container may hold and use, and how its
     health is asked."""
@@ -2621,7 +2698,7 @@ class BundleFiles(unittest.TestCase):
         with no swap beyond it, and its processes and threads; its file system is read only, it holds no capability and
         gains no privilege."""
         service = self.service()
-        for key, expected in (("mem_limit", "512m"), ("memswap_limit", "512m"), ("pids_limit", 256),
+        for key, expected in (("mem_limit", "512m"), ("memswap_limit", "512m"), ("pids_limit", 512),
                               ("read_only", True), ("cap_drop", ["ALL"]),
                               ("security_opt", ["no-new-privileges:true"])):
             with self.subTest(key):
@@ -2688,14 +2765,11 @@ class BundleFiles(unittest.TestCase):
                 self.assertNotEqual(text, dockerfile) if not files else self.assertNotEqual(files, {})
                 self.assertTrue(unpinned_build_inputs(text, lambda name: files.get(name) or read(name)), label)
 
-    def test_the_readme_records_the_plain_open_of_the_token_in_its_known_limits(self):
-        """`server/README.md`, 已知限制: the shell launchers read the token with a plain open, so a FIFO swapped in by a
-        process inside the data directory can make them wait."""
+    def test_the_readme_explains_how_the_launchers_read_the_token(self):
         text = (SERVER / "README.md").read_text(encoding="utf-8")
-        limits = text.split("## 已知限制", 1)[1].split("\n## ", 1)[0]
-        self.assertIn("FIFO", limits)
-        self.assertIn("open", limits)
-        self.assertIn("token", limits)
+        docker = text.split("## Docker", 1)[1]
+        for word in ("FIFO", "O_NONBLOCK", "check_server.py", "python3"):
+            self.assertIn(word, docker)
 
     def test_the_health_check_asks_the_server_itself_never_a_proxy(self):
         """The image's health check asks the server's /health on the container's loopback directly: a proxy named by the

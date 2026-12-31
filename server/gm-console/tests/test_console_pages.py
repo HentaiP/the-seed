@@ -25,6 +25,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from console_case import CONSOLE, STONE_DISCORD, ConsoleCase  # noqa: E402
 from test_play import PACK, T0, EchoSupport  # noqa: E402
 
+from theseed.world import WeatherPace  # noqa: E402
 from theseed_server.settings import PlayConsent, RateLimits  # noqa: E402
 
 SERVER_JSON = {"play": {"enabled": True, "rate_limits": {"enabled": True, "turns_per_day": 50},
@@ -223,8 +224,12 @@ class PageTests(ConsoleCase):
         self.player("1002", "小滿", zone="zone-b")
         self.play_turn(self.stone, "#bell 敲鐘")
         self.service.world.advance_clock(700)
+        now = self.service.world.zone_now("zone-a")
+        given = next(weather for weather in sorted(now.weathers) if weather != now.weather())
+        self.service.world.set_weather("zone-a", 1, given)          # an operator's word goes over the weather that comes by itself
         self.console()
         got = self.get("/api/world")
+        self.assertEqual(got["zones"][0]["clock"]["weather"], given)
         shown = self.stone.call("GET", "/play/v1/world")[3]["world"]
         zones = {z["id"]: z for z in got["zones"]}
         self.assertEqual((got["clock"]["day"], zones["zone-a"]["clock"]["weather"]), (shown["clock"]["day"], shown["weather"]))
@@ -234,6 +239,22 @@ class PageTests(ConsoleCase):
         layer = self.service.world.committed_layer()
         self.assertEqual((got["shared_flags"], zones["zone-a"]["flags"]),
                          (sorted(layer.shared_flags), sorted(layer.world_flags.get("zone-a", ()))))
+
+    def test_the_weather_is_that_of_the_servers_pace(self):
+        """`play.weather_minutes` and `play.weather_stay_percent` of its server.json: the console says the weather players have."""
+        self.server_json.write_text(json.dumps({"play": {**SERVER_JSON["play"], "weather_minutes": 420, "weather_stay_percent": 60}}), "utf-8")
+        world, told = self.service.world, set()
+        world.weather_pace = WeatherPace(420, 60)
+        self.console()
+        for _ in range(12):
+            world.advance_clock(215)
+            self.clock[0] += 60
+            zone = next(z for z in self.get("/api/world")["zones"] if z["id"] == "zone-a")
+            here = world.hour("zone-a")
+            self.assertEqual(zone["clock"]["weather"], here.weather())
+            here.weather_pace = WeatherPace()
+            told.add(zone["clock"]["weather"] == here.weather())
+        self.assertIn(False, told)                                   # (the default pace would have said another)
 
     def test_what_the_packs_checks_warn_of_is_shown(self):
         """A name that gives away an NPC who is not there yet: the server serves the pack and is well, and says it once in
@@ -284,6 +305,32 @@ class PageTests(ConsoleCase):
                          ("off", None, None, "zone-a"))
 
     # -- what is private
+
+    def test_content_requires_the_shown_character(self):
+        self.console()
+        pid = self.stone.player_id
+        page = f"/api/players/{pid}"
+        path = page + "/content"
+        reason = {"reason": "玩家回報敘事重複"}
+        body = {**reason, "character": self.mark(page)}
+        headers = list(self.good_headers("POST").items())
+        self.assertEqual(self.raw("POST", path, headers, json.dumps(reason).encode())[0], 400)
+        read = self.gm.store.turn_texts
+
+        def remade(*args, **kw):
+            self.service.reset_character(pid)
+            self.service.create_character(pid, {"name": "阿石"})
+            self.play_turn(self.stone, "#secret 重建後的話")
+            return read(*args, **kw)
+
+        with unittest.mock.patch.object(self.gm.store, "turn_texts", side_effect=remade) as texts:
+            refused = (409, {"error": "character_changed"})
+            self.assertEqual(self.ask("POST", path, body), refused)
+            self.assertEqual(self.ask("POST", path, body), refused)
+            texts.assert_called_once()
+        self.assertEqual(len(self.audit_lines()), 1)
+        fresh = self.ask("POST", path, {**reason, "character": self.mark(page)})
+        self.assertEqual(fresh[1]["turns"][0]["action"], "#secret 重建後的話")
 
     def test_no_page_holds_what_a_player_wrote_or_was_told(self):
         """The action, the narration, the appearance, the talk with support, an NPC's memory, the Discord id and the
@@ -852,6 +899,13 @@ class PageTests(ConsoleCase):
         server.shutdown()
         server.server_close()
         self.assertEqual(health.look(fresh=True), "down")
+
+    def test_health_only_defaults_an_omitted_port(self):
+        from theseed_gm.sources import Health
+        self.assertEqual(Health("http://127.0.0.1/health").port, 80)
+        for host in ("127.0.0.1:0", "127.0.0.1\\other"):
+            with self.subTest(host), self.assertRaises(ValueError):
+                Health(f"http://{host}/health")
 
     def test_the_servers_health_is_asked_on_this_host(self):
         from theseed_gm.sources import Health

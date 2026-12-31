@@ -467,12 +467,16 @@ class SharedFlagEngineTests(TwoZoneCase):
     def test_another_zone_may_not_establish_a_shared_flag_it_does_not_own(self):
         """RFC §5 case 3: zone-b proposes zone-a/relic_found."""
         zone_b, _ = self.load("zone-b")
-        take = [plan("拿起銅盤", [], ["zone-a/relic_found"]), scene("你伸手去拿，架上只有一圈灰。", [])]
-        s = self.session(zone_b, refused(take))
-        result = s.act("我拿起銅盤。")
-        self.assertEqual((result.status, result.flags_set), ("committed", ()))
-        self.assertEqual(result.notes, ("（規劃提出的旗標不能成立（只有 owner 區可以寫入），本回合不成立任何旗標）",))
-        self.assertEqual((s.world.flags, s.world.shared_flags), (set(), set()))
+        for flag, why in (("zone-a/relic_found", "owner_only"), ("relic_found", "owner_only"),
+                          ("zone-a/unknown", "undeclared"), ("unknown", "undeclared")):
+            with self.subTest(flag=flag):
+                take = [plan("拿起銅盤", [], [flag]), scene("你伸手去拿，架上只有一圈灰。", [])]
+                s = self.session(zone_b, refused(take))
+                self.assertEqual(s.world.check_flags_detail([flag], set()), ([], [(flag, why)]))
+                result = s.act("我拿起銅盤。")
+                self.assertEqual((result.status, result.flags_set), ("committed", ()))
+                self.assertEqual(result.notes, ("（規劃提出的旗標不能成立（未宣告），本回合不成立任何旗標）",))
+                self.assertEqual((s.world.flags, s.world.shared_flags), (set(), set()))
 
     def test_a_non_owner_zone_may_not_establish_the_bare_name_either(self):
         zone_b, _ = self.load("zone-b")

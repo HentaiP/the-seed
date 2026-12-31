@@ -2,14 +2,15 @@
 // and the text waiting to be shown piece by piece. No DOM and no timers: the scene draws `lines()` and `draft()`, and
 // calls `next()` whenever the next piece may show.
 //
-//   const book = createConversations({ names: ['A', 'B'], zone: 'zone-id' });
+//   const book = createConversations({ names: ['A', 'B'], zone: 'zone-id' });      // of several zones: names: new Map([['A', 'zone-1'], ['B', 'zone-2']])
 //   for (const type of TURN_EVENTS) bridge.on(type, (e) => { book.event(type, e); redraw(); });
 //
 // Rules, in one place:
 //   - A record and a draft belong to a submission (`submissionId`), never to "whoever is being talked to now". What
 //     comes later about it (taken up again, voided, corrected) changes that record and that draft.
 //   - A turn said to nobody known here is a general action (GENERAL): it is never put with a character.
-//   - A turn in another zone is not shown here at all (`event` returns null).
+//   - A turn in another zone is not shown here at all (`event` returns null). Of a scene of several zones each character has one:
+//     what was said there stays with them, also while the player is in another.
 //   - `identity` empties everything: what is kept here is private to the player who was signed in. With the reasons
 //     view_changed, signed_out and not_member whose page it will be is not known yet: what the server said goes, the
 //     player's own words that were not sent (the drafts, and what could not go back to one) stay, until `identity` says
@@ -19,6 +20,7 @@
 //     player are out of reach (`aside`) from the moment the server does not say any more that it is them, until it does
 //     (`confirm()`). What is written meanwhile is the guest's: it stays whoever signs in, and it is what is newest.
 
+import { canRestore } from '../../web/src/sends.js';
 import { LINE, oneLine } from './turn-text.js';
 
 export const GENERAL = '';
@@ -29,16 +31,25 @@ export const TURN_EVENTS = Object.freeze(['turn-start', 'turn-progress', 'turn-p
 const UNSURE = new Set(['view_changed', 'signed_out', 'not_member']);
 const EMPTY = Object.freeze({ mode: 'talk', text: '' });
 
-export function createConversations({ names = [], zone, keep = 40, kept = null, guests = false, theirs = null } = {}) {
-  const cast = new Set(names);
+export function createConversations({ names = [], zone, zones: sceneZones = [], keep = 40, kept = null, guests = false, theirs = null } = {}) {
+  const cast = new Map(names instanceof Map ? names : Array.from(names, (name) => [name, zone]));       // name → their zone
+  const zones = new Set([...sceneZones, ...cast.values(), ...(zone === undefined ? [] : [zone])]);
   const nameHere = (name) => cast.has(name) ? name : oneLine(name);
-  let records, threads, drafts, held, waiting, taking;
+  const byZone = new Map();
+  for (const [name, place] of cast) {
+    if (!byZone.has(place)) byZone.set(place, new Map());
+    const local = byZone.get(place);
+    const key = oneLine(name);
+    if (key) local.set(key, local.has(key) ? GENERAL : name);
+  }
+  let records, threads, drafts, offers, held, waiting, taking;
   let epoch = 0;               // another one for another player: words taken before are not put back
   let made = 0;
   function empty() {
     records = new Map();       // submissionId → { id, name, kind, words, parts, note, origins }
     threads = new Map();       // name → [record | { greeting, n }], oldest first
     drafts = new Map();        // name → { mode, text, from }; `from`: { ids, mode, text }, the submissions it was given back from
+    offers = new Map();        // name → a historical cancellation not yet offered in the input
     held = [];                 // what has arrived and is not shown yet: { id, part } | { id, parts }
     waiting = null;            // { id, name, received }: the turn under way here
     taking = null;             // the draft just taken to be sent
@@ -59,8 +70,9 @@ export function createConversations({ names = [], zone, keep = 40, kept = null, 
   const failed = () => [...records.values()].filter((r) => r.note?.type === 'failed');
   /** The player's own words that were not sent, as plain data; null when there are none. */
   function unsent() {
+    for (const name of offers.keys()) draft(name);
     const own = [...drafts].filter(([, d]) => d.text.trim());
-    const left = failed().map(({ id, name, kind, words, origins, note: { type, error, uncertain } }) => ({ id, name, kind, words, origins,
+    const left = failed().map(({ id, name, kind, words, origins, beside, note: { type, error, uncertain } }) => ({ id, name, kind, words, origins, ...(beside && { beside }),
       note: { type, uncertain, error: { code: error?.code ?? null, status: error?.status ?? 0, network: Boolean(error?.network) } } }));
     return own.length || left.length ? { drafts: own, failed: left } : null;
   }
@@ -84,17 +96,19 @@ export function createConversations({ names = [], zone, keep = 40, kept = null, 
       return;
     }
     const left = failed();
+    for (const name of offers.keys()) draft(name);
     const mine = drafts;
     empty();
     drafts = mine;
     for (const r of left) { records.set(r.id, r); add(r.name, r); }
   }
 
-  /** Whose record a turn goes to: a character here, GENERAL, or null when it is not in this zone. */
+  /** Whose record a turn goes to: a character here, GENERAL, or null when it is in none of the zones here. */
   function whose(e) {
-    if (e.zone !== zone) return null;
+    if (!zones.has(e.zone)) return null;
     const name = nameHere(e.npc ?? e.near);
-    return cast.has(name) ? name : GENERAL;
+    if (cast.has(name) && cast.get(name) === e.zone) return name;
+    return byZone.get(e.zone)?.get(oneLine(name)) ?? GENERAL;
   }
 
   function thread(name) {
@@ -109,7 +123,7 @@ export function createConversations({ names = [], zone, keep = 40, kept = null, 
   function record(e, name) {
     let r = records.get(e.submissionId);
     if (!r) {
-      r = { id: e.submissionId, name, kind: e.kind, words: e.words, parts: [], note: null, origins: [] };
+      r = { id: e.submissionId, name, kind: e.kind, words: e.words, beside: e.beside === true, parts: [], note: null, origins: [] };
       records.set(r.id, r);
       add(name, r);
     }
@@ -120,12 +134,23 @@ export function createConversations({ names = [], zone, keep = 40, kept = null, 
     const r = records.get(id);
     if (!r) return;
     records.delete(id);
+    remove(r);
+  }
+  function remove(r) {
     threads.set(r.name, thread(r.name).filter((x) => x !== r));
   }
 
   // ───────────────────────────────── drafts
 
-  const draft = (name) => drafts.get(name) ?? EMPTY;
+  // History can arrive out of order. Choose what to offer before filling the input, never by removing a draft.
+  function draft(name) {
+    const offer = offers.get(name);
+    if (offer) {
+      offers.delete(name);
+      if (offer.note?.type === 'void') returnWords(offer);
+    }
+    return drafts.get(name) ?? EMPTY;
+  }
   const untouched = (d) => d.from && d.text === d.from.text && d.mode === d.from.mode;
   /** Unsent words as `unsent()` gave them, back in here. Which characters have a draft again. */
   function putBack(words) {
@@ -133,7 +158,7 @@ export function createConversations({ names = [], zone, keep = 40, kept = null, 
     for (const r of words?.failed ?? []) { const x = { ...r, parts: [] }; if (records.has(x.id)) continue; records.set(x.id, x); add(x.name, x); }
     for (const [name, was] of words?.drafts ?? []) {
       if (!draft(name).text.trim()) { drafts.set(name, was); back.push(name); continue; }
-      if (draft(name).text === was.text) continue;
+      if (draft(name).text === was.text && draft(name).mode === was.mode) continue;
       // Something newer is written there: these are in the record. Given back from a submission, and not written on since, they
       // are its words, and whether it arrived was not known for sure; else they are words of their own, that nobody has sent
       const same = Boolean(untouched(was));
@@ -146,28 +171,35 @@ export function createConversations({ names = [], zone, keep = 40, kept = null, 
 
   /** The player's own typing. Text given back and typed back to what it was still belongs to its submission. */
   function write(name, { mode = draft(name).mode, text = draft(name).text }) {
-    drafts.set(name, { mode, text, from: drafts.get(name)?.from ?? null });
+    drafts.set(name, { mode, text, from: draft(name).from ?? null });
   }
-  /** Take the draft to send it. Give the result to `giveBack` if nothing was sent after all. */
-  function take(name) {
-    taking = { name, epoch, ...draft(name) };
-    drafts.delete(name);
+  /** Take the draft to send it, or `words` ({ mode, text }) that nobody typed, beside a draft that stays. Give the result to `giveBack` if nothing was sent after all. */
+  function take(name, words = null) {
+    taking = { name, epoch, ...(words === null ? draft(name) : { ...words, from: null, beside: true }) };
+    if (words === null) drafts.delete(name);
     return taking;
   }
-  /** Put words back where they were typed, unless something else is there now or the player is not the same any more. */
+  /** Put words back where they were typed, unless something else is there now or the player is not the same any more. Whether it is still theirs to hear of:
+   *  words that nobody typed (`beside`) go back nowhere. */
   function giveBack(taken) {
+    if (taken.submissionId != null) return false;              // turn-start handed it to event()
     const { mode, text, from = null } = taken;
+    if (taken.beside) return taken.epoch === epoch || taken.epoch === theirEpoch;
     if (taken.epoch === theirEpoch && !owned) {
       aside ??= { drafts: [], failed: [] };
       if (!aside.drafts.some(([n]) => n === taken.name)) aside.drafts.push([taken.name, { mode, text, from }]);
       return false;
     }
-    if ((taken.epoch !== epoch && taken.epoch !== theirEpoch) || draft(taken.name).text.trim()) return false;
+    if (taken.epoch !== epoch && taken.epoch !== theirEpoch) return false;
+    if (drafts.get(taken.name)?.text.trim()) return false;
+    offers.delete(taken.name);
     drafts.set(taken.name, { mode, text, from });
     return true;
   }
   function returnWords(r) {
     const { name, kind: mode, words: text } = r;
+    if (r.seq != null && thread(name).some((x) => !x.beside && !x.takenUp && x.seq > r.seq)) return false;
+    if (r.beside || !canRestore(r.note ?? {})) return false;                                // (it stays in the record, with what became of it)
     return giveBack({ name, epoch, mode, text, from: { ids: [...r.origins, r.id], mode, text } });
   }
 
@@ -193,16 +225,35 @@ export function createConversations({ names = [], zone, keep = 40, kept = null, 
     if (waiting?.id === id && (over || name === null)) waiting = null;
     if (over || (type === 'turn-start' && e.resumed)) merge(type === 'turn-known' ? e.known : id);
     if (name === null) { sent(id); forget(id); return null; }
+    const previous = records.get(id);
+    if (previous && previous.name !== name) {                  // the server corrected the zone
+      remove(previous);
+      previous.name = name;
+      add(name, previous);
+    }
+    if (waiting?.id === id) waiting.name = name;
     if (type === 'turn-progress') return name;
     if (type === 'turn-start') {
       const r = record(e, name);
+      if (!previous && e.resumed && !e.settled) r.takenUp = true;
       Object.assign(r, { parts: [], note: null });
       held = held.filter((h) => h.id !== id);
-      if (e.resumed) sent(id);
-      else if (taking?.name === name && untouched(taking)) r.origins = taking.from.ids;     // sent again as it was given back
+      if (e.resumed) {                                         // (its words are in the input again: still those it was sent again from)
+        const returned = [...drafts.values()].find((d) => untouched(d) && d.from.ids.includes(id));
+        r.replay = !previous && e.settled && !returned;
+        if (returned) r.origins = returned.from.ids.filter((x) => x !== id);
+        sent(id);
+      }
+      else {
+        r.replay = false;
+        if (taking?.name === name) taking.submissionId = id;
+        r.beside = taking?.name === name && taking.beside === true;
+        if (r.beside && e.beside === false) e.beside = true;
+        if (taking?.name === name && untouched(taking)) r.origins = taking.from.ids;
+      }
       if (e.settled) return name;                              // only the record: another turn may be under way
       taking = null;
-      waiting = { id, name, received: false };
+      if (!e.resumed || !waiting) waiting = { id, name, received: false };         // (the end of one of before is told while another is awaited: that is awaited still)
       return name;
     }
     if (type === 'turn-known') {                               // the turn of `known`, which is in the record already
@@ -212,6 +263,7 @@ export function createConversations({ names = [], zone, keep = 40, kept = null, 
       return name;
     }
     const r = record(e, name);
+    if (Number.isSafeInteger(e.seq) && (type === 'turn-done' || type === 'turn-void')) r.seq = e.seq;
     if (type === 'turn-part') {
       if (waiting?.id === id) waiting.received = true;
       for (const part of e.parts) held.push({ id, part });
@@ -221,9 +273,13 @@ export function createConversations({ names = [], zone, keep = 40, kept = null, 
       held.push({ id, parts: e.parts });
     } else if (type === 'turn-void') {
       r.note = { type: 'void', error: e.error };
-      returnWords(r);
+      if (!records.get(waiting?.id)?.origins.includes(id)) {
+        if (r.replay && !r.beside && r.seq != null) {
+          if (!drafts.get(name)?.text.trim() && r.seq >= (offers.get(name)?.seq ?? 0)) offers.set(name, r);
+        } else returnWords(r);
+      }
     } else if (type === 'turn-failed') {
-      if (returnWords(r)) forget(id);                          // it is in the input again, not in the record
+      if (canRestore(e) && returnWords(r)) forget(id);        // it is in the input again, not in the record (what was done long ago is not offered anew)
       else r.note = { type: 'failed', error: e.error, uncertain: e.uncertain };
     } else if (type === 'turn-interrupted') {
       r.note = { type: 'interrupted', reason: e.reason };

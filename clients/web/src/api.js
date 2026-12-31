@@ -6,10 +6,10 @@ import { consentBody } from './consent.js';
 export const API_BASE = '/play/v1';
 export const LOGIN_PATH = `${API_BASE}/auth/login`;
 
-/** An error from /play. `network` is true when no usable §2.9 JSON error came back (connection or proxy). */
+/** An error from /play. `network` is true when no usable §2.9 JSON error came back (connection or proxy); `silent`: nothing at all, in all the time there was. */
 export class ApiError extends Error {
   constructor({ status = 0, code = 'network', message = '', requestId = null, retryAfter = null, details = {},
-    network = false } = {}) {
+    network = false, silent = false } = {}) {
     super(message || code);
     this.name = 'ApiError';
     this.status = status;
@@ -17,13 +17,14 @@ export class ApiError extends Error {
     this.requestId = requestId;
     this.retryAfter = retryAfter;
     this.details = details || {};
-    this.network = network;
+    this.network = network || silent;
+    this.silent = silent;
   }
 }
 
 /**
  * `ask(signal)`, given up after `ms`: then it is told to end, and whoever waits hears what no answer at all would be
- * (`network`), whether it ends or not. `signal`: ends it too.
+ * (`network`), whether it ends or not. `signal`: ends it too. Nothing it began goes on once this is over.
  */
 export async function within(ms, ask, signal = null) {
   signal?.throwIfAborted();
@@ -31,11 +32,11 @@ export async function within(ms, ask, signal = null) {
   const given = new Promise((_, no) => { own.signal.addEventListener('abort', () => no(own.signal.reason), { once: true }); });
   const end = () => own.abort(signal.reason);
   signal?.addEventListener('abort', end, { once: true });
-  const timer = setTimeout(() => own.abort(new ApiError({ network: true })), ms);
+  const timer = setTimeout(() => own.abort(new ApiError({ silent: true })), ms);
   const asked = (async () => ask(own.signal))();
   asked.catch(() => {});
   given.catch(() => {});
-  try { return await Promise.race([asked, given]); } finally { clearTimeout(timer); signal?.removeEventListener('abort', end); }
+  try { return await Promise.race([asked, given]); } finally { clearTimeout(timer); signal?.removeEventListener('abort', end); own.abort(); }
 }
 
 function parseRetryAfter(value) {
@@ -86,8 +87,12 @@ export function rateLimitFrom(headers) {
   return { limit: Number(limit), remaining: Number(remaining), reset: Number(headers.get('RateLimit-Reset') ?? 0) };
 }
 
+/** How long one request may take, to the last byte of its answer: then it is as if none had come. (A stream: turns.js.) */
+export const READ_MS = 10000;
+export const WRITE_MS = 20000;
+
 /**
- * `signal` ends every request that brings no signal of its own. `renewSession` is asked when a write is refused with
+ * `signal` ends every request that brings no signal of its own. No request is waited for without an end (`readMs`, `writeMs`). `renewSession` is asked when a write is refused with
  * `csrf_failed` (nothing has happened yet): true means the same player is still signed in and the CSRF value is the
  * current one, and the write is sent once more; false gives the refusal to the caller. Without it nothing is sent twice.
  * A session that cannot be read then says nothing about the write: it fails as unreachable; one that is not there any
@@ -100,8 +105,8 @@ export function rateLimitFrom(headers) {
  *
  * The view: a newer server names, in `/session` and `/me`, whose private state its answers are (`view`, opaque). Once
  * setView() has it, every request and stream says so (X-Seed-View), and the server refuses with `409 view_changed`,
- * giving and doing nothing, when the browser is someone else by then: `viewChanged` hears of it, with the method that
- * was refused. Only GET /session goes without: it asks what the view is now.
+ * doing nothing. A confirmed sign-in of the same character permits one retry, except for logout. Otherwise
+ * `viewChanged` hears of the refusal. Only GET /session goes without: it asks what the view is now.
  *
  * Such a server also says that it compared the view (X-Seed-View-Checked: 1). A 2xx without it means that something on the
  * way takes the header away, and that the server guarded nothing: that answer is not given. From then on (`guard.lost`,
@@ -115,9 +120,10 @@ export function rateLimitFrom(headers) {
  */
 export function createApi({ fetchImpl = (...a) => globalThis.fetch(...a), base = API_BASE, signal: life = undefined,
   renewSession = null, beforeWrite = null, sameSession = renewSession, viewChanged = null,
-  guard = { lost: false }, logWarning = (text) => console.warn('[play]', text) } = {}) {
+  guard = { lost: false }, readMs = READ_MS, writeMs = WRITE_MS, logWarning = (text) => console.warn('[play]', text) } = {}) {
   let csrf = null;
-  let view = null;
+  let view = null, generation = null;
+  const checked = new WeakMap(); // /me replies to guarded requests may outlive a sign-in.
   let accepts = new Set();                                    // what this server takes beyond an older one (session.js readSession)
 
   /** What asked is over: this is said before anything that was learned meanwhile. */
@@ -146,7 +152,11 @@ export function createApi({ fetchImpl = (...a) => globalThis.fetch(...a), base =
         if (typeof id === 'string') err.details = { [busy.key]: id };
       }
     }
-    if (err.code === 'view_changed') viewChanged?.(method, path, err.status);
+    if (err.code === 'view_changed') {
+      if (generation && sameSession && path !== '/session' && err.status === 409 && await still(signal, () => sameSession())) {
+        err.renewed = true;
+      } else viewChanged?.(method, path, err.status);
+    }
     return err;
   }
 
@@ -164,8 +174,10 @@ export function createApi({ fetchImpl = (...a) => globalThis.fetch(...a), base =
   async function proven(path, options) {
     const same = async () => { if (!await still(options?.signal, async () => sameSession?.())) throw new ApiError({ network: true }); };
     await same();
+    const before = view;
     const res = await send('GET', path, options);
     await same();
+    if (before !== view) throw new ApiError({ network: true });
     return res;
   }
 
@@ -192,6 +204,20 @@ export function createApi({ fetchImpl = (...a) => globalThis.fetch(...a), base =
     }
   }
 
+  // Consent does not advance state_version. A status or movement request already in flight when the answer
+  // was saved may still have a useful location, but cannot tell us what the player chose afterwards.
+  let saved = null;
+  async function withPlayer(method, path, options) {
+    const before = saved;
+    const result = await request(method, path, options);
+    const me = result.data?.me;
+    if (method === 'PUT') saved = { consent: (me ?? result.data)?.consent };
+    else if (before !== saved && me && !(me.consent?.current_version > saved.consent?.current_version)) {
+      me.consent = saved.consent;
+    }
+    return result;
+  }
+
   async function request(method, path, { beforeResend = null, ...options } = {}) {
     if (method === 'GET' && guard.lost && view !== null && path !== '/session') return proven(path, options);
     const { signal } = options;
@@ -199,6 +225,10 @@ export function createApi({ fetchImpl = (...a) => globalThis.fetch(...a), base =
     try {
       return await send(method, path, options);
     } catch (err) {
+      if (err?.renewed && !err.writeReceived && path !== '/auth/logout') {
+        await still(signal, async () => beforeResend?.());
+        return send(method, path, options);
+      }
       if (!renewSession || method === 'GET' || !(err instanceof ApiError) || err.writeReceived || err.code !== 'csrf_failed') throw err;
       const same = await still(signal, () => renewSession().catch((failure) => {
         if (!(failure instanceof ApiError) || failure.status === 401 || failure.code === 'not_member') throw failure;
@@ -210,24 +240,47 @@ export function createApi({ fetchImpl = (...a) => globalThis.fetch(...a), base =
     }
   }
 
+  /** Of a send of the player's (sends.js): `leaving()` in the moment it goes, which throws when it is not to; `heard(err)` when it failed. */
+  async function send(method, path, { leaving = null, heard = null, ...options } = {}) {
+    if (!leaving) return timed(method, path, options);
+    try { return await timed(method, path, options, leaving); } catch (err) { heard?.(err); throw err; }
+  }
+  async function timed(method, path, { signal = life, received, ...options }, leaving = null) {
+    let status;
+    // A timeout can win either race (this request or sends.js) while the fallback read is still pending.
+    const accepted = (code) => { status = code; received?.(code); };
+    try {
+      return await within(method === 'GET' ? readMs : writeMs, (own) => ask(method, path, { ...options, signal: own }, leaving, accepted), signal);
+    } catch (err) {
+      if (status && err?.silent) throw Object.assign(new ApiError({ status, code: 'view_unchecked' }), { writeReceived: true });
+      throw err;
+    }
+  }
   /** `after`: reads what a write did, in the shape of its answer. `busy`: reads what a refusal was about, { code, key, read }. */
-  async function send(method, path, { body, signal = life, after = null, busy = null, checkAge = null } = {}) {
-    checkAge?.();
+  async function ask(method, path, { body, signal, after = null, busy = null }, leaving, accepted) {
+    const mark = generation;
     const headers = { Accept: 'application/json', ...viewHeader(path) };
     const init = { method, headers, credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal };
     if (body !== undefined) {
-      init.body = JSON.stringify(body);
+      init.body = JSON.stringify(typeof body === 'function' ? body() : body);
       headers['Content-Type'] = 'application/json';
     }
     if ((method === 'POST' || method === 'PUT' || method === 'DELETE') && csrf) headers['X-Seed-CSRF'] = csrf;
+    leaving?.();
     const response = await answered(path, init);
     if (!response.ok) throw await refusal(response, method, path, signal, busy);
-    if (!isGuarded(response, headers)) return method === 'GET' ? proven(path, { signal }) : outcome(response.status, after, signal);
+    throwIfOver(signal);
+    if (!isGuarded(response, headers)) {
+      if (method === 'GET') return proven(path, { signal });
+      accepted(response.status);
+      return outcome(response.status, after, signal);
+    }
     let data = null;
     if (response.status !== 204) {
       if (!isJson(response)) throw new ApiError({ status: response.status, network: true });
       data = await still(signal, () => response.json().catch(() => { throw new ApiError({ status: response.status, network: true }); }));
     }
+    if (mark && headers['X-Seed-View'] && data?.me?.view === headers['X-Seed-View']) checked.set(data.me, mark);
     return { status: response.status, data, headers: response.headers };
   }
 
@@ -276,8 +329,13 @@ export function createApi({ fetchImpl = (...a) => globalThis.fetch(...a), base =
   return {
     setCsrf(value) { csrf = typeof value === 'string' && value ? value : null; },
     hasCsrf() { return csrf !== null; },
-    setView(value) { view = typeof value === 'string' && value ? value : null; },
+    setView(value, mark) {
+      view = typeof value === 'string' && value ? value : null;
+      generation = typeof mark === 'string' && mark ? mark : null;
+    },
+    checkedFor(me, mark) { return Boolean(mark && checked.get(me) === mark); },
     setAccepts(list) { accepts = new Set(list); },
+    accepts: (what) => accepts.has(what),
     /** Whether a private read is proven to be this player's before it is given: by the server's view, or here. */
     hasView() { return view !== null; },
     request,
@@ -287,24 +345,35 @@ export function createApi({ fetchImpl = (...a) => globalThis.fetch(...a), base =
     getCharacter: () => request('GET', '/character'),
     createCharacter: (name, appearance) =>
       request('POST', '/character', { body: appearance ? { name, appearance } : { name } }),
-    getMe: (o) => request('GET', '/me', o),
+    getMe: (o) => withPlayer('GET', '/me', o),
     /** `version`: of the notice the player read. */
-    setConsent: async (collect, version = null) => request('PUT', '/me/consent',
+    setConsent: async (collect, version = null) => withPlayer('PUT', '/me/consent',
       { body: consentBody(collect, accepts.has('consent_version') ? version : null), after: collect ? meNow : afterWithdrawal }),
-    travel: (zoneId) => request('POST', '/travel', { body: { zone_id: zoneId }, after: meNow, busy: turnNow }),
-    /** `zone`: where the page shows the player. Another device moved them: refused (409 zone_changed), and there is no turn. */
-    postTurn: (clientTurnId, action, { zone = null, ...o } = {}) => request('POST', '/turns', { ...o, busy: turnNow,
-      body: { client_turn_id: clientTurnId, action, ...(zone && accepts.has('turn_zone') ? { zone } : {}) },
+    /** `from`: where the page has them, when they are not to be moved from anywhere else (another device: 409 zone_changed). */
+    travel: (zoneId, from = null) => withPlayer('POST', '/travel', { body: { zone_id: zoneId, ...(from && accepts.has('travel_from') ? { from_zone: from } : {}) }, after: meNow, busy: turnNow }),
+    /** A foe of the 3D scene: the fight with it began, and it is beaten (`play.hunts`). */
+    hunt: (foe) => request('POST', '/hunts', { body: { foe } }),
+    huntWon: (id) => withPlayer('POST', `/hunts/${enc(id)}/won`, { after: meNow }),
+    /** In the 3D scene (`play.loop`): they drank (`id`: the page's own for this one); they went down, after this night at an inn; this is learned. Each may be sent again. */
+    drink: (id) => withPlayer('POST', '/drinks', { body: { id }, after: meNow }),
+    fell: (night) => withPlayer('POST', '/fell', { body: { night }, after: meNow }),
+    learned: (what) => withPlayer('POST', '/learned', { body: { what }, after: meNow }),
+    /** `zone`: where the page shows the player. Another device moved them: refused (409 zone_changed), and there is no turn. `staging`: where the characters of a 3D scene stand (bridge.js). */
+    postTurn: (clientTurnId, action, { zone = null, staging = null, ...o } = {}) => request('POST', '/turns', { ...o, busy: turnNow,
+      body: () => {
+        const at = accepts.has('turn_staging') && (typeof staging === 'function' ? staging() : staging);
+        return { client_turn_id: clientTurnId, action, ...(zone && accepts.has('turn_zone') ? { zone } : {}), ...(at ? { staging: at } : {}) };
+      },
       after: sent('/turns?limit=20', 'turn', (items) => items.find((t) => t?.client_turn_id === clientTurnId)) }),
     getTurn: (id, o) => request('GET', `/turns/${enc(id)}`, o),
-    listTurns: ({ limit = 20, before = null } = {}) => request('GET', `/turns${query({ limit, before })}`),
+    listTurns: ({ limit = 20, before = null, ...o } = {}) => request('GET', `/turns${query({ limit, before })}`, o),
     cancelTurn: (id) => request('DELETE', `/turns/${enc(id)}`),
     turnEvents: (id, o) => openStream(`/turns/${enc(id)}/events`, o),
     getWorld: () => request('GET', '/world'),
     getNpcs: () => request('GET', '/npcs'),
     getAnnouncements: ({ after = null, limit = 20 } = {}) => request('GET', `/announcements${query({ after, limit })}`),
-    postSupport: (clientMessageId, text, { checkAge } = {}) =>
-      request('POST', '/support/messages', { checkAge, body: { client_message_id: clientMessageId, text }, busy: messageNow,
+    postSupport: (clientMessageId, text, o) =>
+      request('POST', '/support/messages', { ...o, body: { client_message_id: clientMessageId, text }, busy: messageNow,
         after: sent('/support/messages?limit=20', 'message',      // (oldest first; one waits for its reply at a time)
           (items) => items.findLast((m) => m?.text === text.trim().normalize('NFC'))) }),
     listSupport: ({ after = null, limit = 20 } = {}) => request('GET', `/support/messages${query({ after, limit })}`),

@@ -26,6 +26,24 @@ const answer = async (p, parts = [tale('他抬起頭。'), line('門還開著。
 const newcomer = (more) => { const api = playApi({ ids: true }); Object.assign(api.signIn('p_a'), { character: false, ...more }); return api; };
 const ask = (n = 1) => ({ state: 'unanswered', version: null, current_version: n, question: `第 ${n} 版可以嗎？`, notice: '說明' });
 
+test('a frame that is not let have the keys in the very task it stops being inert (Firefox) has them right after: nobody has to press the picture first', async () => {
+  const p = await inside();
+  const { focus } = p.iframe;
+  let task = null;                                              // of the last time it stopped being inert
+  let inert = p.iframe.inert;
+  Object.defineProperty(p.iframe, 'inert', { get: () => inert, set(on) { if (inert && !on) { task = {}; const mine = task; setTimeout(() => { if (task === mine) task = null; }, 0); } inert = on; } });
+  p.iframe.focus = () => { if (!inert && task === null) focus(); };
+  p.$('btn-menu').click(); await pass();
+  assert.ok(p.document.activeElement !== p.iframe);
+  p.document.activeElement.key('Escape');
+  await new Promise((r) => { setTimeout(r, 5); }); await pass();
+  assert.ok(p.document.activeElement === p.iframe);
+  // opened again at once: it is not given what is ours by then
+  p.$('btn-menu').click(); p.document.activeElement.key('Escape'); p.$('btn-menu').click();
+  await new Promise((r) => { setTimeout(r, 5); }); await pass();
+  assert.ok(p.document.activeElement !== p.iframe);
+});
+
 // ───────────────────────────────── the frame
 
 test('only the scene’s own window is listened to, and only without an origin', async () => {
@@ -48,6 +66,19 @@ test('a scene that speaks another version gets no port, and the way to the text 
   assert.equal(p.shell.door.view, 'trouble');
 });
 
+test('a page that is there and says nothing: soon, or on a slow connection three times what the page took to come', async () => {
+  for (const [took, wait] of [[0, 30], [200, 600], [9000, 900]]) {              // (never longer than a scene that says nothing at all gets)
+    let at = 0;
+    const waits = []; const { setTimeout: real } = globalThis;
+    const p = await open({ kit: false, frame: { now: () => at, lostMs: 30, slowMs: 900 } });
+    at += took;
+    globalThis.setTimeout = (fn, ms, ...more) => { waits.push(ms); return real(fn, ms, ...more); };
+    try { p.iframe.dispatchEvent(event('load')); } finally { globalThis.setTimeout = real; }
+    assert.deepEqual(waits, [wait]);
+    if (wait === 30) { await new Promise((r) => { setTimeout(r, 60); }); assert.equal(p.shell.door.view, 'trouble'); }
+  }
+});
+
 test('a little too much for seconds on end, or a page of the scene after another: taken off', async () => {
   let at = 1000;
   const p = await open({ frame: { now: () => at } });
@@ -64,6 +95,18 @@ test('a little too much for seconds on end, or a page of the scene after another
   assert.ok(q.iframe.parentNode);
   again(); await pass();
   assert.ok(!q.iframe.parentNode);
+});
+
+test('left with the sign-in ended for longer than anything is kept: another player begins with a scene of their own, the same one goes on in theirs', async () => {
+  for (const who of ['p_b', 'p_a']) {
+    let at = 1000;
+    const api = playApi({ ids: true });
+    const p = await inside({ api, slow: true, player: { wall: () => at } }); const frame = p.iframe;
+    api.signOut(); await look(p);
+    at += KEPT_MS + 1000; p.shell.player.save();                 // (what pressing to sign in does first)
+    api.signIn(who); await look(p);
+    assert.equal(p.document.querySelector('iframe') === frame, who === 'p_a', who);
+  }
 });
 
 test('another player: a new frame in the place of the old one, inert behind the door, and nothing known of it yet', async () => {
@@ -245,12 +288,45 @@ test('at the top: what is urgent comes first and what it interrupts comes back; 
   p.$('toast').click(); assert.ok(p.$('toast').hidden);
 });
 
+test('while a window is open nothing is said over it, and nothing is lost: what comes waits, what was being said is said again', async () => {
+  const p = await inside({ slow: true });
+  const { toast, bridge } = p.shell; const said = () => (p.$('toast').hidden ? null : text(p, 'toast')); const none = () => { while (said() !== null) p.$('toast').click(); };
+  const later = () => pass(200); const esc = () => { p.document.activeElement.key('Escape'); return pass(); };
+  none(); toast('正在說的'); p.$('btn-menu').click(); await pass();
+  assert.equal(said(), null);
+  toast('一般的'); toast('急的', 'urgent'); toast('公告甲', 'notice'); await pass(); assert.equal(said(), null);
+  p.told.length = 0;
+  await p.press('menu', '指南'); assert.equal(said(), null); await esc(); assert.equal(said(), null); await esc(); await later();          // (from one window to another, and closed)
+  assert.equal(said(), '急的'); assert.deepEqual(p.told.filter((x) => x === '正在說的'), []);
+  p.$('toast').click(); assert.equal(said(), '正在說的'); p.$('toast').click(); assert.equal(said(), '一般的'); p.$('toast').click(); assert.equal(said(), '公告甲'); p.$('toast').click(); assert.equal(said(), null);
+  // Read in the list of announcements: that is enough
+  p.$('btn-menu').click(); await pass(); toast('公告乙', 'notice'); toast('還有一件'); await esc(); p.$('btn-menu').click(); await pass();
+  await p.press('menu', '公告'); assert.match(text(p, 'log'), /公告乙/); await esc(); await esc(); await later();
+  assert.equal(said(), '還有一件'); p.$('toast').click(); assert.equal(said(), null);
+  // Cut off and back meanwhile: there is nothing to tell. Cut off still: that is told
+  p.$('btn-menu').click(); await pass(); p.api.down = true; await bridge.connect(); await pass(50); p.api.down = false; await bridge.connect(); await pass(50);
+  await esc(); await later(); assert.equal(said(), null); assert.ok(!p.told.some((x) => /重新連線/.test(x)));
+  p.$('btn-menu').click(); await pass(); p.api.down = true; await bridge.connect(); await pass(50); await esc(); await later(); assert.match(said(), /重新連線中/);
+});
+
+test('in a step over the scene only what is about the press itself is said; the rest once the step is gone', async () => {
+  const api = playApi({ ids: true }); api.signIn('p_a').zone = 'z-2';
+  const p = await inside({ api, who: null, slow: true });
+  const { toast } = p.shell; const said = () => (p.$('toast').hidden ? null : text(p, 'toast'));
+  while (said() !== null) p.$('toast').click();
+  p.$('btn-menu').click(); await pass(); await p.press('menu', '繼續');
+  assert.equal(p.document.body.dataset.state, 'over');
+  toast('公告甲', 'notice'); await pass(200); assert.equal(said(), null);
+  toast('再按一次離開。', 'ask'); assert.equal(said(), '再按一次離開。'); p.$('toast').click(); assert.equal(said(), null);
+  await p.press('door', '返回'); await pass(200); assert.equal(said(), '公告甲');
+});
+
 test('what was going to be said to one player is not said to the next; nor is their question asked on', async () => {
   const api = playApi({ ids: true });
   api.signIn('p_a').consent = { ...ask(), state: 'declined', version: 1 };
   const p = await inside({ api, who: null, slow: true });
   p.shell.toast('甲的事'); p.shell.toast('甲的另一件事');
-  p.$('btn-menu').click(); await pass(); await p.press('menu', p.$('menu').querySelectorAll('button').find((b) => /資料使用/.test(b.textContent)).textContent);
+  p.$('btn-menu').click(); await pass(); await p.press('menu', '設定'); await p.press('menu', '資料使用');
   assert.ok(p.$('consent-dialog').open);
   api.signIn('p_b').consent = ask(); await look(p);
   assert.doesNotMatch(text(p, 'toast'), /甲/);
@@ -407,7 +483,7 @@ test('the scene has a newer version: that loading it anew resets something is sa
 test('on the same page to the sign-in: how long the words are kept is said only then, and only when there are any that are kept', async () => {
   const at = async (words, more) => {
     const p = await talking({ who: null, scenes: HERE, ...more });
-    if (words) { await say(p, words); main(p, 'reply').click(); } else { await p.press('talk', '離開'); p.$('btn-menu').click(); await pass(); p.$('menu').querySelectorAll('.item')[0].click(); }
+    if (words) { await say(p, words); main(p, 'reply').click(); } else { await p.press('talk', '離開'); p.$('btn-menu').click(); await pass(); await p.press('menu', 'Discord 登入'); }
     await pass(); return p;
   };
   const kept = await at('在嗎', { popup: false });
@@ -425,15 +501,17 @@ test('one way to say what became of them: never that they were not sent when tha
   for (const code of codes) {
     const unsure = describeDelivery('failed', { error: { code }, uncertain: true });
     assert.doesNotMatch(unsure, /未送出|未生效|未執行/, code);
-    assert.match(unsure, code === 'view_unchecked' ? /已送達/ : /不確定是否送達/, code);
+    assert.match(unsure, code === 'view_unchecked' ? /已送達/ : /送達未確認/, code);
     const sure = describeDelivery('failed', { error: { code }, uncertain: false });
-    assert.ok(code === 'view_unchecked' || /未送出|未執行|無法送出/.test(sure), code);
+    if (code === 'turn_gone') assert.equal(sure, t('error.turn_gone')); else assert.ok(code === 'view_unchecked' || /未送出|未執行|無法送出/.test(sure), code);          // (it was done)
     assert.ok((sure.match(/未送出/g) ?? []).length <= 1, code);
-    assert.doesNotMatch(sure, /不確定/, code);
+    assert.doesNotMatch(sure, /不確定|送達未確認/, code);
   }
   for (const code of ['internal', 'server_restarted']) assert.equal(describeDelivery('void', { error: { code } }), t('void.checking'));       // not known yet
   assert.equal(describeDelivery('void', { error: { code: 'cancelled' } }), t('void.cancelled'));
   assert.match(describeDelivery('void', { error: { code: 'rule_violation' } }), /^未生效。/);
+  assert.equal(describeDelivery('void', { error: { code: 'provider_busy' } }), '現在人多，這句沒有送出去，請再送一次。');      // (said once, not twice)
+  assert.equal(describeDelivery('void', { error: { code: 'provider_busy', details: { unfinished: true } } }), '現在人多，這句沒有寫完，請再送一次。');
   for (const kept of [true, false]) { assert.doesNotMatch(describeEnded('unsure', kept) + describeEnded('taken', kept), /未送出/); assert.match(describeEnded('unsent', kept), /^未送出/); }
 });
 
@@ -496,6 +574,7 @@ test('what became of the words when the sign-in ended: sent or not known are two
   const left = async (rules, more) => {
     const p = await talking({ scenes: HERE, ...more });
     for (const before of rules) p.api.rule('POST /turns', { before });
+    if (rules[0] === 'network') p.api.rule('GET /me', { before: [401, 'unauthenticated'] });
     p.api.rule('GET /session', { before: [401, 'unauthenticated'], times: 9 });
     await say(p, '在嗎'); await pass(200);
     return p;
@@ -540,6 +619,23 @@ test('the end of the sign-in: says so to this site’s pages, closes, and says s
   assert.equal(new Set(why).size, 6);                            // each its own, and one for what is not known
 });
 
+test('to a place nearby, with something in the scene that goes with the page: that is seen beside the line that was pressed, before the page goes', async () => {
+  const api = playApi({ ids: true, zones: { 'z-1': '北港', 'z-2': '小徑', 'z-3': '高塔' } }); api.near.add('z-2'); api.near.add('z-3');
+  const p = await inside({ api });
+  p.link.carries(true); await pass();
+  p.$('btn-menu').click(); await pass(); await p.press('menu', '附近');
+  const press = (name) => { const e = event('click'), a = p.$('log').querySelectorAll('a').find((x) => x.textContent.startsWith(name)); let stopped = false; e.preventDefault = () => { stopped = true; }; e.currentTarget = a; a.dispatchEvent(e); return stopped; };
+  const said = () => p.$('log').querySelectorAll('.menu-note');
+  assert.equal(said().length, 0);
+  assert.ok(press('高塔'), 'the first press only says it');
+  assert.deepEqual([said().length, said()[0].textContent, said()[0].getAttribute('role')], [1, '離頁會重置本層進度。再按一次離開。', 'alert']);
+  const rows = p.$('log').querySelector('.all').children; assert.equal(rows[rows.indexOf(said()[0]) - 1].textContent.slice(0, 2), '高塔');
+  assert.ok(!press('高塔'), 'and the next one goes');
+  const q = await inside({ api });                             // nothing goes with it: at once
+  q.$('btn-menu').click(); await pass(); await q.press('menu', '附近');
+  const e = event('click'); let stopped = false; e.preventDefault = () => { stopped = true; }; q.$('log').querySelectorAll('a')[0].dispatchEvent(e); assert.ok(!stopped);
+});
+
 test('an incompatible second ready ends the existing connection', async () => {
   const p = await open({ kit: false });
   const ready = (v) => p.fromWindow({ seed: 'scene', type: 'ready', versions: [v], supports: [] });
@@ -549,4 +645,28 @@ test('an incompatible second ready ends the existing connection', async () => {
   assert.ok(!p.shell.link.connected);
   assert.equal(p.iframe.parentNode, null);
   assert.equal(p.shell.door.view, 'trouble');
+});
+
+test('only a new page can speak for the next load, early or late; old scenes still connect', async () => {
+  for (const [first, second, lost] of [['p1', 'p1', true], ['p1', 'p2', false], [undefined, undefined, false]]) {
+    const p = await open({ kit: false, frame: { lostMs: 20, now: () => 0 } });
+    const load = () => p.iframe.dispatchEvent(event('load'));
+    const hello = (page) => p.fromWindow({ seed: 'scene', type: 'ready', versions: [1], page });
+    load(); hello(first); hello(second); load();
+    if (lost) hello(first);
+    await new Promise((resolve) => setTimeout(resolve, 45));
+    assert.equal(p.$('door').dataset.code === 'lost', lost);
+    assert.equal(p.shell.link.connected, !lost);
+    p.shell.dispose();
+  }
+});
+
+test('the kit identifies one document across reports and changes its id on reload', async () => {
+  const p = await open({ kit: false });
+  const ids = [];
+  const send = p.parent.postMessage;
+  p.parent.postMessage = (data, ...rest) => { ids.push(data.page); send(data, ...rest); };
+  p.load(); await pass(); p.load(); await pass();
+  assert.ok(ids[0]);
+  assert.notEqual(ids[1], ids[0]);
 });

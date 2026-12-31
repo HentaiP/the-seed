@@ -27,7 +27,9 @@ TIDE = [Phase("low", "退潮", 100, (0.0, 0.0), "露出石灘"), Phase("high", "
 
 
 def world(phases, minute, extra=()):
-    return SimpleNamespace(phases=phases, minute=minute, extra_cycles=list(extra), phase=lambda: phase_at(phases, minute))
+    return SimpleNamespace(phases=phases, minute=minute, extra_cycles=list(extra), phase=lambda: phase_at(phases, minute),
+                           real_minutes=lambda minutes: None,                     # (a host that does not say how fast its clock runs)
+                           phases_ahead=lambda of: World.phases_ahead(SimpleNamespace(minute=minute, clock_step=1), of))
 
 
 class TimeTextTests(unittest.TestCase):
@@ -77,6 +79,13 @@ class TimeTextTests(unittest.TestCase):
 
 
 class RequestTests(unittest.TestCase):
+    def test_english_destination_without_its_floor_number(self):
+        from theseed.world import zones_meant
+        names = ["第 33 層：Silver Bay"]
+        self.assertEqual(zones_meant(names, "渡口鎮", "我要去 Silver Bay"), ["silver bay"])
+        self.assertEqual(zones_meant(names, "渡口鎮", "我要去 Silver Bays"), [])
+        self.assertEqual(zones_meant(names, "渡口鎮", "我要去 Silver Bay", ("Silver Bay",)), [])
+
     def test_neither_the_planner_nor_the_writer_is_sent_the_minutes(self):
         """At every minute of the example's day, and one into the next, every message of both requests; the command line's
         clock still says them."""

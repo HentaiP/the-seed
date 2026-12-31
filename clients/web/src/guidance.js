@@ -3,7 +3,7 @@
 // The server already filters suggestions (count, length, control characters); the client checks again so a bad
 // value only ever means "fewer buttons", never broken markup (everything is shown as text anyway).
 
-export const SUGGESTIONS_MAX = 4;
+export const SUGGESTIONS_MAX = 5;      // (a narrator offers fewer; in a fight there are four moves, and a drink of what heals)
 export const SUGGESTION_MAX_CHARS = 40;
 export const OPENING_QUESTS_MAX = 5;
 export const OPENING_INTRO_MAX = 600;
@@ -19,7 +19,7 @@ function oneLine(value) {
   return typeof value === 'string' ? value.normalize('NFC').replace(/\s+/gu, ' ').trim() : '';
 }
 
-/** Suggested actions: up to 4 distinct non-empty strings of at most 40 characters; anything else is dropped. */
+/** Suggested actions: up to 5 distinct non-empty strings of at most 40 characters; anything else is dropped. */
 export function cleanSuggestions(list) {
   if (!Array.isArray(list)) return [];
   const out = [];
@@ -55,7 +55,8 @@ export function readOpening(raw) {
 
 /**
  * `/me.travel` → `{ current, destinations: [{ zoneId, name, visited, direct }] }`, or null when the server has no travel.
- * `direct`: open to everyone, ahead of the player's own way: being there opens nothing after it.
+ * `direct`: open to everyone, ahead of the player's own way: being there opens nothing after it. `near` is there, and true,
+ * only for a zone one step away, where the world says which are.
  * Destinations without a zone id, repeats and the current zone are left out; a missing name shows the zone id.
  */
 export function readTravel(raw) {
@@ -67,9 +68,64 @@ export function readTravel(raw) {
     const zoneId = typeof d?.zone_id === 'string' ? d.zone_id : '';
     if (!zoneId || zoneId === current || seen.has(zoneId)) continue;
     seen.add(zoneId);
-    destinations.push({ zoneId, name: oneLine(d.name) || zoneId, visited: d.visited === true, direct: d.direct === true });
+    destinations.push({ zoneId, name: oneLine(d.name) || zoneId, visited: d.visited === true, direct: d.direct === true, ...(d.near === true && { near: true }) });
   }
   return { current, destinations };
+}
+
+const AMOUNT_MAX = Number.MAX_SAFE_INTEGER;
+const amount = (n) => (Number.isInteger(n) && n >= 0 && n <= AMOUNT_MAX ? n : null);
+
+/**
+ * `/me.bag` → `{ money, currency, items: [{ name, count, unit, about }] }`, or null in a world that keeps no count (or a server that
+ * does not). What the player has is the server's to say: nothing here adds or takes away.
+ */
+export function readBag(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw) || amount(raw.money) === null) return null;
+  const items = (Array.isArray(raw.items) ? raw.items : []).map((i) => ({ name: oneLine(i?.name), count: amount(i?.count), unit: oneLine(i?.unit), about: oneLine(i?.about) }));
+  return { money: raw.money, currency: oneLine(raw.currency), items: items.filter((i) => i.name && i.count) };
+}
+
+/**
+ * `/me.hunts` → whom the player may fight in the 3D scene now for what they leave: a Map, name → `{ hp, strike, through, left }` (what each has, what a blow of ×1
+ * takes: the scene's own are so many times that, how much of a blow of theirs gets through in percent, how often they still leave something today). Null: this server, or this zone, has none of it.
+ */
+export function readHunts(raw) {
+  if (!Array.isArray(raw)) return null;
+  const out = new Map();
+  for (const one of raw) {
+    const [name, hp, strike, through, left] = [oneLine(one?.foe), amount(one?.hp), amount(one?.strike), amount(one?.through), amount(one?.left)];
+    if (name && hp && strike && through !== null && through <= 100 && left !== null && !out.has(name)) out.set(name, { hp, strike, through, left });
+  }
+  return out;
+}
+
+/**
+ * `/me.loop` → what a 3D scene may be told of what the player has with them: `{ potion: { name, left, heals }, hand, rest: { npc, zone, left, night }, learned }`: `hand` "" for
+ * nothing; `rest`: with whom they slept last, and for how many minutes more it does them good, and a mark of that night; `learned`: the scenes' own codes; Of what is
+ * not known, null. Null: this server has none of it.
+ */
+export function readLoop(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const { potion, rest } = raw;
+  const some = (list) => (Array.isArray(list) ? list.map(oneLine).filter(Boolean) : []);
+  return { potion: potion && amount(potion.left) !== null && amount(potion.heals) ? { name: oneLine(potion.name), left: potion.left, heals: potion.heals } : null,
+    hand: typeof raw.hand === 'string' ? oneLine(raw.hand) : null,
+    rest: rest && amount(rest.left) !== null ? { npc: oneLine(rest.npc), zone: oneLine(rest.zone), left: rest.left, night: oneLine(rest.night) } : null,
+    learned: some(raw.learned) };
+}
+
+/**
+ * Of a committed turn, what changed hands (`trade`) → `{ gave, got }`, each in the server's words ('' for nothing), with `left`, what there was
+ * no room for, where there is any; `{ none: true }` when
+ * it was about dealing and nothing did (`no_trade`), whatever the story says; with `madeUp`, what the server gave them once for
+ * a quest they were in the middle of (`made_up`); else null.
+ */
+export function readTrade(turn) {
+  const [gave, got, left] = [oneLine(turn?.trade?.gave), oneLine(turn?.trade?.got), oneLine(turn?.trade?.left)];
+  const madeUp = oneLine(turn?.made_up);
+  const dealt = gave || got || left ? { gave, got, ...(left ? { left } : {}) } : turn?.no_trade === true ? { none: true } : null;
+  return madeUp ? { ...dealt, madeUp } : dealt;
 }
 
 /**
@@ -80,7 +136,7 @@ export function readTravel(raw) {
 export function currentSuggestions(opening, turns = []) {
   if (opening) return opening.suggestions;
   for (const tr of turns) {
-    if (tr?.status === 'committed') return cleanSuggestions(tr.suggestions);
+    if (tr?.status === 'committed') return tr.state?.fight ? [] : cleanSuggestions(tr.suggestions);      // (the moves of a fight are of `/me`)
   }
   return [];
 }

@@ -11,5 +11,5 @@ try {
 try { const line = new BroadcastChannel(CHANNEL); line.postMessage('done'); line.close(); } catch { /* that page asks when it is looked at */ }
 if (code === null) window.close();                             // (a browser may leave it open)
 const done = document.getElementById('done');
-if (code !== null) done.textContent = `${whyNot(code)}關閉此頁，回到遊戲。`;
+if (code !== null) done.textContent = `${whyNot(code)}請關頁回遊戲。`;
 done.hidden = false;

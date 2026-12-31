@@ -13,12 +13,19 @@ description of the same formats is the "資料格式" section of [`kernel/runtim
 <zone>/npcs/*.md                       NPC cards (what the engine reads)
 <zone>/personas/*.md                   optional: persona files (what only the writer reads)
 <zone>/quests/*.md                     quests: world flags and their rules
+<pack root>/items.yaml                 optional: what things there are, for every zone (trades.md)
+<pack root>/trades.yaml                optional: what may change hands in every zone, or in some (trades.md)
+<zone>/trades.yaml                     optional: what may change hands, and what a foe leaves, so many or from so many to so many (trades.md)
+<zone>/routine.json                    optional: who is where when (living-world.md)
+<zone>/events/*.yaml                   optional: events with stages (living-world.md)
+<zone>/foes.json                       optional: whom a player may fight (fights.md)
 ```
 
 - **A zone is any directory that holds `environment.yaml`.** `seed audit` walks the pack root (skipping `.git/` and a
   top-level `templates/`) and validates every such directory; `zones/` is a convention, not a requirement. A directory
   without `environment.yaml` is not found by `seed audit` at all, and `seed validate` on it reports
   `environment.yaml: missing, or not a regular file inside the pack root`.
+- What a world does by itself, by its clock and weather, is in [living-world.md](living-world.md).
 - **Only these files are read.** Inside `npcs/`, `personas/` and `quests/` only `*.md` files count (anything else is
   ignored); the other templates (`boss.md`, `item.md`, `skill.yaml`, `audio.md`, `guild.md`) have no runtime
   validation and nothing reads them yet. `npcs/`, `personas/` and `quests/` may be absent (no NPCs, personas, quests).
@@ -60,6 +67,7 @@ Only `ruleset.magic_system` is required. Every key below is optional otherwise, 
 | `schema`, `world_id`, `display_name`, `version`, `license_content`, `license_code` | text |
 | `non_commercial` | boolean |
 | `shared_flags.<flag>.owner` | zone id: the one zone that may make the shared flag `<flag>` hold (flags are monotonic: never withdrawn); other zones read it as `<zone_id>/<flag>` |
+| `newcomer.carries` | 1 to 5 lines of at most 40 characters: what everybody has with them when they come to this world. In a pack with `items.yaml` what is counted is written as `{money: n, <item id>: n}`, alone or among the lines ([trades.md](trades.md)) |
 | `topology.type` | one of `vertical_tower`, `open_continent`, `archipelago`, `orbital_ring` |
 | `topology.total_zones` | integer >= 1 |
 | `topology.scale_unit` | text |
@@ -74,6 +82,10 @@ Only `ruleset.magic_system` is required. Every key below is optional otherwise, 
 What the engine uses: `display_name` (else `world_id`, else `Seed World`) is the world's name in every request;
 `ruleset.magic_system: none` switches on the magic check of every turn and the probe's `world_rule` probes;
 `world_id` is stored in a save's world snapshot and checked when it is restored.
+`newcomer.carries` is optional. In a pack without [`items.yaml`](trades.md) the engine keeps no bag and no purse: what no text has named is not there, so without it somebody
+new has nothing in their hands, and a model asked for their money makes a sum up. The lines go into `【玩家角色】` of the planner's
+request and the writer's as `剛來到這個世界時帶著`: what was given away or found since is as the turns before say. They are the same for
+every player, so they name no NPC with `appears_when`.
 `shared_flags` is optional: each entry is `<flag>: {owner: <zone_id>}`. The flag is still declared by the owner zone's
 quests (in `flag_rules` or the quest body); only the owner zone's engine may make it hold (once it holds it holds for good: there is no withdrawal), and any zone's
 `flag_rules` may read it as `<zone_id>/<flag>`. A zone that is not the owner may not declare the bare name.
@@ -93,6 +105,8 @@ Optional. Its frontmatter (`---` lines, at most 64 KiB) takes only these keys, a
 | `safe_zone_radius_m` | number |
 | `anti_crystal_boss_room` | boolean |
 | `maintainers` | list of text |
+| `opening_quests` | list of `quest_id`s of this zone, each once: which quests the opening card of a server shows first, in this order (it shows five titles, and offers the first two). Without it the main story comes first, then the files' order |
+| `near` | list of `zone_id`s, each once: the zones one step away. Said by one of the two it holds for both. A client shows them before the others; it opens no way and closes none |
 
 The body feeds three things:
 
@@ -144,7 +158,7 @@ The example pack's README yields `["霧堰村", "燈守塔", "蘆葦淺灘"]`:
 ## `environment.yaml` (template: [`templates/environment.yaml`](../../../../templates/environment.yaml))
 
 The sensory bus. Top-level keys: `schema`, `zone_id`, `zone_name`, `diameter_km`, `gravity_g`, `atmosphere`, `sight`,
-`hearing`, `touch`, `smell`, `taste_local_specialties`, `cycles`; nothing else.
+`hearing`, `touch`, `smell`, `taste_local_specialties`, `cycles`, `chimes`, `special_weather`, `weather_days`; nothing else.
 
 | Key | Type | Required |
 | :--- | :--- | :--- |
@@ -166,6 +180,8 @@ The sensory bus. Top-level keys: `schema`, `zone_id`, `zone_name`, `diameter_km`
 | `smell.primary_notes` | non-empty list of text | **yes** |
 | `smell.secondary_notes`, `taste_local_specialties` | list of text | no |
 | `cycles` | list of cycles (below) | no |
+| `chimes` | the bells that ring the time: [living-world.md](living-world.md#bells-that-ring-the-time-chimes) | no |
+| `special_weather`, `weather_days` | weathers that never come by themselves, and the weather of some days: [living-world.md](living-world.md#the-weather-of-a-day-special_weather-weather_days) | no |
 
 **Weather** (when `weather_cycle` is given) changes every 30 world minutes: the name for a 30-minute slot is drawn by a
 random generator seeded with the world seed and the slot number, so the same `--seed` gives the same weather at the
@@ -195,7 +211,9 @@ cycles:                              # from the example pack: one 90-minute lant
 A phase takes `id` (a name), `duration_min` (integer >= 1), `temp_c_range` (`[start, end]` numbers; the temperature
 moves linearly across the phase, down as well as up, held between the two ends however large they are and then
 rounded to a tenth of a degree, so an end that is no tenth can be passed by up to 0.05: `[0.01, 0.02]` reads 0.0) and optionally `name` and `note` (text). Phase ids are what
-`daily_routine` keys and `flag_rules.*.phases` refer to.
+`daily_routine` keys and `flag_rules.*.phases` refer to. Give the phases of one cycle different names: models and players know a
+phase by its name, and of two that have the same one a player who waits is told only how long it is until the first. A phase shorter than one move of a server's clock
+(`play.world_clock_minutes`) may be passed over; the server's log names it at the start.
 
 `templates/environment.yaml` shows `cycles` as a commented-out, optional block: the default day written as one cycle,
 with the phase ids that the NPC and quest templates already use.
@@ -213,7 +231,8 @@ block is a mapping:
 | `is_ai_npc` | boolean | no |
 | `height_m` | number | no |
 | `aliases` | list of text | no |
-| `appears_when` | `{requires_flags: [flag names or <zone_id>/<flag> references], until_flags: [the same]}`, either or both, and with `until_flags` `afterwards`: a line of text (no other key) | no |
+| `periods` | the card at other times, each begun by flags: [living-world.md](living-world.md#one-card-several-times-of-a-life-periods) | no |
+| `appears_when` | `{requires_flags: [flag names or <zone_id>/<flag> references], requires_any_flags: [two or more of the same], until_flags: [the same]}`, one or more of them, and with `until_flags` `afterwards`: a line of text (no other key) | no |
 | `publicly_known` | boolean | no |
 | `persona` | mapping (below) | **yes** |
 | `persona.speech_style` | text | **yes** |
@@ -238,6 +257,8 @@ commented-out lines and says when to use the third.
   a condition (anywhere in the pack), it waits for the same flags, or for flags that need them. `seed audit --strict`
   fails naming both cards; a server that runs the pack only warns.
 - `appears_when.requires_flags`: the NPC may appear (be planned on stage, speak) only once all these flags are set.
+- `appears_when.requires_any_flags`: and only once one at least of these is set (as in a flag rule, below); both lists have
+  to hold when both are written.
   Every flag listed must be declared by a quest of the zone.
 - `appears_when.until_flags`: once any of these flags is set the NPC appears no more, for good (a flag never goes): not
   on the roster, not on stage, not in the play API's list, though the player met them. A `player` flag ends it for that
@@ -286,12 +307,13 @@ not do, is in [personas-and-probe.md](personas-and-probe.md); the format:
 
 | Part | Rule |
 | :--- | :--- |
-| Frontmatter | required, at most 4 KiB, exactly these six keys, all required |
+| Frontmatter | required, at most 4 KiB, six required keys below plus optional `period`; no other keys |
 | `persona_id` | text; unique in the zone |
-| `npc_id` | a name, exactly equal to the `npc_id` of an NPC card of this zone; at most one persona per NPC |
+| `npc_id` | a name, exactly equal to the `npc_id` of an NPC card of this zone; at most one base persona (no `period`) per NPC |
 | `tier` | one of `AMBIENT`, `VENDOR`, `QUEST_GIVER`, `COMPANION`, `WORLD_UNIQUE` (decides NPC memory) |
 | `version`, `license` | text |
 | `source` | `original` or `derived` |
+| `period` | optional; a period id on this NPC's card (e.g. `period: later`). At most one persona per NPC per period; requires a base persona of the same `tier`. Other periods use the base unless they have their own. |
 | Body size | at most 256 KiB before `<!-- -->` comments are removed, at most 24 KiB (UTF-8) after |
 | Body content | prose: not empty, no ` ``` ` or `~~~` anywhere, no line starting with `=====`, no line starting with an engine section marker (nor with another form of either: full-width `＝`, vertical `︻`, one under a combining mark, spaces put into a marker) |
 | `## 測試錨點` | optional section, exactly that heading, at most once; one table `類型｜試探｜通過的反應` |
@@ -319,6 +341,8 @@ A quest has frontmatter (required, at most 64 KiB) with these keys, all optional
 | `repeatable` | boolean |
 | `prerequisites` | list of text |
 | `until_flags` | list of flag names or `<zone_id>/<flag>` references: once any of them is set the quest is over |
+| `during` | list of events of the zone, or stages of them (`<event>/<stage>`): the quest is there only while one of them is on ([living-world.md](living-world.md#an-event-with-stages-eventsyaml)) |
+| `afterwards` | a flag of the quest -> one line, 300 characters at most: what is still to be seen in the turn after the one that set it ([living-world.md](living-world.md#after-a-quest-is-done-afterwards)) |
 | `flag_rules` | mapping: flag name -> rule |
 
 A quest that is over is told no model and is on no opening card, and none of its flags can be set any more; one of its
@@ -349,6 +373,7 @@ flag_rules:                              # from the example pack
 | Rule key | Meaning (checked by the engine on every proposal) |
 | :--- | :--- |
 | `requires_flags` | every one of these is already set (a bare name is a flag of this zone; `<zone_id>/<flag>` is a shared flag from the save's shared list) |
+| `requires_any_flags` | one at least of these is already set, beside all of `requires_flags`: two references or more, each once, written as there (for one flag write `requires_flags`). For what comes after any of several ends of a story, which `excludes_flags` keeps apart |
 | `excludes_flags` | none of these is set; the pair excludes each other both ways, for the pair listed only |
 | `phases` | one of these phase ids (of any cycle) is active now; empty or absent means any time |
 | `npc_present` | each of these NPCs may appear now **and** is in this turn's validated cast |
@@ -367,9 +392,10 @@ optional block.
 ## Rules across files
 
 - `zone_id`: when `README.md` or any quest states one, `environment.yaml` must state one too, and they must be equal.
-- Every flag a rule's `requires_flags`/`excludes_flags` names with a bare name must be declared in this zone, and a
+- Every flag a rule's `requires_flags`/`requires_any_flags`/`excludes_flags` names with a bare name must be declared in this zone, and a
   `<zone_id>/<flag>` entry must be a shared flag that `world-pack.yaml` lists with that zone as owner (an unlisted flag or
-  another owner is an error); a rule may not name itself; a flag may not be both required and excluded by one rule.
+  another owner is an error); a rule may not name itself; a flag may not be both required and excluded by one rule, nor
+  may one of `requires_any_flags` be in either of the other two lists.
   An `appears_when` may name a flag of this zone, or another zone's shared flag as `<zone_id>/<flag>` (the same rules as
   a flag rule's reference; in a shared world judged by what this turn's player sees, RFC-0003 §2.5).
 - `seed audit --strict` (over a whole pack) also checks that a qualified reference's zone exists, that the owner zone
@@ -400,6 +426,12 @@ optional block.
   its owner's scope): a pair of two scopes is a `seed audit --strict` error, in one zone or across zones (RFC-0003
   §2.5). `seed audit` over a pack, and `zones_of_pack`, follow the prerequisites from zone to zone and look for the pairs of
   every zone: such a rule or NPC is an error of the pack, `zones/<zone_id>: …`.
+- With `requires_any_flags` one way is enough: a flag or an NPC is an error only when every way to it is shut, whatever
+  shuts each (both flags of an exclusive pair, the flag itself first, an end that `until_flags` names), found by following
+  the ways as far as they go, from zone to zone too. Of a flag with more than 64 ways only what all of them share is
+  known: then an end that is dead in each for a reason of its own may not be found, and nothing false is said. Two quests
+  each of which ends the other are not taken for an exclusive pair, and an event that is over before a flag can be set
+  (`during`) is not looked for.
 - A persona's `npc_id` must be an NPC of the zone; `persona_id` and the NPC it belongs to are each used once.
 
 ## Budgets

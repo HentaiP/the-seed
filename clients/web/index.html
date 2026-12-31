@@ -12,11 +12,12 @@
 </head>
 <body>
   <a class="skip-link" href="#action-input" data-i18n="app.skipToInput"></a>
-  <noscript><p class="noscript">這個頁面需要 JavaScript。</p></noscript>
+  <noscript><p class="noscript">請啟用 JavaScript。</p></noscript>
 
   <header id="topbar" class="topbar" hidden>
     <div class="topbar-world">
       <span class="brand" data-i18n="app.title"></span>
+      <span id="place" class="world-info only-narrow"></span>
       <span id="world-info" class="world-info"></span>
     </div>
     <nav class="topbar-actions">
@@ -39,7 +40,6 @@
     <section id="view-login" class="view view-center" aria-labelledby="login-heading" hidden>
       <div class="card card-narrow">
         <h1 id="login-heading" class="brand-title" data-i18n="app.title"></h1>
-        <h2 data-i18n="login.heading"></h2>
         <p data-i18n="login.lead"></p>
         <p id="login-error" class="alert alert-error" role="alert" hidden></p>
         <a id="login-link" class="btn btn-primary btn-block" href="/play/v1/auth/login" data-i18n="login.button"></a>
@@ -54,7 +54,11 @@
         <div class="field">
           <label for="create-name" data-i18n="create.name"></label>
           <input id="create-name" name="name" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="64" required aria-describedby="create-name-hint create-name-error">
-          <p class="hint"><span id="create-name-hint" data-i18n="create.nameHint"></span> <span id="create-name-count" class="counter"></span></p>
+          <p class="hint"><span id="create-name-hint">
+            <span data-i18n="create.nameHint"></span><br>
+            <span data-i18n="create.separators"></span><br>
+            <span data-i18n="create.symbols"></span>
+          </span> <span id="create-name-count" class="counter"></span></p>
           <p id="create-name-error" class="field-error" aria-live="polite"></p>
         </div>
         <div class="field">
@@ -88,7 +92,6 @@
             <p id="older-status" class="hint" hidden></p>
           </div>
           <div id="story-log" class="story-log"></div>
-          <p id="empty-log" class="hint empty-log" data-i18n="play.emptyLog"></p>
         </div>
         <form id="action-form" class="action-bar">
           <p id="turn-status" class="turn-status" role="status"></p>
@@ -99,13 +102,14 @@
           </div>
           <label for="action-input" class="sr-only" data-i18n="play.actionLabel"></label>
           <div class="action-row">
-            <textarea id="action-input" name="action" rows="2" enterkeyhint="send" maxlength="1000" data-i18n-placeholder="play.actionPlaceholder" aria-describedby="action-error action-count"></textarea>
+            <textarea id="action-input" name="action" rows="2" enterkeyhint="send" maxlength="1000" data-i18n-placeholder="play.actionPlaceholder" aria-describedby="action-ai action-error action-count"></textarea>
             <div class="action-buttons">
               <button type="submit" id="btn-send" class="btn btn-primary" data-i18n="play.send"></button>
               <button type="button" id="btn-cancel-turn" class="btn btn-ghost btn-small" data-i18n="play.cancelTurn" hidden></button>
             </div>
           </div>
           <p class="action-meta"><span id="action-error" class="field-error" aria-live="polite"></span><button type="button" id="btn-undo-fill" class="btn-link" data-i18n="suggest.undo" hidden></button><span id="action-count" class="counter"></span></p>
+          <p id="action-ai" class="hint" data-i18n="play.ai"></p>
         </form>
       </div>
 
@@ -116,10 +120,24 @@
           <p id="rate-info" class="hint" hidden></p>
           <button type="button" id="btn-refresh-status" class="btn btn-small btn-ghost" data-i18n="status.refresh"></button>
         </section>
+        <section id="bag-panel" class="panel" aria-labelledby="bag-heading" hidden>
+          <h2 id="bag-heading" data-i18n="bag.heading"></h2>
+          <p id="bag-money" class="bag-money"></p>
+          <ul id="bag-list" class="plain-list bag-list"></ul>
+        </section>
         <section id="travel-panel" class="panel" aria-labelledby="travel-heading" hidden>
           <h2 id="travel-heading" tabindex="-1" data-i18n="travel.heading"></h2>
-          <p class="hint" data-i18n="travel.lead"></p>
+          <p class="hint">
+            <span data-i18n="travel.lead"></span><br>
+            <span data-i18n="travel.destinations"></span><br>
+            <span data-i18n="travel.progress"></span>
+          </p>
+          <h3 id="travel-near" class="travel-group" data-i18n="travel.near" hidden></h3>
           <ul id="travel-list" class="travel-list"></ul>
+          <details id="travel-far" class="travel-far" hidden>
+            <summary id="travel-far-heading" class="travel-group"></summary>
+            <ul id="travel-far-list" class="travel-list"></ul>
+          </details>
           <p id="travel-busy" class="hint" data-i18n="travel.busyHint" hidden></p>
           <div id="travel-confirm" class="travel-confirm" hidden>
             <p id="travel-confirm-text"></p>
@@ -138,18 +156,19 @@
     </section>
   </main>
 
-  <dialog id="support-dialog" class="support-dialog" aria-labelledby="support-heading">
+  <dialog id="support-dialog" class="support-dialog" aria-labelledby="support-heading" aria-describedby="support-ai">
     <div class="dialog-head">
       <h2 id="support-heading" data-i18n="support.heading"></h2>
       <button type="button" id="btn-support-close" class="btn btn-ghost btn-small" data-i18n="common.close"></button>
     </div>
+    <p id="support-ai" class="hint" data-i18n="support.ai"></p>
     <p class="hint" data-i18n="support.lead"></p>
     <p class="support-ask" data-i18n="support.askMe"></p>
     <div id="support-log" class="support-log" tabindex="0" role="region" aria-live="polite" aria-labelledby="support-heading"></div>
     <p id="support-error" class="alert alert-error" role="alert" hidden></p>
     <form id="support-form" class="support-form">
       <label for="support-input" class="sr-only" data-i18n="support.inputLabel"></label>
-      <textarea id="support-input" name="text" rows="2" maxlength="2000" enterkeyhint="send" data-i18n-placeholder="support.placeholder"></textarea>
+      <textarea id="support-input" name="text" aria-describedby="support-ai" rows="2" maxlength="2000" enterkeyhint="send" data-i18n-placeholder="support.placeholder"></textarea>
       <button type="submit" id="support-send" class="btn btn-primary" data-i18n="common.send"></button>
     </form>
   </dialog>

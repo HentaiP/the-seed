@@ -77,6 +77,15 @@ STRICT = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'sel
 SCENE_CSP = ("default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; "
              "img-src 'self' data: blob:; connect-src 'self' blob:; media-src 'self'; font-src 'self'; worker-src 'none'; frame-src 'none'; "
              "form-action 'none'; base-uri 'none'; webrtc 'block'")
+
+
+def scene_csp(at: str | None = None) -> str:
+    """SCENE_CSP, for scenes that are given out below the address `at`. The shell's frame has no origin, and there WebKit (every
+    browser of an iPhone) takes no address for 'self' when a file is asked for with fetch: models, skies and sounds did not
+    come. Written out it does. This allows nothing more: 'self' is the whole of that site in the other browsers."""
+    return SCENE_CSP.replace("connect-src 'self'", f"connect-src 'self' {at}") if at else SCENE_CSP
+
+
 #: The shell page: as strict as the text client, and one frame, of the scenes' site, from a path of it.
 SHELL_CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'; connect-src 'self'; frame-src {scenes}; "
              "worker-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'")
@@ -95,6 +104,7 @@ MAX_BODY = 64 * 1024                        # more than any /play request; the p
 READ_SECONDS = 15                           # how long a client may take over its request
 #: a sign-in comes back from another site: some browsers then say `Origin: null` (RFC-0004 §2.3)
 SIGN_IN = ("/play/v1/auth/login", "/play/v1/auth/callback")
+PRESENCE = "/play/v1/presence"              # a WebSocket (play.presence of a seed-server)
 PLAYERS = [("user-a", "以「Aria」（玩家 A）登入"), ("user-b", "以「阿樹」（玩家 B）登入")]
 
 
@@ -159,6 +169,8 @@ class Handler(BaseHTTPRequestHandler):
             if refused := self.refusal(path):
                 self.close_connection = True                    # whatever follows it was not read
                 self.answer(*refused, headers=[("Connection", "close")])
+            elif self.site.play and path == PRESENCE and "websocket" in (self.headers.get("Upgrade") or "").lower():
+                self.tunnel()
             elif self.site.play and (path.startswith("/play/") or path == "/__fake_discord"):
                 self.proxy()
             elif self.command not in ("GET", "HEAD"):
@@ -274,6 +286,39 @@ class Handler(BaseHTTPRequestHandler):
             upstream.close()
 
 
+    def tunnel(self):
+        """A WebSocket: the request as it came, and from then on the bytes of both sides."""
+        self.close_connection = True
+        try:
+            upstream = socket.create_connection(self.site.play, timeout=READ_SECONDS)
+        except OSError:
+            self.answer(502, b"the play server does not answer\n")
+            return
+        with upstream:
+            lines = [f"GET {PRESENCE} HTTP/1.1", *(f"{k}: {v}" for k, v in self.headers.items() if k.lower() != "x-forwarded-for"),
+                     f"X-Forwarded-For: {self.client_address[0]}"]
+            upstream.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("latin-1"))
+            self.connection.settimeout(None)
+            upstream.settimeout(None)
+
+            def pump(there, back):
+                try:
+                    while data := there.recv(65536):
+                        back.sendall(data)
+                except OSError:
+                    pass
+                finally:
+                    for side in (there, back):                  # either side's end is the other's
+                        try:
+                            side.shutdown(socket.SHUT_RDWR)
+                        except OSError:
+                            pass
+            answers = threading.Thread(target=pump, args=(upstream, self.connection), daemon=True)
+            answers.start()
+            pump(self.connection, upstream)
+            answers.join()
+
+
 class Site:
     """What one of the two sites serves: files below its roots, and with `play` the player API."""
 
@@ -380,22 +425,24 @@ def listen(site: Site, port: int) -> ThreadingHTTPServer:
 
 
 def make_sites(port=8790, scene_port=8792, *, docs: Path, scenes: Path, play: tuple[str, int], fake=None, three: Path | None = None,
-               csp: str | None = None, rewrite=False, hostile=False, quiet=False, secret: str | None = None, assets: Path | None = None) -> tuple[ThreadingHTTPServer, ThreadingHTTPServer]:
+               csp: str | None = None, rewrite=False, hostile=False, quiet=False, secret: str | None = None, assets: Path | None = None, looks: dict[str, Path] | None = None) -> tuple[ThreadingHTTPServer, ThreadingHTTPServer]:
     """(the shell's server, the scenes' server), not started. `fake`: the fake play server behind the shell's, which then
     answers to that site's names only. `secret`: the path the scenes are below (another one each time, when not given)."""
     below = f"/{secret or secrets.token_urlsafe(12)}"
     roots = [(f"{below}/docs/", docs)] + ([(f"{below}/hostile/", SHELL / "dev" / "hostile")] if hostile else [])
-    there = listen(Site(roots, three=three, policy=lambda path: csp, rewrite=rewrite, quiet=quiet, shared=True, below=below,
+    there = listen(Site(roots, three=three, policy=lambda path: scene_csp(there.scenes_at + "/") if csp == SCENE_CSP else csp, rewrite=rewrite, quiet=quiet, shared=True, below=below,
                         files={f"{below}/scene-storage.js": SHELL / "kit" / "scene-storage.js"}), scene_port)
     origin = f"http://localhost:{there.server_address[1]}"
     shell_csp = SHELL_CSP.format(scenes=f"{origin}{below}/")
     files = {"/": WEB / "index.html", "/index.html": WEB / "index.html", "/styles.css": WEB / "styles.css",
              "/clients/web/styles.css": WEB / "styles.css", "/clients/shell/": SHELL / "index.html",
-             "/clients/shell/shell.css": SHELL / "shell.css", "/clients/shell/signed-in.html": SHELL / "signed-in.html",
+             "/clients/shell/shell.css": SHELL / "shell.css", "/clients/shell/window.css": SHELL / "window.css", "/clients/shell/signed-in.html": SHELL / "signed-in.html",
              "/clients/shell/fonts.css": (assets / "fonts.css" if assets and (assets / "fonts.css").is_file() else SHELL / "fonts.css").resolve(),
-             "/clients/shell/scenes.json": scenes.resolve()}
+             "/clients/shell/scenes.json": scenes.resolve(),
+             **{f"/clients/shell/looks/{name}/look.css": sheet.resolve() for name, sheet in (looks or {}).items()}}
     site = Site([("/src/", WEB / "src"), ("/clients/web/src/", WEB / "src"), ("/clients/bridge3d/src/", CLIENTS / "bridge3d" / "src"),
-                 ("/clients/shell/src/", SHELL / "src"), *((f"/clients/shell/{d}/", assets / d) for d in ("fonts", "covers", "licenses") if assets)], play=play, files=files, quiet=quiet,
+                 ("/clients/shell/src/", SHELL / "src"), *((f"/clients/shell/{d}/", assets / d) for d in ("fonts", "covers", "licenses") if assets),
+                 *((f"/clients/shell/looks/{name}/", sheet.resolve().parent) for name, sheet in (looks or {}).items())], play=play, files=files, quiet=quiet,
                 policy=lambda path: shell_csp if path in ("/clients/shell/", "/clients/shell/signed-in.html") else STRICT)
     site.written[scenes.resolve()] = lambda body: body.replace(b"{scenes}", (origin + below).encode())
     here = listen(site, port)
@@ -425,6 +472,7 @@ def main(argv=None) -> int:
     ap.add_argument("--direct", action="append", default=[], metavar="ID", help="fake: a zone everyone can come to, ahead of their own way")
     ap.add_argument("--return-path", action="append", default=[], metavar="PATH", help="fake: a page a sign-in may end on")
     ap.add_argument("--assets", type=Path, help="fonts, pictures of the doors and licenses for the shell (deploy_files.py assets)")
+    ap.add_argument("--look", action="append", default=[], metavar="NAME=SHEET.css", help="a look a scene of the list asks for (`appearance`; deploy_files.py shell --look)")
     ap.add_argument("--quiet", action="store_true")
     args = ap.parse_args(argv)
     if args.rewrite and not args.three:
@@ -448,7 +496,8 @@ def main(argv=None) -> int:
             ap.error("--play is 'fake' or a local http://127.0.0.1:PORT")
         play = (url.hostname, url.port)
     server, there = make_sites(args.port, args.scene_port, docs=args.docs, scenes=args.scenes, play=play, fake=fake, three=args.three,
-                               csp=POLICIES.get(args.csp, args.csp), rewrite=args.rewrite, hostile=args.hostile, quiet=args.quiet, assets=args.assets)
+                               csp=POLICIES.get(args.csp, args.csp), rewrite=args.rewrite, hostile=args.hostile, quiet=args.quiet, assets=args.assets,
+                               looks={name: Path(sheet) for name, _, sheet in (one.partition("=") for one in args.look)})
     threading.Thread(target=there.serve_forever, daemon=True).start()
     print(f"open http://127.0.0.1:{server.server_address[1]}/ (text client) and /clients/shell/?scene=ID; scenes: "
           f"{there.scenes_at}/; play: {args.play}; csp: {args.csp}", flush=True)

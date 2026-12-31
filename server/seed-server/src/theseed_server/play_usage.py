@@ -149,7 +149,7 @@ class Tally:
         return list(groups.values()), unfinished
 
 
-class _Counted:
+class Counted:
     """A model whose calls are counted by a tally; whatever else it says of itself it says as it is."""
 
     def __init__(self, inner, tally: Tally):
@@ -164,17 +164,17 @@ class _Counted:
         return getattr(self.inner, name)
 
 
-class _Text(_Counted):
+class _Text(Counted):
     def chat_json(self, messages, schema, name, temperature=None):
         return self.tally.call("text", name, self.inner, lambda: self.inner.chat_json(messages, schema, name, temperature))
 
 
-class _Decision(_Counted):
+class _Decision(Counted):
     def evaluate(self, state, questions):
         return self.tally.call("decision", "", self.inner, lambda: self.inner.evaluate(state, questions))
 
 
-class _Embedding(_Counted):
+class _Embedding(Counted):
     def embed(self, texts):
         return self.tally.call("embedding", "", self.inner, lambda: self.inner.embed(texts))
 

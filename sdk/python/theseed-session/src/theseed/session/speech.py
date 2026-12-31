@@ -144,7 +144,7 @@ def spoken(line: str, speaker: tuple[str, ...] = ()) -> tuple[str, bool]:
 
     A quotation closed after a word (`「鐘」是老規矩`) is a word the speaker quotes: the line goes on, and is given whole, its
     opening mark too. In doubt is a line with anything to be seen outside its quotations once one was closed at the end of
-    a sentence (`SENTENCE_ENDS`), another opened after it or not: `「走吧。」老船家說：「不行。」` is not all his. So is one
+    a sentence (`SENTENCE_ENDS`) or at a comma, another opened after it or not: `「走吧。」老船家說：「不行。」` is not all his. So is one
     that closes a quotation it never opened. It is then given whole as well, that quotation in its own marks and without
     the 」 that close nothing, for a turn that has no attempt left. One that runs into the reply's own JSON
     (`runs_into_json`) says nothing at all: whose words the rest is is not for this to guess, and what stands before it may
@@ -160,7 +160,7 @@ def spoken(line: str, speaker: tuple[str, ...] = ()) -> tuple[str, bool]:
         text = text[:_paired_end(text)]
     opening, kept, sure = "", [], True            # the mark the line began with, when it quotes a word there
     depth, ended = 1, None                        # the engine opens the line: where the quotation it is in was closed
-    last = ""
+    last = last_word = ""
     for ch in text:
         if ch == "「":
             depth, ended = depth + 1, None if depth == 0 else ended
@@ -169,7 +169,7 @@ def spoken(line: str, speaker: tuple[str, ...] = ()) -> tuple[str, bool]:
             continue
         elif ch == "」":
             depth -= 1
-            if depth == 0 and not opening and last not in SENTENCE_ENDS:
+            if depth == 0 and not opening and last not in SENTENCE_ENDS and last_word not in ("，", ","):
                 opening, depth = "「", 1          # a word, quoted: the line goes on
             elif depth == 0:
                 ended = len(kept)
@@ -177,6 +177,8 @@ def spoken(line: str, speaker: tuple[str, ...] = ()) -> tuple[str, bool]:
             sure = False                          # outside every quotation: a direction, another's name, a warning
         if ch not in "』）)\"'”’ ":
             last = ch
+        if not ch.isspace():
+            last_word = ch
         kept.append(ch)
     said = "".join(kept)
     if ended is None:

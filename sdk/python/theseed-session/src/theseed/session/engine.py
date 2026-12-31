@@ -16,39 +16,48 @@ never sees memory, and a memory failure never blocks a turn: the turn goes on wi
 
 from __future__ import annotations
 
+import copy
 import contextlib
 import functools
 import inspect
 import itertools
 import json
 import re
+import secrets
 import threading
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from typing import NamedTuple
 
 from theseed.core.errors import DuplicateKeyError, MalformedResponse, UnusableResponse, WrappedTooDeep
 from theseed.core.sections import SEC_NOTE, SEC_PLAN
-from theseed.core.text import _NameSet, _distinct_key, called_in, dump_json, fold_name, has_visible_text, json_nesting_exceeds, legacy_name_key, name_in, names_of
+from theseed.core.text import _NameSet, _distinct_key, called_in, dump_json, fold_name, has_visible_text, json_nesting_exceeds, legacy_name_key, name_in, names_of, tells_of
 from theseed.fs import LeaseEnded, SaveRoot
 from theseed.llm.client import (DECODE_ERRORS, TRANSPORT_ERRORS, bind_session, error_category, new_session_id,
                                 reply_fault)
-from theseed.llm.contracts import is_configured
+from theseed.llm.contracts import NoRoom, is_configured, needed, spared
 from theseed.llm.replies import _UnsafeReply, unwrap
-from theseed.memory import (LeasedMemory, MemoryRuleError, RecallBudget, RecallQuery, ReturnNotKept, SqliteStore, TierPolicy, belongs, cited, is_anothers,
+from theseed.memory import (LeasedMemory, MemoryRuleError, RecallBudget, RecallQuery, ReturnNotKept, SqliteStore, TierPolicy, TurnVectors, belongs, cited, is_anothers,
                             core_for_request, renumbered)
 from theseed.memory.leased import _bare
 from theseed.memory.events import MAX_NUMBER
+from theseed.world import combat
+from theseed.world.bag import made_up, settle as settle_trade, told as told_of_trade
 from theseed.world.state import LAST_REPLY_CHARS, OPENING_CHARS, World, canonical_speaker, opening_text, speakable
 
-from .gate import (BODY_CHARS, OWN_BEAT, OWN_INTENT, THERE, THERE_CHARS, THERE_MOST, Passage, body_passages, clean_choices, magic_violations, normalize_names, plan_schema, proposed_names,
-                   message_body, render_body, render_turn, shape_fault, shape_schema, too_similar, turn_schema, valid_plan,
+from . import fighting
+from . import donecheck
+from .flagcheck import condition_of, did_it, flag_state, turns_before
+from .gate import (BODY_CHARS, CHOICES_HEAD, FROM_MEMORY, MEMORY_BEAT, OWN_BEAT, OWN_INTENT, ROUND, THERE, THERE_CHARS, THERE_MOST, Passage, _nested, body_passages, clean_choices, is_undone_beat, magic_violations, mended_plan, normalize_names, plan_schema, proposed_names, without_rounds,
+                   message_body, render_body, render_turn, reply_body, scene_text, shape_ask, shape_fault, shape_schema, too_similar, turn_schema, undone_beat, valid_plan,
                    valid_turn)
 from .looking import look_scene, looks_at_nothing, only_looks
 from .memory import CORE_PROMPT_CHARS, core_in_prompt, _memory_block, recall_text, speaker_of, turn_events
-from .prompts import (MAGIC_RULES, MEMORY_RULE, PERSONA_RULE, PLANNER_PROMPT, SHARED_MEMORY_RULE, WRITER_FLAG_RULE,
-                      build_turn_message, flags_withheld, history_words, persona_prompt_block, player_words, quests_planned, quests_told, system_rules)
+from .prompts import (MAGIC_RULES, MEMORY_RULE, PERSONA_RULE, PLANNER_MEMORY_RULE, PLANNER_PROMPT, SHARED_MEMORY_RULE, WRITER_FLAG_RULE,
+                      build_turn_message, flags_withheld, history_words, persona_prompt_block, player_words, quest_open, quests_planned, quests_told, system_rules)
 from .prompts import OUTPUT_LANGUAGE
-from .quality import CHOICES_ASK, LINES_ASK, MIN_CHOICES, Context, body_problem, mend_line, usable_choices
+from .trading import MADE_UP_SAID, NO_ROOM_SAID, NOTHING_DEALT, UNNAMED_ASK, closing, for_planner, for_writer, is_about_dealing, possible, tells_of_a_trade, told_trades
+from .quality import CHOICES_ASK, LINES_ASK, MIN_CHOICES, Context, body_problem, mend_line, strays_put_right, usable_choices
 
 DISCARDED_TURN = "（引擎：本回合不符合世界規則，已作廢，世界狀態沒有改變。請換一個行動。）"
 #: how every note of a turn the gate voids begins (a flag, the cast, the plan)
@@ -70,6 +79,8 @@ REPLY_ASK = {"cut": "上一段輸出還沒寫完就到了長度上限。請照 s
 PLAN_REPLY_NOTES = {"cut": "（規劃還沒寫完就到了長度上限，要求重寫）", "empty": "（規劃沒有任何輸出，要求重寫）"}
 #: what the planner is told once a flag it proposed was refused: no flag's name, nor why
 NO_FLAG_ASK = "這回合不能成立任何旗標，set_flags 請給空陣列，並照玩家的行動重新規劃這回合發生的事。"
+#: ... and where there are trades: neither a flag nor a trade
+NO_TRADE_ASK = "這回合不能成立任何旗標與交易，set_flags 與 trade 請給空陣列，並照玩家的行動重新規劃這回合發生的事：沒有錢或東西換手。"
 SERVICE_UNAVAILABLE_TURN = "（引擎：模型服務暫時無法使用，本回合沒有進行，世界狀態沒有改變。）"
 WORLD_CLOSED_TURN = "（引擎：世界已關閉，本回合沒有進行，世界狀態沒有改變。）"
 
@@ -82,10 +93,19 @@ WORLD_CLOSED_TURN = "（引擎：世界已關閉，本回合沒有進行，世�
 #: object that is not as the schema asks (`gate.shape_fault`).
 REASON_FORMAT, REASON_PLAN_FORMAT = "format", "plan_format"
 REASON_FLAG, REASON_PLAN_FLAG = "flag", "plan_flag"
+REASON_TRADE, REASON_PLAN_TRADE = "trade", "plan_trade"
 REASON_CAST, REASON_PLAN_CAST = "cast", "plan_cast"
+#: why a flag the rules allowed was not established (`Session.check_flags`, `TurnResult.flag_doubt`): the player's line does not do it, or
+#: nobody could say
+REASON_PLAN_UNMET, REASON_PLAN_UNCHECKED = "plan_flag_unmet", "plan_flag_unchecked"
+FLAG_DOUBTS = {REASON_PLAN_UNMET: "玩家這一回合沒有做到", REASON_PLAN_UNCHECKED: "沒辦法確認玩家做到了"}
 REASON_MAGIC, REASON_REPEAT, REASON_LEFT_OUT = "magic", "repeat", "left_out"
 REASON_COMMIT, REASON_SERVICE, REASON_CLOSED = "commit", "service", "closed"
 REASON_BAD_OUTPUT = "bad_output_"
+#: a text that told as done what did not happen in its turn (`donecheck`)
+REASON_TOLD_DONE = "told_done"
+#: a line in a fight that is none of its moves (nothing was asked of any model), and a text that says what did not happen in its round
+REASON_NO_MOVE, REASON_FIGHT = "fight_move", "fight_told"
 #: the problems of `set_flags` that are of the reply's shape, no flag refused: they void the turn too, as `format`
 FLAGS_MISSING, FLAGS_MALFORMED = "set_flags（缺少必填欄位）", "set_flags（格式錯誤）"
 
@@ -173,12 +193,21 @@ def unseen_entities(choice: str, names: set[str], seen: str) -> list[str]:
     """The names in an offered action that nothing the player has been shown says: the turn's own text, the player's
     line, the zone's name and opening, and the turns kept in the history. An action that sends the player to a person
     the story has not named yet gives away who the zone holds (the writer is shown the whole cast, the player is not)."""
-    if not names:
-        return []
+    return _unseen_in_choices([choice], names, seen)[0]
+
+
+def _unseen_in_choices(choices: list[str], names: set[str], seen: str) -> list[list[str]]:
+    """Read the visible history once per draft and look up only names the choices mention."""
+    if not names or not choices:
+        return [[] for _ in choices]
     keys = {n: legacy_name_key(n) for n in names}
     people = _NameSet(keys.values())
-    offered, known = people.in_text(choice, calling=True), people.in_text(seen, calling=True)
-    return sorted(n for n, key in keys.items() if offered(key) and not known(key))
+    known = functools.cache(people.in_text(seen, calling=True))
+    unseen = []
+    for choice in choices:
+        offered = people.in_text(choice, calling=True)
+        unseen.append(sorted(n for n, key in keys.items() if offered(key) and not known(key)))
+    return unseen
 
 
 @dataclass(frozen=True)
@@ -190,8 +219,7 @@ class TurnResult:
     "refused" when the gatekeeper refused it (a flag, the cast, a duplicate key, a format or prose that never came right)
     and "service" when its last attempt could not reach the model (an HTTP error status, a timeout, a connection that
     could not be used: the transport errors); None for a committed turn. `choices` are the actions the committed turn
-    offers the player, as its text shows them (`offered_choices`: one that asserts magic where there is none is left out); () for a
-    discarded turn. `planner_added` is how many messages the committed turn added to the planner's history (2 when the
+    offers the player, as its text shows them (`offered_choices`: one that asserts magic where there is none is left out); also offered when a fight order needs clarification. `planner_added` is how many messages the committed turn added to the planner's history (2 when the
     planner's record of it was kept, else 0): a host that forgets that history by the time of each turn counts by it,
     never by the history's length, which stops growing once it holds what a save keeps. `memory_left_out` is, for a
     committed turn of a shared world that ended a day, what its `notes` say to the player for the host's own log: (NPC
@@ -206,9 +234,19 @@ class TurnResult:
     turn written again for its lines or its choices alone was committed as an attempt before had it, because nothing after
     it could be used: the last of `retries` is then what the last attempt failed on. `told_by_engine` says that no attempt
     could be used and the player had only looked, so the engine told the turn (`looking`): `retries` are then all of them.
+    `fight` is there for a turn of a fight alone (`told_by_engine` is of a look, never of one): `mark`, the name of this one fight, the same in each of its turns (what is given once for a fight goes by
+    it), `foe` (its id), `round` (0 for the turn it began in), `end` (`theseed.world.combat.ENDS`, or None while it goes on) and `told_by` ("model", or
+    "engine" where its text is the engine's own) and `asked` (how many answers of a model it took: a host that counts turns by what they cost counts none
+    without), and `now` (what a page may show of it after the turn: `fighting.shown`, None once it is over). A drink outside a fight has "unhurt" and no mark.
     `passages` are the pieces of the committed turn's `text`, in order (`gate.Passage`: the narration, then each line with
     its speaker's display name, by where it stands in `text`); they make up its first `body_chars` characters, and what
-    is after those is the offered actions. `speakers` are the ids of the NPCs who said one of its lines."""
+    is after those is the offered actions. `speakers` are the ids of the NPCs who said one of its lines. `mended_chars` is how
+    many simplified characters of the committed turn were written the Traditional way (`hanzi`): for the host's records. `unconfirmed`:
+    a flag was proposed that every rule allowed, and nobody could say whether the player had done it (`Session.check_flags`), so it was
+    not established: the player may be told that the step does not count yet. Never for one of a quest they are not to be told of.
+    `flag_doubt`: why a flag that every rule allowed was not established (a key of FLAG_DOUBTS), of a quest they are told of or not, or
+    None: for the host's records. `trade` is what changed hands in the committed turn, in the engine's words (`bag.told`:
+    `{"gave": …, "got": …}`), or None: it holds whatever the text says."""
 
     status: str
     text: str
@@ -228,6 +266,19 @@ class TurnResult:
     speakers: tuple[str, ...] = ()
     rewrite_failed: bool = False
     told_by_engine: bool = False
+    mended_chars: int = 0
+    unconfirmed: bool = False
+    flag_doubt: str | None = None
+    #: what the text of the turn may still tell as done though it did not happen, after it was written again (a kind of `donecheck`), and the
+    #: player is told so; None: nothing of the kind
+    told_done: str | None = None
+    fight: dict | None = None
+    trade: dict | None = None
+    #: a committed turn that was about dealing (`trading.is_about_dealing`) and in which nothing changed hands: the player is told so, for
+    #: the text may say otherwise
+    no_trade: bool = False
+    #: what was made up for the player since the turn before (`bag.caught_up`), in the engine's words ("" for nothing)
+    made_up: str = ""
 
     @property
     def committed(self) -> bool:
@@ -253,6 +304,16 @@ class Writing:
     choices: tuple[str, ...]
     told_by_engine: bool = False        # (`TurnResult.told_by_engine`)
     planner_added: int = 0              # the messages it adds to the planner's history
+    unconfirmed: bool = False           # (`TurnResult.unconfirmed`)
+    trade: dict | None = None           # (`TurnResult.trade`)
+    no_trade: bool = False              # (`TurnResult.no_trade`)
+    made_up: str = ""                   # (`TurnResult.made_up`)
+    fight: dict | None = None           # (`TurnResult.fight`)
+
+    @property
+    def passing(self) -> bool:
+        """Whether it is a round of a fight that the engine told: what the histories hold of it goes with the next turn."""
+        return self.fight is not None and self.fight["told_by"] == "engine" and self.fight["end"] is None and self.fight["round"] > 0
 
 
 class _Turn:
@@ -262,6 +323,8 @@ class _Turn:
 
     def __init__(self, session: "Session"):
         self.session, self.timeline = session, session._timeline
+        self.started_at = session.turn
+        self.round_world: World | None = None
         #: the hold it was begun with, or None; and whether that was closed then already
         self.lease = session.lease
         self.open = session.lease is not None and session.lease.refusal() is None
@@ -319,12 +382,41 @@ class _Guarded:
         return ask
 
 
+class _Bout(NamedTuple):
+    """A turn of a fight as the rules worked it out (`Session._worked_out`): with whom, the fight before it, the round (None: it begins), how it ended (None: it
+    goes on), the flags it sets, the engine's lines, its own telling and the sentences used by then, where the fight takes a turn (`fighting.turning`), the
+    name of the fight, what the player did in a word, and what is seen of the foe now (None: they are off balance, or it is over)."""
+
+    foe: object
+    fight: dict
+    done: object
+    end: str | None
+    flags: list[str]
+    lines: str
+    told: str
+    used: list[str]
+    beats: list[str]
+    mark: str
+    intent: str
+    coming: str | None
+
+    def told_after(self, *, written: bool) -> dict | None:
+        """The fight after the turn, as it is kept."""
+        return self.fight if self.done is None else fighting.told_after(self.done, self.foe, beats=self.beats, written=written,
+                                                                         used=self.fight["told"]["used"] if written else self.used)
+
+
 @dataclass(frozen=True)
 class _Refused:
     """A plan that never came right: the turn's `cause` and `reason`."""
 
     cause: str
     reason: str
+
+
+#: what a session holds that a turn, or a wait, changes, beside its world (`Session.kept`)
+_OF_A_TURN = ("turn", "memory_turn_base", "elapsed_minutes", "went_on", "_day", "history", "withheld", "planner_history", "withheld_plans",
+              "withheld_last", "_memory_in_history", "planner_recent", "last_outcome", "last_plan", "opening_due", "told_lately")
 
 
 class Session:
@@ -343,6 +435,18 @@ class Session:
     `session_id` is a random id made for this session alone: a model whose extra headers hold `{session}` sends it in
     every request of this session (`theseed.llm.bind_session`; the session uses that model's copy for it).
     """
+
+    @property
+    def world(self) -> World:
+        """Only the turn awaiting its writer sees the uncommitted round."""
+        turn = getattr(self._begun, "turn", None)
+        if turn is not None and turn.session is self and turn.round_world is not None and turn.timeline == self._timeline:
+            return turn.round_world
+        return self._world
+
+    @world.setter
+    def world(self, world: World) -> None:
+        self._world = world
 
     def __init__(self, world: World, models, *, memory=None, plan: bool = True, attempts: int = 2,
                  history_turns: int = 6, minutes_per_turn: int = 5, audience: str | None = None,
@@ -377,6 +481,7 @@ class Session:
         #: the turn's memories, and before them the consolidations of a day that ended (`_end_of_day`), computed when
         #: the turn starts; False writes both as a single-player session always did.
         self.defer_memory = defer_memory
+        self._after_save: list[str] | None = None
         self._pending_memory: tuple | None = None
         self._consolidations: list[tuple] = []    # (npc, the prepared consolidation or None, its arguments)
         self.memory_reports: list = []            # every consolidation report, in order
@@ -386,6 +491,10 @@ class Session:
         self._saved_minute: int | None = None     # the world minute of the last save that succeeded (or was resumed)
         self.llm, self.plan = llm, plan
         self.minutes_per_turn, self.history_turns = minutes_per_turn, max(0, history_turns)
+        world.turn_minutes = minutes_per_turn
+        #: whether a turn a model wrote was committed since the session was made or set (`SaveGame`: what was to be told in another zone)
+        self.went_on = False
+        self._ring: int | None = None             # the ring of the time the turn that is played is told of (`World.ring`)
         self.memory_pace = memory_pace
         self.attempts = max(1, attempts)
         # The writer's history holds the player's actions and the prose it wrote. In a zone that has personas that prose
@@ -424,10 +533,39 @@ class Session:
         self.last_plan: dict | None = None
         #: the player's character as the writer is told it (`{"名字": …, "外觀": …}`), or None: a host that knows it sets it
         self.character: dict | None = None
+        #: where the people of the zone stand, and what they do, in a picture the host shows the player (a 3D scene): the name
+        #: -> one line of the host's own, never anything a player or a scene wrote. Background for both requests (`staging`)
+        self.staged: dict[str, str] = {}
+        #: what the recalls of this turn may spend, given by a host that may play it a second time: both times together. None: every
+        #: turn has a budget of its own
+        self.recall_budget: RecallBudget | None = None
         #: whom of the zone's NPCs this player has met, id -> the name they were met by, where the host keeps that (a shared
         #: world); None: whom the history has (`_there`)
         self.met: dict[str, str] | None = None
         self._line = ""                           # the player's line of the turn that is played
+        #: whether a flag the planner proposes, and every rule allows, is asked of once more before it is established (`flagcheck`),
+        #: of the Decision model of `models`: a host's choice. Without an answer no flag is established, and of none that is not, whoever
+        #: refused it, the turn is told as if it were (`_stead`)
+        self.check_flags = False
+        #: the flags this very line was already found not to do, where a host plays one turn more than once (`SharedWorld.act`): none of
+        #: them is asked of again, for an answer that may fall otherwise. None: a turn is played once
+        self.undone: set[str] | None = None
+        self._doubted: tuple[str, str] | None = None       # (of the turn that is played: the flag not established, and why)
+        self._stead: str | None = None                     # (... and the beat that is told in place of the plan's, where that had it done)
+        self._denied: str | None = None                    # (... and the flag that was proposed and is not established, whoever refused it)
+        self._told_done: str | None = None                 # (`TurnResult.told_done`)
+        #: where the seed of a fight comes from: it is kept with the fight from the commit it begins in, and no die is thrown before that
+        self.fight_seed = lambda: secrets.randbits(63)
+        #: which turns of a fight a writer is asked to tell: the first, the last and where it takes a turn ("turns": three to five of a fight), the first and
+        #: the last ("ends"), or none ("none"); the engine tells the others
+        self.fight_written = "turns"
+        #: the engine's sentences that this player's fights used, the oldest first (`fight_prose`): the next does without them while there are others. It is
+        #: in no save: a host that has a session for each turn keeps it (`SharedWorld`), and who starts anew may read one twice
+        self.told_lately: list[str] = []
+        #: asked right before a writer is, by a host that lets only so many be asked; None: always
+        self.may_ask = None
+        #: whether this session plays turns of a fight alone, past whoever waits for a model (`SharedWorld.act`'s `aside`)
+        self.aside = False
 
     @property
     def memory(self):
@@ -578,6 +716,17 @@ class Session:
         """The writer's history without what is `withheld`: all of it that reaches a request."""
         return [m for i, m in enumerate(self.history) if i not in self.withheld] if self.withheld else self.history
 
+    def staging(self) -> list[dict]:
+        """`staged` as the requests say it: of those alone who may appear now (the roster), for that somebody else is there is
+        nothing to be told of; nor is a line that speaks of somebody else who may not, not yet or no more."""
+        if not self.staged:
+            return []
+        here = speakable(self.world)
+        present = {name for n in here for name in names_of(n)}
+        gone = {name for n in self.world.npcs if n not in here for name in names_of(n)} - present
+        others = _NameSet(gone | self.world.absent_names(), among=present)
+        return [{"名字": n.name, "此刻": self.staged[n.name]} for n in here if n.name in self.staged and not tells_of(others, self.staged[n.name])]
+
     def departed(self, player_input: str = "") -> list[dict]:
         """The NPCs of the zone who have left for good (`Npc.until_flags`) and whom this player has met, each as the request
         says it: the name, and what is said of them now (`Npc.afterwards`) where the author wrote it. Those who had a line in
@@ -643,6 +792,8 @@ class Session:
             told = {key: _without_names(kept[key], out.values(), exact) for key in ("player_intent", "beat") if isinstance(kept.get(key), str)}
             if "on_stage" in kept and stage != kept["on_stage"]:
                 told["on_stage"] = stage
+            if FROM_MEMORY in kept and (there := people(kept[FROM_MEMORY])[0]) != kept[FROM_MEMORY]:
+                told[FROM_MEMORY] = there
             return text if all(kept[key] == value for key, value in told.items()) else dump_json({**kept, **told})
         if outcome is not None:
             there, out = people(outcome.get("實際在場"))
@@ -650,20 +801,37 @@ class Session:
         return [{**m, "content": plan(m["content"])} if m["role"] == "assistant" else m for m in history], outcome
 
     def _sent(self, history: list[dict]) -> list[dict]:
-        """The part of a history that goes with a request: its last `history_turns` turns."""
+        """The part of a history that goes with a request: its last `history_turns` turns. A round of a fight that the engine told is none of them: what a
+        writer needs of those it is told with the round (`fighting.round_board`)."""
+        history = without_rounds(history)
         return history[-2 * self.history_turns:] if self.history_turns else []
 
+    def told_trades(self, player_input: str) -> list:
+        """The trades the models of a turn on this line are told of (`trading.told_trades`): the same ones for every request of the turn."""
+        if not self.world.trades:
+            return []
+        apart = self.plan and bool(self.world.personas or self.remembers())       # (then the writer's text orders nothing of the planner's)
+        return told_trades(self.world, player_input, self._planned_last() if apart else reply_body(self.world.last_reply, self.told_history()))
+
+    def _trade_ids(self, player_input: str) -> list[str] | None:
+        """The ids a model may say the turn made, or None where it is told of no trade and there is no such field."""
+        trades = self.told_trades(player_input)
+        return possible(self.world, trades) if trades else None
+
     def messages_for(self, player_input: str, persona_block: str = "", memory_block: str = "",
-                     quests: tuple | None = None) -> list[dict]:
+                     quests: tuple | None = None, ledger: list[str] | None = None) -> list[dict]:
+        """(`ledger`: what is told of money and things; None: what a writer is told that says itself which trade the turn made)"""
+        if ledger is None:
+            ledger = for_planner(self.world, player_input, self.told_trades(player_input), writes=True)
         hist = [_as_sent(m) for m in self._sent(self.told_history())]
         return ([{"role": "system", "content": self.system_prompt()}] + hist
                 + [{"role": "user", "content": build_turn_message(self.world, player_input, self._opens(), persona_block,
                                                                    memory_block=memory_block, character=self.character, quests=quests,
-                                                                   departed=self.departed(player_input),
-                                                                   before=_turns(self._sent(self.told_history())))}])
+                                                                   departed=self.departed(player_input), staged=self.staging(),
+                                                                   before=_turns(self._sent(self.told_history())), ledger=ledger)}])
 
     def writer_messages(self, player_input: str, cast_names: list[str], memory_block: str = "",
-                        flags: tuple[str, ...] = ()) -> list[dict]:
+                        flags: tuple[str, ...] = (), trade: str | None = None) -> list[dict]:
         """The plan-mode writer's messages. Persona bodies are characterization data for the cast members
         that have one; the block sits before 【玩家行動】 (the player's line and the validated plan stay
         last), and no guard reads this text. In a zone that has personas every such request carries the rule that keeps
@@ -672,9 +840,15 @@ class Session:
         `messages_for` instead. `memory_block` is what the NPCs on stage recall (`_recall`); a session that keeps memory
         adds its rule to every writer request, block or not, for the same reason as the persona rule. Of the quests the
         writer is told those the player may know of now (`quests_told`), and of the ones it is not, what the `flags` this
-        turn establishes need: what the writer reads it may say."""
+        turn establishes need: what the writer reads it may say. `trade` is the id of the one the plan has: what it does is worked out
+        here, so the writer reads what changes hands and what is left (`trading.for_writer`)."""
+        cast = {npc.id for name in cast_names if (npc := canonical_speaker(self.world, name)) is not None}
+        # (a round of a fight is no dealing: what it brings is on the board of the round)
+        ledger = [] if self.world.told_round is not None else \
+            for_writer(self.world, player_input, self.told_trades(player_input), cast, settle_trade(self.world, trade, flags, cast)[0])
         msgs = self.messages_for(player_input, persona_block=persona_prompt_block(self.world, cast_names),
-                                 memory_block=memory_block, quests=quests_told(self.world, flags))
+                                 memory_block=memory_block, quests=quests_told(self.world, flags),
+                                 ledger=ledger)
         if self.world.personas:
             msgs[0] = {"role": "system", "content": msgs[0]["content"] + "\n" + PERSONA_RULE}
         if self.remembers() or self._memory_in_history or (self.planner_history and not self.world.personas):
@@ -690,16 +864,17 @@ class Session:
         that keeps memory builds it the same way in any zone: the writer's history can echo memory, which the planner
         never sees. One thing is judged by that history: which places the player's line speaks of that it never told of
         (`unwritten_places`), so that both requests say the same; what is said is the player's words alone."""
-        head = [{"role": "system", "content": PLANNER_PROMPT + "\n世界規則：" + self.magic_rule()}]
+        head = [{"role": "system", "content": PLANNER_PROMPT + (PLANNER_MEMORY_RULE if self.remembers() else "") + "\n世界規則：" + self.magic_rule()}]
         quests = quests_planned(self.world)[0]
+        ledger = for_planner(self.world, player_input, self.told_trades(player_input))
         if not self.world.personas and not self.remembers() and not self.planner_history:
-            return head + self.messages_for(player_input, quests=quests)[1:]
+            return head + self.messages_for(player_input, quests=quests, ledger=ledger)[1:]
         history, last = self._planner_sent()
         hist = [_as_sent(m) for m in history]
         outcome = dump_json(last) if last else ""
         user = build_turn_message(self.world, player_input, self._opens(), recent=self._planned_last(), outcome=outcome, quests=quests,
-                                  departed=self.departed(player_input),
-                                  before=_turns(self._sent(self.told_history())))
+                                  departed=self.departed(player_input), staged=self.staging(),
+                                  before=_turns(self._sent(self.told_history())), ledger=ledger)
         return head + hist + [{"role": "user", "content": user}]
 
     def _planned_last(self) -> str:
@@ -729,10 +904,73 @@ class Session:
         """The plan as anybody but its planner may read it: the writer, a later turn, the memory. Who is on stage, how the story
         moves and which flag is established are of the engine's own lists. The rest is the planner's own words, and it may have
         been told what no player may know yet (`quests_planned`): then, unless this very turn establishes it, engine words
-        stand for them. So nothing hidden is in a plan, whatever the planner was asked or wrote."""
+        stand for them. So nothing hidden is in a plan, whatever the planner was asked or wrote.
+
+        Nor are its words told of a turn somebody on stage is to remember in (FROM_MEMORY): it knows of no memory, and what it
+        makes of one, "you never told me", say, the writer would write though the memory in its own request says otherwise.
+
+        Nor of one whose flag was not established after all, refused by the rules or by a second look (`_stead`): it planned the thing
+        done. What is told is that it is not yet, and which it is as far as the player may be told: a player who reads the turn is to
+        see that something is missing."""
+        undone = self._stead if is_undone_beat(self._stead) else ""
+        if undone:
+            plan = {**plan, "progress": "日常互動"}
+        if plan.get(FROM_MEMORY):
+            return {**plan, "player_intent": OWN_INTENT, "beat": MEMORY_BEAT + undone}
+        if self._stead is not None:
+            return {**plan, "player_intent": OWN_INTENT, "beat": self._stead}
         if quests_planned(self.world)[1] <= set(plan.get("set_flags") or ()):
             return plan
         return {**plan, "player_intent": OWN_INTENT, "beat": OWN_BEAT}
+
+    def _refused_stead(self, proposed, stage: set[str]) -> str:
+        """The beat in place of that of a plan the rules allow no flag of: that what the player is after is not done, and not which it
+        is, for the writer is told of no flag that may not be set. Of one that is established already that would be wrong: then only
+        that the turn is what the player does."""
+        why = self.world.check_flags_detail(proposed, stage)[1] if isinstance(proposed, list) else []
+        return OWN_BEAT if why and all(reason == "established" for _, reason in why) else undone_beat()
+
+    def _refused_flag(self, proposed, stage: set[str]) -> str | None:
+        """The flag of this zone that the rules did not let a plan set, of those not set already; None for none."""
+        why = self.world.check_flags_detail(proposed, stage)[1] if isinstance(proposed, list) and all(isinstance(f, str) for f in proposed) else []
+        return next((flag for flag, reason in why if reason != "established" and flag in self.world.allowed_flags), None)
+
+    def _did_not_happen(self, player_input: str, plan: dict | None, narration: str) -> donecheck.Undone | None:
+        """What this turn did not do and its text may tell as done: the step whose flag was proposed and is not established; the foe the line
+        speaks of, whom nobody fought; the trade the line is about, which was not made. None for any other turn, of which nothing is asked; and
+        for one whose step nobody could look at, which the player is told as it is (`_unconfirmed`), and there may be nobody to ask."""
+        if not self.check_flags or plan is None or plan.get("set_flags") or self.world.only_looked \
+                or self._doubted is not None and self._doubted[1] == REASON_PLAN_UNCHECKED:
+            return None
+        if self._denied is not None and (condition := condition_of(self.world, self._denied)):
+            said, title = self._step(self._denied)
+            return donecheck.Undone(donecheck.FLAG, {**condition, "玩家這一回合寫的": player_input},
+                                    f"「{said}」" if said else f"《{title}》要他做的那一步" if title else "玩家想做成的那件事")
+        foe = fighting.named_here(self.world, player_input)
+        if foe is not None and fighting.tells_of_blows(narration):
+            return donecheck.Undone(donecheck.FOE, {"對手": foe, "玩家這一回合寫的": player_input}, foe)
+        if self.world.trades and not plan.get("trade") and is_about_dealing(self.world, player_input, "") and is_about_dealing(self.world, "", narration):
+            return donecheck.Undone(donecheck.TRADE, {"玩家這一回合寫的": player_input})
+        return None
+
+    def _tells_it_done(self, undone: donecheck.Undone, body: str) -> bool | None:
+        """`donecheck.tells_it`, of the Decision model of this turn. It is no call the turn cannot do without: where there is no room for it now
+        nobody knows, and the player is told so."""
+        turn, decision = getattr(self._begun, "turn", None), getattr(self.models, "decision", None)
+        return None if decision is None else donecheck.tells_it(decision if turn is None else turn.guard(decision), undone, body)
+
+    def _step(self, flag: str) -> tuple[str, str]:
+        """(the trigger of a flag, the title of its quest), as far as every request of the turn has them; "" for none. So of a flag that may not be
+        set now, which the rules refused, no trigger: what it waits for is nobody's to know yet."""
+        if flag in flags_withheld(self.world):
+            return "", ""
+        return (self.world.trigger_of(flag) if flag in self.world.settable_flags() else ""), next((quest.title for quest in self.world.zone.quests if flag in quest.flags and quest_open(self.world, quest)), "") or ""
+
+    def _undone_stead(self, flag: str) -> str:
+        """The beat in place of that of a plan whose flag a second look did not establish, with what the flag is about, as a writer may be
+        told: its trigger, or the quest it is of; no word of one that is withheld."""
+        said, title = self._step(flag)
+        return undone_beat(f"「{said}」" if said else f"《{title}》要他做的那一步") if said or title else undone_beat()
 
     def _ids(self, names) -> tuple[set[str], bool]:
         """(canonical ids that may appear now, whether any string entry named someone who may not).
@@ -782,17 +1020,46 @@ class Session:
             return ["set_flags（每回合最多一個）"]
         return self._refused(self.world.check_flags(proposals, cast=cast)[1])
 
+    def _flag_doubt(self, flag: str, request: list[dict]) -> str | None:
+        """Why a flag the rules allow is not to be established all the same (a key of FLAG_DOUBTS), or None: asked of the Decision model
+        where the host wants it (`check_flags`), which is told what brings it about, the player's line and the turns before it, the last two
+        from what the planner itself was told (`request`). One whose author wrote too little to judge it by goes by the rules alone
+        (`flagcheck.unjudged`): refused here it could never be established. One this line was already found not to do is not asked of
+        again (`undone`); one nobody could say of is."""
+        if not self.check_flags or not condition_of(self.world, flag):
+            return None
+        if self.undone is not None and flag in self.undone:
+            return REASON_PLAN_UNMET
+        turn = getattr(self._begun, "turn", None)
+        decision = needed(getattr(self.models, "decision", None))
+        if decision is None:
+            return REASON_PLAN_UNCHECKED
+        met = did_it(decision if turn is None else turn.guard(decision), flag_state(self.world, flag, self._line, turns_before(request)))
+        if met is False and self.undone is not None:
+            self.undone.add(flag)
+        return None if met else REASON_PLAN_UNCHECKED if met is None else REASON_PLAN_UNMET
+
+    def _trade_problem(self, obj, offered: list[str] | None, flags, cast: set[str]) -> list[str]:
+        """Why the trade a reply says the turn made cannot be, in whatever container it says it; [] when it can, or it says none."""
+        named = _nested(obj.get("trade"), str) if isinstance(obj, dict) and offered is not None else []
+        if not named:
+            return []
+        if len(named) > 1:
+            return ["trade（每回合最多一筆）"]
+        why = "不在這一回合可以成立的交易裡" if named[0] not in offered else settle_trade(self.world, named[0], flags, cast)[1]
+        return [f"trade（{why}）"] if why else []
+
     def _refused(self, refused: list[str]) -> list[str]:
-        """`refused` (`World.check_flags`) as a note may say it, which a player may read: why, and which flag only when it is one the
-        zone declares and nothing about it is still to be found out. A name nobody declared is whatever the model wrote."""
+        """Player notes must not distinguish a withheld or foreign flag from one nobody declared."""
         held, said = flags_withheld(self.world), []
         for line in refused:
             flag, _, why = line.removesuffix("）").rpartition("（")
             of_a_flag = why in World.REASON_TEXT.values()
-            said.append(why if of_a_flag and (flag in held or flag not in self.world.allowed_flags) else line)
+            hidden = flag in held or flag not in self.world.allowed_flags
+            said.append(World.REASON_TEXT["undeclared"] if of_a_flag and hidden else line)
         return said
 
-    def _plan(self, pmsgs: list[dict], notes: list[str], retries: list[str] | None = None) \
+    def _plan(self, pmsgs: list[dict], notes: list[str], retries: list[str] | None = None, trades: list[str] | None = None) \
             -> "tuple[dict, set[str]] | _Refused":
         """Plan and gatekeep BEFORE the writer sees anything. `pmsgs` is the planner's request. Format and transport
         problems are retried, and so is a plan that puts on stage a person who may not appear: whoever it was, it is asked for
@@ -802,15 +1069,23 @@ class Session:
         is no flag) is the planner's mistake, not the player's: from then on this turn establishes no flag at all,
         whatever is proposed, so a refused proposal never gets a second try. The plan is made again while attempts are
         left, told only that no flag can be established, and at the last attempt, or when what is made then cannot be
-        used, whatever is wrong with it, the plan goes on without its flag.
+        used, whatever is wrong with it, the plan goes on without its flag. A trade that cannot be made (`trades` are the ids of those that
+        can) is refused the same way, and takes the flag along: one proposal, one try. So it does at once where a second one could not be had at once
+        (`spared`): nobody waits for what there is something else for. Where the host has flags looked at (`check_flags`) it goes on
+        without its words too (`_refused_stead`), for they have the thing done, and so does one made again that proposes a flag all the same. One the rules allow and a second look does not (`_flag_doubt`,
+        taken only at a sound plan that proposes a flag: any other turn makes no call more) is no reason to plan again: the plan goes on
+        at once without its flag, without a trade and without its words (`_told_plan`), so that a turn never waits, for a plan, on what its narration needs.
         (plan, validated stage), or the cause and the reason of the discard (`TurnResult.cause`, "service" when the last
         attempt could not reach the model, else "refused"; `TurnResult.reason`). `retries` is given the code of every
         attempt that was made again (`TurnResult.retries`)."""
         again = [] if retries is None else retries
         failed = _Refused("refused", REASON_PLAN_FORMAT)
         flagless, spare = False, None           # a flag was refused; the last sound plan whose flag it was, without it
-        schema, shape = plan_schema(self.world), shape_schema(plan_schema(self.world))
+        schema = plan_schema(self.world, self.remembers(), trades)
+        shape = shape_schema(plan_schema(self.world, trades=trades))
+        nothing, ask = {"set_flags": [], **({} if trades is None else {"trade": []})}, NO_FLAG_ASK if trades is None else NO_TRADE_ASK
         names = {n.id: n.name for n in self.world.npcs}
+        request = pmsgs
         for attempt in range(self.attempts):
             if attempt:
                 again.append(failed.reason if failed.reason.startswith("plan_") else "plan_" + failed.reason)
@@ -818,7 +1093,8 @@ class Session:
             malformed, fault = False, ""
             self._still_ours()                    # right before the request, and after all of it was read
             try:
-                plan = normalize_names(self.world, unwrap(self.llm.chat_json(pmsgs, schema, "turn_plan", temperature=0.3)),
+                llm = self.llm if spare is None else spared(self.llm)
+                plan = normalize_names(self.world, unwrap(llm.chat_json(pmsgs, schema, "turn_plan", temperature=0.3)),
                                        ("on_stage",))
             except DuplicateKeyError:
                 notes.append("（規劃輸出損壞：JSON 物件含重複的鍵）")
@@ -834,43 +1110,80 @@ class Session:
                 fault = reply_fault(e, "wrapped")
             except DECODE_ERRORS as e:
                 plan, fault = None, reply_fault(e)
+            except NoRoom:
+                if spare is not None:
+                    again.pop()                   # (it was not made again)
+                    return spare
+                failed = _Refused("service", REASON_SERVICE)
+                continue
             except TRANSPORT_ERRORS as e:
                 notes.append(f"（模型服務錯誤：{error_category(e)}）")
                 failed = _Refused("service", REASON_SERVICE)
                 continue
             if isinstance(plan, dict):
+                proposals = plan.get("set_flags")
                 stage, dropped = self._ids(proposed_names(plan, ("on_stage",)))   # whatever container holds them
+                asked = self._ids(proposed_names(plan, (FROM_MEMORY,)))[0] & stage if FROM_MEMORY in schema["properties"] else set()
+                if FROM_MEMORY in schema["properties"]:      # (never what a plan is refused for: whoever is not on stage is not asked)
+                    plan = {key: value for key, value in plan.items() if key != FROM_MEMORY}
+                named = _nested(plan.get("trade"), str) if trades is not None else []
+                plan = mended_plan(plan, player_words(self._line), shape)
                 if flagless:
-                    plan = {**plan, "set_flags": []}
+                    plan = {**plan, **nothing}
                 flagged = self._flag_problem(plan, stage, None)
                 unread = bool(flagged) and flagged[0] in (FLAGS_MISSING, FLAGS_MALFORMED)
+                if not flagged and plan["set_flags"]:
+                    plan = {**plan, "set_flags": self.world.check_flags(plan["set_flags"], cast=stage)[0]}
+                dealing = [] if flagged else self._trade_problem(plan, trades, plan["set_flags"], stage)
+                flagged += dealing
                 if dropped or unread:
                     again_ = dropped and not unread and spare is None and attempt + 1 < self.attempts
                     notes.append(GATE_REFUSED + "規劃（" + "、".join(flagged + (["安排了不得登場的人物"] if dropped else []))
                                  + ("），要求重做" if again_ else "），本回合作廢" if spare is None else "），採用前一份規劃"))
                     failed = _Refused("refused", REASON_PLAN_FORMAT if unread else REASON_PLAN_CAST if dropped
-                                      else REASON_PLAN_FLAG)
+                                      else REASON_PLAN_TRADE if dealing else REASON_PLAN_FLAG)
                     if not again_:
                         return spare if spare is not None else failed
                     flagless = flagless or bool(flagged)              # a refused flag gets no second try here either
                     pmsgs = pmsgs + [{"role": "user", "content": SEC_NOTE + PLAN_CAST_ASK
-                                      + (DEPARTED_ASK if self.departed(self._line) else "") + (NO_FLAG_ASK if flagless else "")}]
+                                      + (DEPARTED_ASK if self.departed(self._line) else "") + (ask if flagless else "")}]
                     continue
                 if flagged:
-                    flagless, plan = True, {**plan, "set_flags": []}
-                    notes.append("（規劃提出的旗標不能成立（" + "、".join(flagged) + "），本回合不成立任何旗標）")
+                    self._denied = self._denied or self._refused_flag(proposals, stage)
+                    flagless, plan = True, {**plan, **nothing}
+                    notes.append("（規劃提出的交易不能成立（" + "、".join(dealing) + "），本回合沒有東西換手）" if dealing else
+                                 "（規劃提出的旗標不能成立（" + "、".join(flagged) + "），本回合不成立任何旗標）")
                 if not malformed and valid_plan(plan, shape):
-                    sound = {**plan, "on_stage": [names[i] for i in sorted(stage)]}, stage
+                    sound = {**plan, "on_stage": [names[i] for i in sorted(stage)],
+                             **({FROM_MEMORY: [names[i] for i in sorted(asked)]} if self.remembers() else {})}, stage
+                    proposed = plan["set_flags"]
+                    doubt = self._flag_doubt(proposed[0], request) if proposed else None
+                    if doubt is not None:
+                        self._denied = proposed[0]
+                        self._doubted, self._stead = (proposed[0], doubt), self._undone_stead(proposed[0])
+                        notes.append(f"（規劃提出的旗標不能成立（{FLAG_DOUBTS[doubt]}），本回合不成立任何旗標）")
+                        return {**sound[0], **nothing}, stage     # (nor does what was dealt with it: it is told as not done)
+                    # (a plan made again that proposes one all the same has it done, too, whatever became of the flag; and so has one its trade)
+                    undone = self.check_flags and (flagged or flagless and (proposals or named))
+                    self._stead = self._refused_stead(proposals, stage) if undone else None
+                    if trades is not None and self._stead is None and not plan["trade"] and not plan["set_flags"] \
+                            and (flagless and named or tells_of_a_trade(self.world, self.told_trades(self._line), plan["beat"])):
+                        sound = {**sound[0], "player_intent": OWN_INTENT, "beat": OWN_BEAT}, stage     # (what the writer would tell of did not happen)
+                        if not flagged and not flagless and spare is None and attempt + 1 < self.attempts:
+                            notes.append("（規劃寫了成交卻沒有填交易，要求重做）")
+                            spare, failed = sound, _Refused("refused", REASON_PLAN_TRADE)
+                            pmsgs = pmsgs + [{"role": "user", "content": SEC_NOTE + UNNAMED_ASK}]
+                            continue
                     if not flagged:
                         return sound
-                    spare, failed = sound, _Refused("refused", REASON_PLAN_FLAG)
-                    pmsgs = pmsgs + [{"role": "user", "content": SEC_NOTE + NO_FLAG_ASK}]
+                    spare, failed = sound, _Refused("refused", REASON_PLAN_TRADE if dealing else REASON_PLAN_FLAG)
+                    pmsgs = pmsgs + [{"role": "user", "content": SEC_NOTE + ask}]
                     continue
             fault = fault or (shape_fault(plan, shape) if isinstance(plan, dict) else "json")
             failed = _Refused("refused", f"{REASON_PLAN_FORMAT}_{fault}")
             notes.append(PLAN_REPLY_NOTES.get(fault, "（規劃格式不符 schema，要求重寫）"))
-            pmsgs = pmsgs + [{"role": "user", "content": SEC_NOTE + "規劃格式不正確，請照 schema 重新輸出。"
-                              + (NO_FLAG_ASK if flagless else "")}]
+            pmsgs = pmsgs + [{"role": "user", "content": SEC_NOTE + "規劃格式不正確，請照 schema 重新輸出。" + (shape_ask(plan, fault, shape) if isinstance(plan, dict) else "")
+                              + (ask if flagless else "")}]
         return spare if spare is not None else failed
 
     def _scene(self, obj: dict) -> tuple[dict, set[str], bool]:
@@ -885,6 +1198,19 @@ class Session:
             if has_visible_text(line):
                 lines.append({"speaker": d["speaker"], "line": line})
         return {**obj, "dialogue": lines}, present, sound
+
+    @staticmethod
+    def _put_right(scene: dict, context: Context, asked: list[dict]) -> tuple[dict, int]:
+        """The scene with its stray simplified characters written the Traditional way (`strays_put_right`), and how many. The one
+        object goes in if there are none."""
+        lines, choices = scene["dialogue"], scene["choices"]
+        texts = [scene["narration"], *(d["line"] for d in lines), *choices]
+        told = "\n".join(m["content"] for m in asked if m["role"] != "assistant" and isinstance(m["content"], str))
+        right, count = strays_put_right(texts, context, told)
+        if not count:
+            return scene, 0
+        return {**scene, "narration": right[0], "choices": right[1 + len(lines):],
+                "dialogue": [{**d, "line": line} for d, line in zip(lines, right[1:])]}, count
 
     def _discard(self, notes: list[str], reason: str, cause: str = "refused", retries=()) -> "TurnResult":
         return TurnResult("discarded", "", (), tuple(notes), self.world.snapshot(), cause, reason=reason,
@@ -941,13 +1267,15 @@ class Session:
             return "", {}
         # a consolidation this turn owes and has not written yet: the turn reads the memory as it leaves it
         owed = {npc.id: {"prepared": prepared} for npc, prepared, _ in self._consolidations if prepared is not None}
-        budget = RecallBudget() if lanes else None
+        budget = (self.recall_budget or RecallBudget()) if lanes else None
         try:
             queries = {npc.id: self._recall_query(text, lanes, npc.id, budget) for npc in wanted}
         except Exception as failure:              # memory is an aid: the turn goes on without it
             if notes is not None:
                 notes.append(f"（記憶：本回合不帶記憶（{error_category(failure)}））")
             return "", {}
+        if lanes:
+            queries = self._asked_together(memory, queries, owed, budget)
         blocks, recalled = [], {}
         for npc in wanted:
             self._still_ours()
@@ -985,6 +1313,29 @@ class Session:
                 recalled[npc.id] = [(item.text, speaker_of(item.event)) for item in kept] \
                     + [(line, None) for line in shown.split("\n") if line.strip()]
         return "\n\n".join(blocks), recalled
+
+    @staticmethod
+    def _asked_together(memory, queries: dict[str, RecallQuery], owed: dict, budget: RecallBudget) -> dict[str, RecallQuery]:
+        """The queries of one turn's recalls, the vectors all of them compare asked for at once (`theseed.memory.ahead`): the wait
+        is one embedding call's, or two, and not two and more for each NPC on stage. As they were for a store that does not say what
+        it would compare, and when there is nothing to. What fails here each recall says of itself, as it always did."""
+        find, wanted = getattr(memory, "to_compare", None), []
+        if find is None or not queries:
+            return queries
+        for npc_id, query in queries.items():
+            with contextlib.suppress(Exception):  # (that NPC's recall meets the same, and leaves its memory out)
+                wanted.append(find(npc_id, query, **owed.get(npc_id, {})))
+        wanted = [one for one in wanted if one is not None]
+        if not wanted:
+            return queries
+        query = next(iter(queries.values()))
+        if budget.vectors is None:
+            budget.vectors = TurnVectors()
+        name = str(getattr(query.embedding.capabilities(), "model_id", ""))
+        with contextlib.suppress(Exception):      # (kept, and said by each recall: they go on with their words alone)
+            budget.vectors.ask_ahead(query.embedding, query.text, wanted, budget,
+                                     lambda one, vectors: memory.keep_vectors(one, vectors, name))
+        return {npc_id: replace(query, embedding=budget.vectors) for npc_id, query in queries.items()}
 
     def _remember(self, player_input: str, plan: dict | None, scene: dict, cast: set[str], flags: list[str],
                   recalled: dict, notes: list[str]) -> None:
@@ -1162,7 +1513,31 @@ class Session:
             self._end_of_day(notes)
             self.world.advance(minutes)
             self.elapsed_minutes = min(MAX_NUMBER, self.elapsed_minutes + max(0, int(minutes)))
+            notes += self._announcements()
         return notes
+
+    def _announcements(self) -> list[str]:
+        """What the events of a game of one published since this was asked last, as notes."""
+        said, self.world.announced = self.world.announced, []
+        return [f"（公告：{line}）" for line in said]
+
+    def start_event(self, event_id: str) -> list[str]:
+        """Begin an event of this zone now (`World.start_event`): the host's to say, no player's. The notes of what it announced."""
+        with self.changing():
+            self.world.start_event(event_id)
+            return self._announcements()
+
+    def stop_event(self) -> list[str]:
+        """Stop the event that is on (`World.stop_event`): once is enough, whatever stage it is at. The notes of what it announced."""
+        with self.changing():
+            self.world.stop_event()
+            return self._announcements()
+
+    def set_weather(self, day: int, weather: str | None) -> None:
+        """Give a day of this world, counted from 1 as a request counts them, a weather of the zone, or take it back with None
+        (`World.set_weather`): the host's to say, no player's. The next write of the save has it."""
+        with self.changing():
+            self.world.set_weather(day - 1 if isinstance(day, int) else day, weather)
 
     def resume(self, snapshot: dict, turn: int, consolidated_day: int | None = None,
                shared_flags=None, *, memory_turn: int | None = None,
@@ -1246,7 +1621,7 @@ class Session:
                 zid = self.world.zone_id
                 self.world.shared_flags = {ref for ref in held if ref.partition("/")[0] != zid}
                 self.world.shared_flags.update(f"{zid}/{f}" for f in self.world.flags if zid and self.world.shared_owner.get(f) == zid)
-            self.turn = turn
+            self.turn, self.went_on = turn, False
             self.memory_turn_base = memory_turn - turn
             self.elapsed_minutes = self.world.minute if elapsed_minutes is None else elapsed_minutes
             self.history, self.planner_history, self.planner_recent = [], [], ""
@@ -1267,6 +1642,22 @@ class Session:
                 self.lease.stopped = "memory return interrupted: resume the save from disk before playing"
             raise
 
+    def kept(self) -> dict:
+        """All that a turn changes of what this session holds, for `go_back`: as plain values, which no later turn changes."""
+        return {"snapshot": self.world.snapshot(), "shared_flags": set(self.world.shared_flags),
+                "held": {name: copy.copy(getattr(self, name)) for name in _OF_A_TURN}}
+
+    def go_back(self, kept: dict) -> None:
+        """Be again as `kept` says the session was: what was played since is no part of it, its dialogue neither. (Its memory is brought
+        back by itself: `rewind_memory`.)"""
+        with self.alone:
+            self._timeline += 1
+            self.world.shared_flags = set(kept["shared_flags"])
+            self.world.restore(kept["snapshot"])
+            for name, value in kept["held"].items():
+                setattr(self, name, copy.copy(value))
+            self.writing, self.world.dealt = None, None
+
     def _violation(self, text: str, prev: str) -> tuple[str, str] | None:
         """(reason, what the retry asks for) of a prose problem, or None. What it asks for quotes nothing of the text
         (`act`: a request never holds a piece of what was refused)."""
@@ -1281,7 +1672,8 @@ class Session:
         world written in another script is no broken output) and what the player and the story already said in one."""
         def world_text() -> str:
             zone = self.world.zone
-            cards = [text for n in self.world.npcs for text in (n.name, n.role, *n.knows, *n.does_not_know)]
+            everybody = [card for n in self.world.npcs for card in (n, *(p.card for p in n.periods))]
+            cards = [text for n in everybody for text in (n.name, n.role, *n.knows, *n.does_not_know)]
             return "\n".join(str(t) for t in [zone.name, zone.readme_body, *cards, *(q.body for q in zone.quests)] if t)
 
         def known_text() -> str:
@@ -1289,13 +1681,17 @@ class Session:
             return "\n".join([player_input, *(str(v) for v in (self.character or {}).values()), *said])
         return Context(OUTPUT_LANGUAGE, world_text, known_text)
 
-    def _left_out(self, flags: list[str], shown: set[str]) -> str | None:
+    def _left_out(self, flags: list[str], shown: set[str], trade: str | None = None) -> str | None:
         """Plan mode: the validated stage decides whether a flag holds, but the scene the writer wrote must still show the
         NPCs that flag needs (`npc_present`), as it must on a run without a plan. A `present` that leaves one out
         contradicts the plan: it is prose, rewritten like the magic check's, and the turn is discarded when the attempts
-        run out. The writer can already void a turn that way, so persona text gains no say over which flag holds."""
+        run out. The writer can already void a turn that way, so persona text gains no say over which flag holds. Whom a
+        `trade` is made with is needed the same way."""
         names = {n.id: n.name for n in self.world.npcs}
-        needed = sorted({i for f in flags for i in self.world.rules.get(f, {}).get("npc_present", [])} - shown)
+        needed = {i for f in flags for i in self.world.rules.get(f, {}).get("npc_present", [])} - shown
+        if trade is not None and (whom := self.world.trades[trade].npc) is not None and whom not in shown:
+            return "上一段沒有把這回合成交的對象寫進場景。請讓他出現在場景中，並列入 present：" + dump_json([names[i] for i in sorted({*needed, whom})]) + "。"
+        needed = sorted(needed)
         if not needed:
             return None
         return ("上一段沒有把本回合旗標需要在場的人物寫進場景。請讓他們出現在場景中，並列入 present："
@@ -1306,16 +1702,29 @@ class Session:
         without a planner) and `writer` (its messages and schema). The planner's answer is not known, so the writer's
         request ends with a placeholder plan; its schema lists every NPC who may appear (in play it is the validated cast).
         In a zone with personas the preview shows the persona block of every NPC that has one, where play attaches only
-        those on stage, and `note` says so (None otherwise)."""
+        those on stage, and `note` says so (None otherwise). Of a turn of a fight it is the one request of that turn, the writer's, and `note` says so, and whether it is asked at all; of a line
+        in a fight that is no move, which asks no model, what the line would send were there no fight."""
         before, self._begun.preview = getattr(self._begun, "preview", False), True
         try:
-            with self.world.looking(looks_at_nothing(player_input)):
-                return self._preview(player_input)
+            # A preview may run inside a writer call, or beside one on another thread.
+            view = copy.copy(self)
+            view.world = world = copy.copy(self.world)
+            world.announced = []
+            world.told_round = world.winning = world.beaten = world.drunk = None
+            world.beaten_by, world.fell = 0, False
+            with world.looking(looks_at_nothing(player_input)):
+                return view._preview(player_input)
         finally:
             self._begun.preview = before
 
     def _preview(self, player_input: str) -> dict:
         world = self.world
+        on = world.fighting() if world.foes else None
+        begun, (did, drunk, _) = (fighting.begins(world, player_input) if world.foes else None, (None, None, "")) if on is None else (None, fighting.in_fight(world, player_input))
+        if begun is not None or did is not None:
+            with self._worked_out(world, begun, did, player_input, drunk) as at:
+                return {"planner": None, "writer": {"messages": self.writer_messages(player_input, [], "", tuple(at.flags)), "schema": turn_schema(world, [])},
+                        "note": "（預覽：這是戰鬥的一回合，結果由引擎算好，" + ("只問寫手一次。）" if self._wants_a_writer(at) else "文字也由引擎寫，不問模型。下面是要問的話會送出的請求。）")}
         cast = [n.name for n in speakable(world)]
         shown = cast + [n.name for n in world.npcs if n.id in world.personas and n.name not in cast]
         recalled = ""
@@ -1326,38 +1735,56 @@ class Session:
             else self.messages_for(player_input, quests=quests_told(world, None))
         planner = None
         if self.plan:
-            planner = {"messages": self.planner_messages(player_input), "schema": plan_schema(world)}
+            planner = {"messages": self.planner_messages(player_input), "schema": plan_schema(world, self.remembers(), self._trade_ids(player_input))}
             placeholder = {"player_intent": "<planner output>", "beat": "<planner output>", "progress": "推進劇情",
                            "on_stage": [], "set_flags": []}
             msgs[-1] = {"role": "user", "content": msgs[-1]["content"] + "\n" + SEC_PLAN + "\n"
-                        + dump_json(placeholder) + "\n（以上為預覽用的佔位規劃）"}
+                        + dump_json(placeholder) + "\n（以上為預覽用的佔位規劃）" + closing(world, None)}
         note = ("（預覽：人格檔案區塊對所有有人格檔案的 NPC 都印出；實際遊玩時只附本回合登場的 NPC。）"
                 if self.plan and shown != cast else None)
-        return {"planner": planner, "writer": {"messages": msgs, "schema": turn_schema(world, cast, with_flags=not self.plan)},
+        return {"planner": planner, "writer": {"messages": msgs, "schema": turn_schema(world, cast, with_flags=not self.plan,
+                                                                                       trades=self._trade_ids(player_input))},
                 "note": note}
 
     @_bound
     def act(self, player_input: str, *, advance: bool = True) -> "TurnResult":
         """Play one turn on `player_input`. A turn the gatekeeper refuses is discarded and changes nothing; a committed
         one sets at most one flag, records the history and (with `advance`) moves the clock on."""
+        self._line = player_input
+        world = self.world
+        if world.foes:
+            on = world.fighting()
+            begun, (did, drunk, why) = (fighting.begins(world, player_input), (None, None, "fight_move")) if on is None else (None, fighting.in_fight(world, player_input))
+            if begun is not None or did is not None:
+                return self._fight(player_input, advance, begun=begun, did=did, drunk=drunk)
+            if on is not None or fighting.unclear(world, player_input):
+                result = self._discard([f"（{fighting.NO_ROUND[why]}）"], why)
+                return replace(result, choices=tuple(fighting.alternatives(world)))
+        whole = fighting.unhurt(world, player_input)
+        if whole is not None:
+            return self._no_fight(player_input, "unhurt", *whole, advance)
+        if self.aside:                            # (it was let past those who wait for being one of these)
+            return self._discard([], REASON_NO_MOVE)
         if not is_configured(self.llm):
             raise RuntimeError("--base-url and --model are required to play; use --dry-run to inspect prompts")
-        self._line = player_input
         with self.world.looking(looks_at_nothing(player_input)):
             return self._act(player_input, advance)
 
     def _act(self, player_input: str, advance: bool) -> "TurnResult":
         notes: list[str] = []
         heard: dict = {}            # what each NPC recalled into the writer's request (`_recall`): this turn's alone
+        self._doubted, self._stead, self._denied, self._told_done = None, None, None, None
+        self._ring = self.world.ring()      # (what every request of the turn says: its commit may find a later clock)
         with self.changing():       # a day that ended in the last turn or wait, after its world save
             self._still_ours()
             self._end_of_day(notes)
         retries: list[str] = []     # why each attempt before the last was made again, the planner's and then the writer's
         plan, stage = None, None    # stage: the cast the planner was validated for; with a plan it alone decides who is present
+        trades = self._trade_ids(player_input)
         if self.plan:
             with self.alone:
                 asked = self.planner_messages(player_input)
-            planned = self._plan(asked, notes, retries)
+            planned = self._plan(asked, notes, retries, trades)
             if isinstance(planned, _Refused):
                 if planned.cause == "service" or not only_looks(player_input):
                     if planned.cause != "service":
@@ -1371,31 +1798,39 @@ class Session:
             if self.memory is not None:
                 ids = [canonical_speaker(self.world, name).id for name in cast_names]
                 recalled, heard = self._recall(ids, recall_text(player_input, plan, cast_names), True, notes)
-            msgs = self.writer_messages(player_input, cast_names, recalled, tuple(plan.get("set_flags") or ()))
-            msgs[-1] = {"role": "user", "content": msgs[-1]["content"] + "\n" + SEC_PLAN + "\n" + dump_json(plan)}
+            msgs = self.writer_messages(player_input, cast_names, recalled, tuple(plan.get("set_flags") or ()), _one(plan.get("trade")))
+            told_plan = {key: value for key, value in plan.items() if key != "trade"}        # (what it does is told, not its id)
+            dealt = settle_trade(self.world, _one(plan.get("trade")), plan.get("set_flags") or (), stage)[0]
+            msgs[-1] = {"role": "user", "content": msgs[-1]["content"] + "\n" + SEC_PLAN + "\n" + dump_json(told_plan) + closing(self.world, dealt)}
         else:
             cast_names = [n.name for n in speakable(self.world)]
             # The flag proposer must not read persona text: in this mode the writer decides whether a
             # trigger was met, so it gets exactly the request it would get in a zone without personas.
             with self.alone:
                 msgs = self.messages_for(player_input, quests=quests_told(self.world, None))
-        schema = turn_schema(self.world, cast_names, with_flags=not self.plan)
+        schema = turn_schema(self.world, cast_names, with_flags=not self.plan, trades=trades)
         told = self.told_history()
         prev = message_body(told[-1]) if told else ""      # a repeat is judged body to body
         plan_flags = list(plan.get("set_flags") or []) if plan else None
         obj, text, cast, accepted_preview, failed, reason = None, "", set(), [], "refused", REASON_FORMAT
         short = False                         # whether the accepted attempt has fewer than MIN_CHOICES usable choices
+        mended = 0                            # how many simplified characters of it were written the Traditional way
         left_out: list[str] = []              # what the gate took from its choices, for the notes
         spare = None                          # the last attempt that was good but for its lines or its choices, whole: what
         #                                       the turn goes on with when the attempts after it give nothing
+        undone, asked_of = None, {}           # what did not happen in this turn (`_did_not_happen`), and which text was found to tell it
+        most = self.attempts                  # (fewer once a text is written again for telling what did not happen: that is done once)
         for attempt in range(self.attempts):  # retries only for format, prose and transport problems
+            if attempt == most:
+                break
             raw, malformed, failed, fault = None, False, "refused", ""
             if attempt:
                 retries.append(reason)
             reason = REASON_FORMAT          # why this attempt is no turn, until something else is found
             self._still_ours()
             try:
-                raw = normalize_names(self.world, unwrap(self.llm.chat_json(msgs, schema, "turn")), ("present", "dialogue"))
+                llm = spared(self.llm) if spare is not None and retries[-1:] == [REASON_TOLD_DONE] else self.llm      # (nobody waits for another where there is one)
+                raw = normalize_names(self.world, unwrap(llm.chat_json(msgs, schema, "turn")), ("present", "dialogue"))
             except DuplicateKeyError:
                 notes.append("（敘事輸出損壞：JSON 物件含重複的鍵）")
                 break
@@ -1423,13 +1858,15 @@ class Session:
                 # is the only cast there is.
                 cast_now = stage if stage is not None else self._ids(proposed_names(raw, ("present",)))[0]
                 flagged = self._flag_problem(raw, cast_now, plan_flags)
+                dealing = [] if flagged or plan is not None else self._trade_problem(raw, trades, raw["set_flags"], cast_now)
+                flagged += dealing
                 flag_problems = flagged + self._writer_cast_problem(raw, stage)
                 if flag_problems:
-                    again_ = not flagged and attempt + 1 < self.attempts
+                    again_ = not flagged and attempt + 1 < most
                     notes.append(GATE_REFUSED + "（" + "、".join(flag_problems)
                                  + ("），要求重寫" if again_ else "），本回合作廢" if spare is None else "）"))
                     reason = REASON_CAST if not flagged else REASON_FORMAT \
-                        if flagged[0] in (FLAGS_MISSING, FLAGS_MALFORMED) else REASON_FLAG
+                        if flagged[0] in (FLAGS_MISSING, FLAGS_MALFORMED) else REASON_TRADE if dealing else REASON_FLAG
                     if not again_:              # a flag is never retried: a rejected outcome gets no second attempt this turn
                         break
                     msgs = msgs + [{"role": "user", "content": SEC_NOTE + CAST_ASK + (DEPARTED_ASK if self.departed(self._line) else "")}]
@@ -1447,24 +1884,31 @@ class Session:
                     no_magic = self.world.zone.magic_system == "none"
                     context = self._output_context(player_input)
                     body = render_body(cand)        # the narration and the lines: what this turn shows, choices aside
+                    if self.check_flags and donecheck.says_so(body):
+                        cand = donecheck.without_the_word(cand)
+                        body = render_body(cand)
                     written = clean_choices(cand.get("choices") or [])
                     shown_choices = usable_choices(written, body, context)
                     broken = len(cand.get("choices") or []) - len(shown_choices)
+                    bad = body_problem(cand["narration"], body, context)
                     cand = {**cand, "choices": shown_choices}
+                    mended = 0
+                    if bad is None:             # (a passage in the other writing was found: what is left are strays)
+                        cand, mended = self._put_right(cand, context, msgs)
+                        body, shown_choices = render_body(cand), cand["choices"]
                     offered = offered_choices(shown_choices, magic=no_magic)
                     magical = len(shown_choices) - len(offered)
-                    entities = world_entity_names(self.world)
                     known = offered
-                    if entities and offered:
+                    if offered and (entities := world_entity_names(self.world)):
                         seen = "\n".join([body, player_input, self.world.zone.name or "",
                                            opening_text(self.world.zone.readme_body or "", OPENING_CHARS)]
-                                          + [m["content"] for m in told if isinstance(m.get("content"), str)])
-                        known = [c for c in offered if not unseen_entities(c, entities, seen)]
+                                          + [scene_text(m) for m in told if isinstance(m.get("content"), str)])
+                        missing = _unseen_in_choices(offered, entities, seen)
+                        known = [c for c, names in zip(offered, missing) if not names]
                     unseen = len(offered) - len(known)
                     offered = known
                     cand = {**cand, "choices": offered}
                     text = render_turn(cand)
-                    bad = body_problem(cand["narration"], body, context)
                     found = (REASON_BAD_OUTPUT + bad[0], bad[1]) if bad else self._violation(body, prev)
                     reason, problem = found if found else (reason, None)
                     if problem is None:
@@ -1473,16 +1917,22 @@ class Session:
                         if refused:
                             return self._discard(notes + [GATE_REFUSED + "（" + "、".join(self._refused(refused)) + "）"],
                                                  REASON_COMMIT, retries=retries)
-                        problem = self._left_out(accepted_preview, shown) if stage is not None else None
+                        problem = self._left_out(accepted_preview, shown, _one(plan.get("trade"))) if stage is not None else None
                         reason = REASON_LEFT_OUT if problem else reason
                     short = len(shown_choices) < MIN_CHOICES
                     left_out = [f"（守門拿掉了 {n} 個{what}的選項）" for n, what in (
                         (broken + unseen, "不能用"), (magical, "含魔法描寫")) if n]
-                    if problem is None and (not sound or short) and attempt + 1 < self.attempts:
-                        spare = cand, text, cast, accepted_preview, short, left_out
+                    if problem is None and (not sound or short) and attempt + 1 < most:
+                        spare = cand, text, cast, accepted_preview, short, left_out, mended
                         listed = len(raw["choices"]) >= MIN_CHOICES      # else the reply itself breaks the schema
                         reason, problem = (REASON_BAD_OUTPUT + "lines", LINES_ASK) if not sound else \
                             (REASON_BAD_OUTPUT + "choices", CHOICES_ASK if listed else SCHEMA_ASK)
+                    if problem is None and (undone := self._did_not_happen(player_input, plan, cand["narration"])) is not None:
+                        asked_of[body] = self._tells_it_done(undone, body)
+                        if asked_of[body] and attempt + 1 < most:
+                            most = attempt + 2
+                            spare = cand, text, cast, accepted_preview, short, left_out, mended
+                            reason, problem = REASON_TOLD_DONE, donecheck.ASKS[undone.kind].format(what=undone.what)
                     if problem is None:                                  # (at the last attempt: the lines as mended)
                         obj = cand
                         break
@@ -1490,12 +1940,12 @@ class Session:
                     problem = REPLY_ASK.get(fault, SCHEMA_ASK)
                     reason = f"{REASON_FORMAT}_{fault or shape_fault(raw, shape_schema(schema))}"
             notes.append("（引擎退回：" + problem.split("。")[0][:60] + "）")
-            if attempt + 1 < self.attempts:
+            if attempt + 1 < most:
                 # nothing of what was refused goes back to the model, not even in the word of correction
                 msgs = msgs + [{"role": "user", "content": SEC_NOTE + problem}]
         rewrite_failed = obj is None and spare is not None
         if rewrite_failed:          # written again only for its lines or choices, and nothing better came: as it was
-            obj, text, cast, accepted_preview, short, left_out = spare
+            obj, text, cast, accepted_preview, short, left_out, mended = spare
             retries.append(reason)
             notes.append("（重寫沒有得到可用的敘事，採用前一份）")
         if obj is None:             # the attempts ran out: on a model that could not be reached, or on a bad answer
@@ -1505,10 +1955,149 @@ class Session:
                 self._still_ours()
             return self._discard(notes, reason, failed, retries)
         notes += left_out
+        body = render_body(obj)
+        if (undone := self._did_not_happen(player_input, plan, obj["narration"])) is not None and \
+                (asked_of[body] if body in asked_of else self._tells_it_done(undone, body)) is not False:
+            self._told_done = undone.kind
+            notes.append("（敘事可能把沒有做到的事寫成做到了）")
+            if undone.kind in donecheck.SAID and not (undone.kind == donecheck.FLAG and self._denied in flags_withheld(self.world)):
+                obj = {**obj, "narration": f"{obj['narration']}\n\n{donecheck.SAID[undone.kind].format(what=undone.what)}"}
+                text = render_turn(obj)
         with self.changing():       # the save is still this session's, and stays so until the turn is whole
             self._still_ours()
             return self._commit(player_input, plan, obj, text, cast, accepted_preview, notes, retries, advance, recalled=heard,
-                                short=short, rewrite_failed=rewrite_failed)
+                                short=short, rewrite_failed=rewrite_failed, mended_chars=mended)
+
+    def _fight(self, player_input: str, advance: bool, *, begun: tuple | None = None, did: str | None = None, drunk=None) -> "TurnResult":
+        """A turn of a fight: the one it begins in (`begun`: `fighting.begins`), or a round of it, in which the player does `did` (and drinks `drunk`: `fighting.in_fight`). What happens is
+        worked out first (`theseed.world.combat`), of the fight as it is kept and of nothing else. The engine tells most rounds itself, at once; a
+        writer is asked once, and no planner, for the first turn, the last and where the fight takes a turn (`_wants_a_writer`). When its text says otherwise
+        than what happened, or it does not answer, the engine tells that one too: such a turn is never void for a model, and nobody waits for a second try. The engine's own lines, with the numbers, stand under the text either way. A won fight
+        sets the flag its foe is fought for, where that may be set now."""
+        world, notes, retries = self.world, [], []
+        self._ring, self._doubted, self._stead, self._denied, self._told_done = world.ring(), None, None, None, None
+        with self.changing():
+            self._still_ours()
+            if self.turn != self._begun.turn.started_at:
+                raise SessionHalted(SET_ANEW)
+            if not self.aside:
+                self._end_of_day(notes)
+            self._begun.turn.round_world = world = copy.copy(world)
+        with self._worked_out(world, begun, did, player_input, drunk) as at:
+            written, asked = None, 0
+            if self._wants_a_writer(at) and is_configured(self.llm) and (self.may_ask is None or self.may_ask()):
+                written, asked = self._fight_text(player_input, at, notes, retries)
+            fight = at.told_after(written=written is not None)
+            lately = at.used if written is None and at.done is not None else at.fight["told"]["used"]
+            plan = {"player_intent": f"戰鬥：{at.intent}", "beat": at.lines.replace("\n", " "), "progress": "日常互動", "on_stage": [], "set_flags": at.flags}
+            obj = {"narration": f"{written or at.told}\n\n{at.lines}", "present": [], "dialogue": [],
+                   "choices": fighting.choices(world, fight) if at.end is None else []}
+            text = render_body(obj) + ("\n\n" + CHOICES_HEAD + "／".join(obj["choices"]) if obj["choices"] else "")
+            with self._settling_round(world):
+                if written is None:
+                    self._ring = None             # (it tells of no bell: the next turn does)
+                result = self._commit(player_input, plan, obj, text, set(), at.flags, notes, retries, advance, fight=(fight, {
+                    "mark": at.mark, "foe": at.foe.id, "round": at.done.number if at.done is not None else 0, "end": at.end,
+                    "told_by": "engine" if written is None else "model", "asked": asked,
+                    "now": None if fight is None else fighting.shown(fight, at.foe, world.hero, obj["choices"])}))
+                if result.committed:
+                    self.told_lately = list(lately)
+                return result
+
+    def _wants_a_writer(self, at: "_Bout") -> bool:
+        """Whether a turn of a fight is one a writer tells (`fight_written`)."""
+        return self.fight_written != "none" and (at.done is None or at.end is not None or self.fight_written == "turns" and bool(at.beats))
+
+    def _no_fight(self, player_input: str, end: str, told: str, offers: list[str], advance: bool) -> "TurnResult":
+        """A drink outside a fight: nobody is hurt, so no bottle is spent and no model is asked."""
+        self._ring, self._doubted, self._stead, self._denied, self._told_done = None, None, None, None, None
+        obj = {"narration": told, "present": [], "dialogue": [], "choices": offers}
+        notes: list[str] = []
+        with self.changing():
+            self._still_ours()
+            if not self.aside:
+                self._end_of_day(notes)
+            return self._commit(player_input, None, obj, render_turn(obj), set(), [], notes, [], advance, fight=(None, {
+                "mark": None, "foe": None, "round": 0, "end": end, "told_by": "engine", "asked": 0}))
+
+    @contextlib.contextmanager
+    def _settling_round(self, played: World):
+        with self.changing():
+            self._still_ours()
+            self._begun.turn.round_world = None
+            world = self.world
+            # Each committed round replaces the fight, even when it leaves the same foe standing.
+            if self.turn != self._begun.turn.started_at or world.fight is not played.fight:
+                raise SessionHalted(SET_ANEW)
+            world.winning, world.beaten, world.beaten_by = played.winning, played.beaten, played.beaten_by
+            world.drunk, world.fell = played.drunk, played.fell
+            try:
+                yield
+            finally:
+                world.winning = world.beaten = world.drunk = None
+                world.beaten_by, world.fell = 0, False
+
+    @contextlib.contextmanager
+    def _worked_out(self, world: World, begun: tuple | None, did: str | None, line: str, drunk=None):
+        """What a turn of a fight comes to (`_Bout`), and while the block lasts the world tells it to whoever asks for a request (`World.told_round`), and
+        lets the flag of a won fight be set (`World.winning`), what the foe leaves be had (`World.beaten`) and what is drunk be gone (`World.drunk`; `World.fell`: they go down). Nothing is changed by it: the turn's commit does that."""
+        hero = fighting.fighter(world, line)
+        if begun is not None:
+            foe, at, look = begun
+            fight, done = combat.begin(foe, hero, world.zone_id or "", self.fight_seed()), None
+            fight = fighting.begun(fight, self.told_lately)
+            board, lines, told = fighting.begin_board(foe, hero, at, look), fighting.begin_lines(fight, foe, hero), fighting.begin_told(foe, look)
+            beats, used = [], []
+        else:
+            fight, foe = world.fighting()
+            done = combat.play(fight, foe, hero, did, drunk)
+            objects = fighting.objects(world)
+            (told, used), beats = fighting.round_said(fight, done, foe, hero, line, objects), fighting.turning(fight, done, foe, hero)
+            after = fighting.told_after(done, foe, beats=beats, used=used, written=False)        # (what is seen coming is the same whoever tells it)
+            board = fighting.round_board(fight, done, after, foe, hero, world.zone.wakes, fighting.last_told(self.told_history()))
+            lines = fighting.round_lines(done, after, foe, hero, world.zone.wakes, line, objects)
+        end = done.end if done is not None else None
+        try:
+            world.told_round, world.winning, world.beaten = board, foe.wins if end == combat.WON else None, foe.id if end == combat.WON else None
+            world.beaten_by, world.drunk, world.fell = fight["seed"], None if drunk is None else drunk.id, end == combat.FELL
+            flags = world.check_flags([world.winning], cast=set())[0] if world.winning is not None else []
+            brought = told_of_trade(settle_trade(world, None, flags, set())[0], world.zone)
+            if brought is not None:
+                world.told_round = {**board[0], **({"玩家得到": f"{brought['got']}（已經在他的背包裡）"} if brought["got"] else {}),
+                                    **({"背包滿了沒有拿": f"{brought['left']}（留在原處，不要寫他拿走）"} if "left" in brought else {})}, board[1]
+            yield _Bout(foe, fight, done, end, flags, lines, told, used, beats, combat.mark(fight), "開打" if done is None else fighting.NAMES[did],
+                        fighting.tell(seen, foe) if (seen := fight if done is None else after) is not None else None)
+        finally:
+            world.told_round = world.winning = world.beaten = world.drunk = None
+            world.fell = False
+
+    def _fight_text(self, player_input: str, at: "_Bout", notes: list[str], retries: list[str]) -> tuple[str | None, int]:
+        """(what a writer made of a round (None: of a fight that begins), or None when it cannot be shown; how many answers came of it). It is asked as in
+        every other turn, for the rules it was given name every field; its narration alone is read, and whatever else a reply holds is nobody's proposal."""
+        with self.alone:
+            msgs = self.writer_messages(player_input, [], "", tuple(at.flags))
+        context, told = self._output_context(player_input), self.told_history()
+        self._still_ours()
+        try:
+            raw = unwrap(self.llm.chat_json(msgs, turn_schema(self.world, []), "turn"))
+            text = raw.get("narration") if isinstance(raw, dict) else None
+            found = None if isinstance(text, str) else (f"{REASON_FORMAT}_json", "")
+        except TRANSPORT_ERRORS as e:             # nobody waits for a service that is not there: the fight goes on
+            notes.append(f"（模型服務錯誤：{error_category(e)}）")
+            retries.append(REASON_SERVICE)
+            return None, 0
+        except DECODE_ERRORS as e:                # (every reply that cannot be read is one of them)
+            text, found = None, (f"{REASON_FORMAT}_{reply_fault(e)}", "")
+        if found is None:
+            text = fighting.told_part(text)
+            bad, wrong = body_problem(text, text, context), fighting.contradiction(text, at.done, at.coming, at.foe)
+            found = (REASON_BAD_OUTPUT + bad[0], bad[1]) if bad else (REASON_FIGHT, wrong) if wrong else \
+                self._violation(text, message_body(told[-1]) if told else "")
+        if found is None:
+            return text, 1
+        retries.append(found[0])
+        notes.append("（戰鬥：模型寫的不能用，由引擎來寫）")
+        return None, 1
 
     def _tell_look(self, player_input: str, notes: list[str], reason: str, retries: list[str], advance: bool) -> "TurnResult":
         """The turn of a player who only looked, when nothing a model made of it could be used (`looking.look_scene`):
@@ -1516,6 +2105,12 @@ class Session:
         told = self.told_history()
         replies = [message_body(m) for m in told if m["role"] == "assistant"]
         obj = look_scene(self.world, first=not told and not self.world.last_reply, before=replies[-2:])
+        bells = self.world.bells() if self._ring is not None else []
+        if len(bells) == 1 and not self.world.silenced(bells[0], self._ring):
+            # (which of several is heard where the player is the engine does not know: the next turn tells it)
+            obj["narration"] += bells[0].say if bells[0].say[-1] in "。！？…」" else bells[0].say + "。"
+        else:
+            self._ring = None
         notes[:] = [note.replace("，本回合作廢", "") for note in notes]
         notes.append("（玩家只是看看四周：模型寫的都不能用，由引擎來寫）")
         with self.changing():       # (as in `act`: the save is still this session's, and stays so until the turn is whole)
@@ -1524,8 +2119,8 @@ class Session:
                                 told_by_engine=True)
 
     def _commit(self, player_input: str, plan: dict | None, obj: dict, text: str, cast: set[str], accepted_preview: list[str],
-                notes: list[str], retries: list[str], advance: bool, *, recalled: dict | None = None, short: bool = False,
-                rewrite_failed: bool = False, told_by_engine: bool = False) -> "TurnResult":
+                notes: list[str], retries: list[str], advance: bool, *, recalled: dict | None = None, short: bool = False, rewrite_failed: bool = False,
+                told_by_engine: bool = False, mended_chars: int = 0, fight: tuple[dict | None, dict] | None = None) -> "TurnResult":
         """The end of a turn, of all that `act` accepted of one attempt: the last check, the turn's flag, its record, its memory and the
         clock, all of them or none."""
         if cast and not cast.issubset(n.id for n in speakable(self.world)):
@@ -1533,41 +2128,91 @@ class Session:
         final_ok, final_rej = self.world.check_flags(accepted_preview, cast=cast)  # revalidate before committing
         if final_rej:
             return self._discard(notes + ["（最終檢查拒絕：" + ", ".join(self._refused(final_rej)) + "）"], REASON_COMMIT, retries=retries)
+        trade = _one((plan or obj).get("trade"))
+        dealt, why = settle_trade(self.world, trade, final_ok, cast)
+        if why is not None:
+            return self._discard(notes + [f"（最終檢查拒絕：{why}）"], REASON_COMMIT, retries=retries)
+        trade_told = told_of_trade(dealt, self.world.zone)
         body, passages = body_passages(obj)
         planned = (plan is not None or told_by_engine and self.plan) and bool(self.world.personas or self.remembers() or self.planner_history)
-        self.writing = Writing(text, passages, len(body), tuple(obj.get("choices") or ()), told_by_engine, 2 * planned)
-        accepted, rejected = self.world.commit_flags(final_ok, cast=cast)
+        # (a line that strikes is no dealing: what a fight is told in, 「換」「給」, is said of blows)
+        no_trade = fight is None and dealt is None and is_about_dealing(self.world, player_input, obj["narration"])
+        given = made_up(self.world.zone, self.world.bag) if self.world.zone.items is not None else ""
+        self.writing = Writing(text, passages, len(body), tuple(obj.get("choices") or ()), told_by_engine, 2 * planned,
+                               unconfirmed=self._unconfirmed(), fight=None if fight is None else fight[1], trade=trade_told, no_trade=no_trade, made_up=given)
+        # (the turns of a fight that cost no model are as many as a player likes: they push nobody's turn out of the world's log)
+        self.world.unlogged = fight is not None and fight[1]["told_by"] == "engine"
+        accepted, rejected = self.world.commit_flags(final_ok, cast=cast, **({} if trade is None else {"trade": trade}))
         if rejected:  # the commit itself is the final decision
             self.world.flags -= set(accepted)
             return self._discard(notes + ["（提交時被拒絕：" + ", ".join(self._refused(rejected)) + "）"], REASON_COMMIT, retries=retries)
+        trade_told = self.writing.trade           # (the commit has the last word: `_SharedZoneWorld.commit_flags`)
+        confirmed = notes if self._after_save is None else self._after_save
         if accepted:
-            notes.append("✅ 旗標成立：" + ", ".join(accepted))
+            confirmed.append("✅ 旗標成立：" + ", ".join(accepted))
+        if trade_told is not None and (trade_told["gave"] or trade_told["got"]):
+            confirmed.append("✅ 成交：" + "，".join(f"{what} {trade_told[key]}" for what, key in (("交出", "gave"), ("拿到", "got")) if trade_told[key]))
+        if trade_told is not None and "left" in trade_told:
+            confirmed.append("（" + NO_ROOM_SAID.format(what=trade_told["left"]) + "）")
+        if no_trade:
+            confirmed.append(f"（{NOTHING_DEALT}）")
+        if given:
+            confirmed.append("（" + MADE_UP_SAID.format(what=given) + "）")
+        if self._ring is not None:
+            self.world.heard = self._ring
+        if fight is not None:       # (the fight as it is now, and what is said of it: `TurnResult.fight`)
+            self.world.fight = fight[0]
+        after, unwritten = self.world.finishes, told_by_engine or fight is not None and fight[1]["told_by"] == "engine"
+        if after is not None or not unwritten:                   # (what was to be told is, but by a turn no model wrote)
+            self.world.finished = after
+        self.went_on = self.went_on or not unwritten
         self.last_plan = plan
         if not told_by_engine or not self.world.last_reply:      # a look later on says nothing of where the player is: that is as it was
             self.world.last_reply = text[-LAST_REPLY_CHARS:]
         # where the body ends is kept with the text: the next turn's repeat is judged by it, never by cutting the text
         there = self._there(obj)
+        between = self.writing.passing
+        # of the rounds the engine told, the last alone stays, until the next turn is there: a host reads a turn back from here that it lost the end of.
+        # So they push nothing out that was said before the fight, and once it is over none is left
+        self.history = without_rounds(self.history)
         self.history += [{"role": "user", "content": player_input},
-                         {"role": "assistant", "content": text, BODY_CHARS: len(body), **({THERE: there} if there else {})}]
+                         {"role": "assistant", "content": text, BODY_CHARS: len(body), **({THERE: there} if there else {}), **({ROUND: True} if between else {})}]
+        self.planner_history = without_rounds(self.planner_history)
         if planned:
             self._memory_in_history |= self.remembers()
             self._record_planner(player_input, plan, accepted, cast)
+            if between:
+                self.planner_history[-1][ROUND] = True
         self.turn += 1
         if self.memory is not None:
+            # (of a turn that tells as done what was not: that the player was there and what they wrote, and nothing of what was made of it)
+            of = (player_input, plan, obj) if self._told_done is None else (player_input, None, {**obj, "narration": "", "dialogue": []})
             if self.defer_memory:       # a shared world: recorded by `commit_memory` once the world save succeeded
-                self._pending_memory = (player_input, plan, obj, cast, accepted, recalled or {})
+                self._pending_memory = (*of, cast, accepted, recalled or {})
             else:
-                self._remember(player_input, plan, obj, cast, accepted, recalled or {}, notes)
+                self._remember(*of, cast, accepted, recalled or {}, notes)
         if advance:                 # a day this ends is consolidated at the start of the next turn or wait
             self.world.advance(self.minutes_per_turn)
             self.elapsed_minutes = min(MAX_NUMBER, self.elapsed_minutes + max(0, int(self.minutes_per_turn)))
+        notes += self._announcements()
         return TurnResult("committed", text, tuple(accepted), tuple(notes), self.world.snapshot(),
                           choices=self.writing.choices,
                           planner_added=self.writing.planner_added, short_choices=short,
                           retries=tuple(retries), passages=passages, body_chars=len(body),
                           speakers=tuple(dict.fromkeys(canonical_speaker(self.world, d["speaker"]).id
                                                        for d in obj.get("dialogue") or ())),
-                          rewrite_failed=rewrite_failed, told_by_engine=told_by_engine)
+                          rewrite_failed=rewrite_failed, told_by_engine=told_by_engine, mended_chars=mended_chars,
+                          unconfirmed=self.writing.unconfirmed, flag_doubt=self._doubted[1] if self._doubted else None, told_done=self._told_done, fight=None if fight is None else fight[1],
+                          trade=trade_told, no_trade=no_trade, made_up=given)
+
+    def _unconfirmed(self) -> bool:
+        """`TurnResult.unconfirmed`, of the turn that is played."""
+        return self._doubted is not None and self._doubted[1] == REASON_PLAN_UNCHECKED and self._doubted[0] not in flags_withheld(self.world)
+
+
+def _one(named) -> str | None:
+    """The one id a checked list holds, or None."""
+    return named[0] if named else None
 
 
 def _without_names(text: str, people, exact=()) -> str:

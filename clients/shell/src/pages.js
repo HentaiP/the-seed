@@ -2,19 +2,21 @@
 import { LINE } from '../../bridge3d/src/turn-text.js';
 import { el } from './view.js';
 
-const STOP = /[。！？…，、!?.,]/u;
+const STOP = /[。！？…，、!?.,\n]/u;
 const LONG = /[。！？…!?]/u;
 const SHORT = /[，、]/u;
 
 /**
  * The parts on pages: as many whole ones as `fits(parts)` takes. One that does not fit goes to the next page whole; one
- * that is longer than a page is cut behind a mark, else where the page ends. Narration takes its line along to the next.
+ * that is longer than a page is cut behind a mark, else where the page ends. Narration takes its line along to the next,
+ * and each paragraph of it is one by itself.
  */
 export function paginate(parts, fits) {
   const pages = [];
   let page = [];
   const push = () => { if (page.length) pages.push(page); page = []; };
-  for (const part of parts) {
+  const whole = parts.flatMap((part) => (part.kind === LINE ? [part] : part.text.split(/\n{2,}/u).filter((text) => text.trim()).map((text) => ({ ...part, text }))));
+  for (const part of whole) {
     if (fits([...page, part])) { page.push(part); continue; }
     push();
     const chars = [...part.text];

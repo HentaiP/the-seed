@@ -18,6 +18,9 @@ followed its last id. A stream holds a connection, never a worker.
 With the rate limits on, a read is counted when it is taken (so reads sent together never pass the window) and given
 back when it is refused; every answer of the turn and support routes, refusals included, carries the `RateLimit-*`
 headers of its kind.
+
+`GET /presence` (`play_presence`, only with `play.presence` on) is a WebSocket: judged here like any other request up to
+its 101, and then the hub's.
 """
 
 from __future__ import annotations
@@ -46,19 +49,27 @@ ROUTES = [
     (re.compile(r"\A/play/v1/turns/" + ID + r"\Z"), "turn", ("GET", "DELETE")),
     (re.compile(r"\A/play/v1/turns/" + ID + r"/events\Z"), "turn_events", ("GET",)),
     (re.compile(r"\A/play/v1/travel\Z"), "travel", ("POST",)),
+    (re.compile(r"\A/play/v1/hunts\Z"), "hunts", ("POST",)),              # these two only with play.hunts on
+    (re.compile(r"\A/play/v1/hunts/" + ID + r"/won\Z"), "hunt_won", ("POST",)),
+    (re.compile(r"\A/play/v1/drinks\Z"), "drinks", ("POST",)),            # these three only with play.loop on
+    (re.compile(r"\A/play/v1/fell\Z"), "fell", ("POST",)),
+    (re.compile(r"\A/play/v1/learned\Z"), "learned", ("POST",)),
     (re.compile(r"\A/play/v1/npcs\Z"), "npcs", ("GET",)),
     (re.compile(r"\A/play/v1/world\Z"), "world", ("GET",)),
     (re.compile(r"\A/play/v1/announcements\Z"), "announcements", ("GET",)),
     (re.compile(r"\A/play/v1/support/messages\Z"), "messages", ("GET", "POST")),
     (re.compile(r"\A/play/v1/support/messages/" + ID + r"\Z"), "message", ("GET",)),
     (re.compile(r"\A/play/v1/support/messages/" + ID + r"/events\Z"), "message_events", ("GET",)),
+    (re.compile(r"\A/play/v1/presence\Z"), "presence", ("GET",)),       # only with play.presence on
 ]
 LOGIN = "/play/v1/auth/login"
 CALLBACK = "/play/v1/auth/callback"
 LOGOUT = "/play/v1/auth/logout"
-WITH_BODY = {("character", "POST"), ("turns", "POST"), ("messages", "POST"), ("travel", "POST"), ("consent", "PUT")}
+WITH_BODY = {("character", "POST"), ("turns", "POST"), ("messages", "POST"), ("travel", "POST"), ("consent", "PUT"), ("hunts", "POST"), ("drinks", "POST"), ("fell", "POST"), ("learned", "POST")}
 #: routes there only when a setting turns them on: off, the path is no route (`404 not_found`, `405` never says it)
-OPTIONAL_ROUTES = {"consent": lambda cfg: cfg.consent.enabled}
+OPTIONAL_ROUTES = {"consent": lambda cfg: cfg.consent.enabled, "hunts": lambda cfg: cfg.hunts, "hunt_won": lambda cfg: cfg.hunts,
+                   **dict.fromkeys(("drinks", "fell", "learned"), lambda cfg: cfg.loop),
+                   "presence": lambda cfg: cfg.presence.enabled}
 #: what a method no path takes (HEAD, OPTIONS) is told, before the credentials: the API's methods, the same everywhere
 ANY_METHOD = "GET, POST, PUT, DELETE"
 TURN_KINDS = {"turns", "turn", "turn_events"}
@@ -79,13 +90,13 @@ def _not_json(name):
     raise ValueError(f"{name} is not JSON")
 
 
-def accepts(value: str | None, kind: str) -> bool:
+def accepts(value: str | None, kind: str, *, match_charset: bool = True) -> bool:
     """Whether an Accept header allows `kind` (no header allows anything): the most specific range that matches it
     decides, and a range of `q=0` refuses (RFC 9110 §12.5.1)."""
     if value is None:
         return True
     major = kind.split("/", 1)[0]
-    best = None                                     # (specificity, q)
+    best = None                                     # (type specificity, explicit UTF-8, q)
     for item in value.split(","):
         media, *params = item.split(";")
         media = media.strip().lower()
@@ -93,18 +104,25 @@ def accepts(value: str | None, kind: str) -> bool:
         if specificity is None:
             continue
         q = 1.0
+        charset = None
         for param in params:
-            name, _, number = param.strip().partition("=")
-            if name.strip().lower() == "q":
+            name, _, argument = param.strip().partition("=")
+            name = name.strip().lower()
+            if name == "charset" and match_charset:
+                charset = argument.strip().strip('"').lower()
+            elif name == "q":
                 try:
-                    q = float(number.strip())
+                    q = float(argument.strip())
                 except ValueError:
                     q = 0.0
                 if not 0.0 <= q <= 1.0 or q != q:
                     q = 0.0
-        if best is None or specificity > best[0] or (specificity == best[0] and q > best[1]):
-            best = (specificity, q)
-    return best is not None and best[1] > 0
+        if charset is not None and charset not in ("utf-8", "utf8"):
+            continue
+        match = (specificity, charset is not None, q)
+        if best is None or match > best:
+            best = match
+    return best is not None and best[2] > 0
 
 
 def cookie_values(headers, name: str) -> list[str]:
@@ -153,6 +171,14 @@ class PlayRoutes:
         self.service = service
         self.cfg = service.cfg
         self.routes = [r for r in ROUTES if r[1] not in OPTIONAL_ROUTES or OPTIONAL_ROUTES[r[1]](self.cfg)]
+        self.presence = None
+        if self.cfg.presence.enabled:
+            from .play_presence import Hub
+            self.presence = Hub(self.cfg.presence, ask=service.presence_of, csrf_for=service.csrf_for, key=service.key, blocks=service.blocks, log=service.log)
+
+    def close(self) -> None:
+        if self.presence is not None:
+            self.presence.close()
 
     # ------------------------------------------------------------------ answers
 
@@ -412,6 +438,23 @@ class PlayRoutes:
     def do_travel(self, h, method, pid, key, arg, params, body) -> None:
         self.json(h, 200, self.service.travel(pid, body, key, h.still))
 
+    def do_hunts(self, h, method, pid, key, arg, params, body) -> None:
+        self.json(h, 201, self.service.hunt(pid, body, h.still))
+
+    def do_hunt_won(self, h, method, pid, key, arg, params, body) -> None:
+        self.json(h, 200, self.service.hunt_won(pid, arg, key, h.still))
+
+    def do_drinks(self, h, method, pid, key, arg, params, body) -> None:
+        headers = {}
+        answer = self.service.drink(pid, body, key, h.still, headers=headers)
+        self.json(h, 200, answer, headers)
+
+    def do_fell(self, h, method, pid, key, arg, params, body) -> None:
+        self.json(h, 200, self.service.fell(pid, body, key, h.still))
+
+    def do_learned(self, h, method, pid, key, arg, params, body) -> None:
+        self.json(h, 200, self.service.learned(pid, body, key, h.still))
+
     def do_npcs(self, h, method, pid, key, arg, params, body) -> None:
         self.json(h, 200, self.service.npcs_view(pid))
 
@@ -438,6 +481,37 @@ class PlayRoutes:
         self.service.check_stream(pid, "message", arg)
         self.stream(h, pid, key, "message", arg, self.service.limit_headers(pid, "support"))
 
+    def do_presence(self, h, method, pid, key, arg, params, body) -> None:
+        from .play_presence import PROTOCOL, accept_of
+        origins = h.headers.get_all("Origin") or []          # a browser always says it here, and SameSite is not asked of old ones
+        if len(origins) != 1 or origins[0] not in self.service.settings.allowed_origins:
+            raise PlayError(403, "csrf_failed", "請求缺少有效的來源或 CSRF token。")
+        said = {name: h.headers.get_all(name) or [] for name in ("Upgrade", "Connection", "Sec-WebSocket-Version", "Sec-WebSocket-Key",
+                                                                   "Sec-WebSocket-Protocol")}
+        words = [w.strip().lower() for value in said["Connection"] for w in value.split(",")]
+        keys = said["Sec-WebSocket-Key"]
+        answer = accept_of(keys[0].strip()) if len(keys) == 1 else None
+        if [v.strip().lower() for v in said["Upgrade"]] != ["websocket"] or "upgrade" not in words or answer is None \
+                or [v.strip() for v in said["Sec-WebSocket-Version"]] != ["13"] \
+                or PROTOCOL not in [w.strip() for value in said["Sec-WebSocket-Protocol"] for w in value.split(",")]:
+            raise PlayError(426, "upgrade_required", "這個路徑只接受 WebSocket。", headers={"Upgrade": "websocket", "Sec-WebSocket-Version": "13"})
+        wait = self.presence.begin(pid)
+        if wait is not None:
+            raise PlayError(429, "rate_limited", "連線太頻繁或人數已滿，請稍後再試。", retry_after=wait)
+        h.close_connection = True
+        try:
+            h.connection.settimeout(h.app.settings.read_timeout_seconds)
+            h.send_response(101)
+            for name, value in (("Upgrade", "websocket"), ("Connection", "Upgrade"), ("Sec-WebSocket-Accept", answer),
+                                ("Sec-WebSocket-Protocol", PROTOCOL), ("X-Request-Id", h.request_id)):
+                h.send_header(name, value)
+            h.end_headers()
+            h.wfile.flush()
+        except OSError:
+            self.presence.drop(pid)
+            return
+        self.presence.hold(h.connection, pid, key, h.rfile.taken())
+
     # ------------------------------------------------------------------ streams
 
     def stream(self, h, pid: str, key: str, kind: str, ident: str, headers: dict) -> None:
@@ -457,12 +531,16 @@ class PlayRoutes:
                 h.send_header(name, value)
             h.end_headers()
             h.wfile.flush()
-            ends = time.monotonic() + self.service.stream_lifetime()
+            ends, held = time.monotonic() + self.service.stream_lifetime(), None if sent else False       # (None: one that goes on)
             while True:
                 wait = min(self.ping_seconds, max(0.0, ends - time.monotonic()))
-                fresh, done = self.service.wait_stream(pid, key, kind, ident, sent, wait)
+                fresh, done = self.service.wait_stream(pid, key, kind, ident, sent, wait, held)
                 for event in fresh:
                     data = json.dumps(event["data"], ensure_ascii=False, separators=(",", ":"))
+                    if event["id"] is None:       # (how it is now, for this stream alone: nothing to come back to)
+                        held = event["data"]["held"]
+                        h.wfile.write(f"event: {event['event']}\ndata: {data}\n\n".encode("utf-8"))
+                        continue
                     h.wfile.write(f"id: {event['id']}\nevent: {event['event']}\ndata: {data}\n\n".encode("utf-8"))
                     sent = event["id"]
                 if done or time.monotonic() >= ends:

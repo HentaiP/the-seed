@@ -8,14 +8,16 @@ import { HTML, SHELL } from './page.js';
 afterEach(() => { restoreGlobals(); delete globalThis.getComputedStyle; });
 let n = 0;
 /** `html` with a style of the build `sheet`; the tab keeps `tab`, or nothing (null). */
-async function load({ html = HTML, sheet = '""', tab = {} } = {}) {
+async function load({ html = HTML, sheet = '""', tab = {}, late = null } = {}) {
   const p = miniPage(html, `${SHELL}/clients/shell/?scene=one`);
   let reloads = 0;
   p.window.location.reload = () => { reloads += 1; };
   p.window.sessionStorage = tab && { getItem: (k) => tab[k] ?? null, setItem: (k, v) => { tab[k] = String(v); }, removeItem: (k) => { delete tab[k]; } };
   setGlobal('document', p.document); setGlobal('window', p.window); setGlobal('location', p.window.location);
   setGlobal('fetch', async () => new Response('{"scenes":{}}', { headers: { 'Content-Type': 'application/json' } }));
-  globalThis.getComputedStyle = () => ({ getPropertyValue: () => ` ${sheet}` });
+  let here = late === null;                                   // (until then the page has none, which is as good as another)
+  globalThis.getComputedStyle = () => ({ getPropertyValue: () => ` ${here ? sheet : '"none"'}` });
+  if (!here) for (const link of p.document.querySelectorAll('link[rel="stylesheet"]')) { link.sheet = null; setTimeout(() => { here = late === 'load'; link.dispatchEvent({ type: late }); }, 30); }
   const { error } = console; console.error = () => {};
   try { await import(`../src/main.js?${n += 1}`); } finally { console.error = error; }
   const out = p.document.querySelector('.way-out');
@@ -37,8 +39,15 @@ test('the page of before with the programs of now, or another style: loaded agai
   }
 });
 
+test('a style that comes after the program, which WebKit runs before: it is waited for, and not taken for another build', async () => {
+  const p = await load({ late: 'load' });
+  assert.deepEqual([p.reloads, Boolean(p.out), p.tab], [0, false, {}]);
+  assert.match(p.text, /文字版/);
+  assert.equal((await load({ late: 'error' })).reloads, 1);      // one that does not come is
+});
+
 test('all of one build: the page begins, and what was noted goes', async () => {
   const p = await load({ tab: { 'seed.shell.build': '[1]' } });
   assert.deepEqual([p.reloads, Boolean(p.out), p.tab], [0, false, {}]);
-  assert.match(p.text, /到文字版/);                              // (the list has no such scene: the door says so)
+  assert.match(p.text, /文字版/);                              // (the list has no such scene: the door says so)
 });

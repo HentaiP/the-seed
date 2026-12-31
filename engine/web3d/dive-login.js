@@ -386,7 +386,7 @@ export function launchSeedDiveLogin(options = {}) {
       };
       submitBtn.addEventListener('click', beginDive);
       inputEl.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter') beginDive();
+        if (e.key === 'Enter' && !e.isComposing) beginDive();
       });
       setTimeout(() => inputEl.focus(), 180);
     }

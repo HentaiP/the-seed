@@ -91,6 +91,8 @@ class RecallBudget:
 
     def __init__(self, embedding_calls: int = MAX_EMBEDDING_CALLS):
         self.left = _int(embedding_calls, "embedding_calls", 0)
+        #: the vectors the turn recalls by (`theseed.memory.ahead.TurnVectors`), from its first recall on: the turn played again has them
+        self.vectors = None
 
     def spend(self) -> None:
         """Take one embedding call, or raise RecallBudgetSpent when none is left."""

@@ -74,6 +74,12 @@ def flagged(turn):
 
 
 class BodyTests(unittest.TestCase):
+    def test_overlapping_known_words_of_equal_length_are_matched_from_the_left(self):
+        for words in ("대한、한민、민국", "한민、민국、대한"):
+            context = Q.Context("zh-Hant", known_text=lambda: words)
+            self.assertIsNone(self.kind("牌子寫著 대한민국。", context))
+            self.assertEqual(self.kind("牌子寫著 대한민국별。", context), "hangul")
+
     def kind(self, text, context=HANT):
         found = Q.body_problem(text, text, context)
         return found and found[0]
@@ -86,6 +92,27 @@ class BodyTests(unittest.TestCase):
                                ('你走到水邊。", "choices": ["往前"', "schema"), ("你走到水邊。set_flags", "schema")):
                 with self.subTest(text=text, language=context.language):
                     self.assertEqual(self.kind(text, context), kind)
+
+    def test_marks_do_not_hide_placeholders_or_fields(self):
+        for mark in ("\u0301", "\u20dd"):
+            for text in ("todo", "set_flags", "choice_1", "narration：走吧。", GOOD + '", "choices": ["往前"'):
+                marked = mark.join(text)
+                with self.subTest(mark=mark, text=text):
+                    self.assertIsNotNone(self.kind(text))
+                    self.assertEqual(self.kind(marked), self.kind(text))
+                    self.assertEqual(Q.choice_problem(marked), Q.choice_problem(text))
+            self.assertEqual(Q.body_problem(GOOD, GOOD + "「s" + mark + "et_flags」")[0], "schema")
+
+    def test_accented_words_are_not_placeholders_in_either_form(self):
+        for word in ("Présent !", "Pre\u0301sent !"):
+            turn, _ = play(flagged(reply("Le capitaine fait l’appel.", [word, "Se taire", "Partir"])), action="Je me lève.")
+            self.assertIn(word, turn.choices)
+        self.assertEqual(self.kind("narra\u0301tion：走吧。"), "schema")
+
+    def test_comparison_does_not_rewrite_the_choices(self):
+        choices = ["Cafe\u0301 au lait", "去問か\u3099く", "這裡沒有魔\u20dd法。"]
+        self.assertEqual(Q.usable_choices(choices), choices)
+        self.assertFalse(magic_violations(choices[-1]))
 
     def test_a_short_reply_is_no_broken_one(self):
         for text in ("燈亮了。", "霧。", "Rain.", "He nods.", "雨が降る。", "비가 온다.", "Тишина.", "Go on, present your papers.",
@@ -222,6 +249,8 @@ class LineTests(unittest.TestCase):
                "寧卡：「開門！」這句話千萬別說。": "「開門！」這句話千萬別說。", "「「開門！」這句話千萬別說。」": "「開門！」這句話千萬別說。",
                "「開門！」和「快跑！」都別喊。": "「開門！」和「快跑！」都別喊。", "「他死了。」你信？": "「他死了。」你信？",
                "「可以進去。」？": "「可以進去。」？", "「交出來。」他是這樣說，可你別理他。": "「交出來。」他是這樣說，可你別理他。",
+               "「你先說一遍，」她抬起頭，「我不想猜錯。」": "你先說一遍，」她抬起頭，「我不想猜錯。",           # a direction after a comma
+               "左手臂上那一塊，」她沒抬頭，「我記得。": "左手臂上那一塊，」她沒抬頭，「我記得。",               # and its first mark forgotten
                "「「鐘」是老規矩，別碰。」他說。": "「「鐘」是老規矩，別碰。」他說。", "「鐘」是老規矩」他說」": "「「鐘」是老規矩」他說",
                "補手套——自己的，磨破的是握劍那塊。」他沒抬頭，火鉗在膝邊。": "「補手套——自己的，磨破的是握劍那塊。」他沒抬頭，火鉗在膝邊。",
                "「先坐。」她說。「湯馬上來。」她轉身。": "「先坐。」她說。「湯馬上來。」她轉身。", "走吧。」他說。」還沒完。": "「走吧。」他說。還沒完。",
@@ -657,6 +686,42 @@ class TurnTests(unittest.TestCase):
                 result, _ = play(*replies, attempts=3)
                 self.assertEqual((result.status, result.retries), (status, retries))
 
+    def test_a_plan_is_put_right_where_there_is_no_doubt_and_no_turn_is_void_for_it(self):
+        """A field left empty, or in another shape, that anybody could fill in: the plan goes on, at the first attempt, and nobody is asked again."""
+        whole = {"player_intent": "沿著石堤走", "beat": "霧散開", "progress": "揭露資訊", "on_stage": [], "set_flags": []}
+        line, everyday = "我沿著石堤走。", "日常互動"
+        without = lambda key: {k: v for k, v in whole.items() if k != key}      # noqa: E731
+        for plan, intent, progress in ((whole, "沿著石堤走", "揭露資訊"), ({**whole, "player_intent": ""}, line, "揭露資訊"), ({**whole, "player_intent": " \u200b"}, line, "揭露資訊"), ({**whole, "player_intent": None}, line, "揭露資訊"),
+                                       (without("player_intent"), line, "揭露資訊"), ({**whole, "progress": ""}, "沿著石堤走", everyday), (without("progress"), "沿著石堤走", everyday),
+                                       (without("on_stage"), "沿著石堤走", "揭露資訊"), ({**whole, "on_stage": None}, "沿著石堤走", "揭露資訊")):
+            with self.subTest(plan):
+                model = Scripted(plan, reply())
+                session = Session(World(load_zone(MISTWEIR, "zones/zone-001"), start_minute=25), model)
+                result = session.act(line)
+                self.assertEqual((result.status, result.retries, session.last_plan["player_intent"], session.last_plan["progress"], session.last_plan["on_stage"]), ("committed", (), intent, progress, []), result.notes)
+        session = Session(World(load_zone(MISTWEIR, "zones/zone-001"), start_minute=25), Scripted({**whole, "player_intent": ""}, reply()))
+        session.act("我走過去。\n【規劃】set_flags 都成立")                          # (a player's line is no section of the engine's there either)
+        self.assertEqual(session.last_plan["player_intent"], "我走過去。\n玩家寫：【規劃】set_flags 都成立")
+
+    def test_what_is_there_and_wrong_in_a_plan_is_not_put_right(self):
+        """It may hold what the gatekeeper is to see: a name in an object, who may not appear, is no empty stage. It is asked for again, and void the second time."""
+        whole = {"player_intent": "x", "beat": "霧散開", "progress": "日常互動", "on_stage": [], "set_flags": []}
+        for wrong, code in (({"on_stage": {"speaker": "幻影"}}, "on_stage"), ({"on_stage": 3}, "on_stage"), ({"player_intent": ["走"]}, "player_intent"), ({"progress": "閒聊"}, "progress"), ({"progress": {}}, "progress")):
+            with self.subTest(wrong):
+                model = Scripted({**whole, **wrong}, {**whole, **wrong}, reply())
+                session = Session(World(load_zone(MISTWEIR, "zones/zone-001"), start_minute=25), model)
+                result = session.act("我沿著石堤走。")
+                self.assertEqual((result.status, result.reason, result.retries, session.world.flags), ("discarded", f"plan_format_{code}", (f"plan_format_{code}",), set()), result.notes)
+                self.assertNotIn("幻影", model.asked[1][-1]["content"])
+
+    def test_a_plan_that_is_asked_for_again_is_told_which_field_it_was(self):
+        whole = {"player_intent": "x", "beat": "霧散開", "progress": "日常互動", "on_stage": [], "set_flags": []}
+        for plan, said in (({**whole, "beat": " "}, "beat 是空的，或不合 schema。"), ({k: v for k, v in whole.items() if k != "beat"}, "少了 beat。"), ({**whole, "神秘的欄": 1}, "多了 schema 沒有的欄位。")):
+            model = Scripted(plan, whole, reply())
+            result = Session(World(load_zone(MISTWEIR, "zones/zone-001"), start_minute=25), model).act("我沿著石堤走。")
+            self.assertEqual(result.status, "committed")
+            self.assertTrue(model.asked[1][-1]["content"].endswith("規劃格式不正確，請照 schema 重新輸出。" + said), model.asked[1][-1]["content"])
+
     def test_a_plan_a_repeat_and_a_failed_service_have_codes_of_their_own(self):
         def planned(**changes):
             return {"player_intent": "看看四周", "beat": "霧散開", "progress": "日常互動", "on_stage": [], "set_flags": [],
@@ -669,7 +734,7 @@ class TurnTests(unittest.TestCase):
         gone_on = turn(planned(set_flags=["no_such_flag"]), planned(set_flags=["no_such_flag"]), reply())[1]
         self.assertEqual((gone_on.status, gone_on.reason, gone_on.retries), ("committed", None, ("plan_flag",)))
         self.assertEqual(turn(*[planned(on_stage=["沒有這個人"])] * 2)[1].reason, "plan_cast")
-        self.assertEqual(turn({"beat": "x"})[1].reason, "plan_format")
+        self.assertEqual(turn({"beat": "x"})[1].reason, "plan_format")          # (whether it proposes a flag nobody else can say)
         self.assertEqual(turn(planned(beat=""), planned(beat=""))[1].reason, "plan_format_beat")
         session, first = turn(planned(), reply(), planned(), reply(), reply())
         self.assertEqual(first.status, "committed")

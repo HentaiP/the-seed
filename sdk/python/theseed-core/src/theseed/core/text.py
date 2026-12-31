@@ -322,6 +322,19 @@ def legacy_name_key(text: str) -> str:
     return " ".join(bare.casefold().split())
 
 
+#: characters of what a player writes in a fight, of its words and of what is fought and drunk, in simplified writing -> as the engine's words have them
+IN_TRADITIONAL = str.maketrans("击斩杀挡闪让开侧护备剑过挥离脱战脚们这头只个么问说讲诉请听样练习梦画势时机准袭还干冲扑滚来后举弹档御扰扫断决败继续劲奋浑猎没别会给从远转边两对动为条龙鸟鱼马猪虫狮鹰龟树兽旁贝蛎螃骑敌坏恶灵兰顾"
+                         "记刚经试忆虑犹担应该发现见觉烧顿龄药复饮吗弃绝迟话气学关范托着设万许谁猫枪",
+                         "擊斬殺擋閃讓開側護備劍過揮離脫戰腳們這頭隻個麼問說講訴請聽樣練習夢畫勢時機準襲還幹衝撲滾來後舉彈檔禦擾掃斷決敗繼續勁奮渾獵沒別會給從遠轉邊兩對動為條龍鳥魚馬豬蟲獅鷹龜樹獸旁貝蠣螃騎敵壞惡靈蘭顧"
+                         "記剛經試憶慮猶擔應該發現見覺燒頓齡藥復飲嗎棄絕遲話氣學關範託著設萬許誰貓槍")
+
+
+def as_read(name: str) -> str:
+    """A name as it is compared with a player's line in a fight (`theseed.session.fighting`), and by the audit that no two are taken for each other: folded,
+    without spaces, in one writing."""
+    return re.sub(r"\s+", "", fold_name(name)).translate(IN_TRADITIONAL)
+
+
 def _latin_or_digit(ch: str) -> bool:
     """Whether a character is a Latin letter or a digit: two of them side by side are one word."""
     return ch.isdigit() or unicodedata.name(ch, "").startswith("LATIN ")

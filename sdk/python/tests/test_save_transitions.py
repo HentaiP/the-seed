@@ -916,6 +916,40 @@ class UsableTests(SaveCase):
         self.assertEqual(session.standing(), "playing")
 
     @unittest.skipUnless(hasattr(os, "fork"), "needs fork")
+    def test_a_forked_process_can_close_while_the_parent_hands_over_the_save(self):
+        root = self.opened()
+        inside, go = threading.Event(), threading.Event()
+
+        def ask(_before):
+            inside.set()
+            go.wait(20)
+
+        worker = in_thread(lambda: root.hand_over(".lock", ask))
+        try:
+            self.assertTrue(inside.wait(10))
+            pid = os.fork()
+            if pid == 0:
+                try:
+                    root.close()
+                except BaseException:
+                    os._exit(1)
+                os._exit(0)
+            for _ in range(100):
+                done, status = os.waitpid(pid, os.WNOHANG)
+                if done:
+                    self.assertEqual(status, 0)
+                    break
+                time.sleep(0.05)
+            else:
+                os.kill(pid, 9)
+                os.waitpid(pid, 0)
+                self.fail("the child waited for the parent's handover")
+        finally:
+            go.set()
+            worker.join(10)
+        self.assertTrue(root.holds_lock(".lock"))
+
+    @unittest.skipUnless(hasattr(os, "fork"), "needs fork")
     def test_a_process_that_was_forked_waits_for_nobody_it_does_not_have(self):
         root = self.opened()
         lease, inside, go = root.take_lease(".lock"), threading.Event(), threading.Event()

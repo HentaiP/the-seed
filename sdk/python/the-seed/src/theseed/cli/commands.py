@@ -4,6 +4,7 @@
     seed audit <root> [--strict]
     seed play <zone> [--pack-root DIR] [--script FILE] [--base-url URL --model NAME] [--save DIR | --memory DIR] [...]
     seed preview <zone> [--pack-root DIR] [--no-plan] [--save DIR | --memory DIR] [...]
+    seed fights <zone> [--pack-root DIR] [--foe ID] [--weapon ID] [--wears ID]... [--times N] [--seed N]
     seed probe <zone> [--pack-root DIR] [--npc ID] [--base-url URL --model NAME] [--dry-run] [...]
     seed nexus keygen | trust-entry | export | verify | import | status | release ...   (signed v2: theseed.cli.nexus)
     seed nexus [--test | --demo | --convert AVATAR.json --target PROFILE]   (legacy v1 packets)
@@ -35,6 +36,11 @@ def _runtime(args, parser) -> int:
 def _probe(args, parser) -> int:
     from theseed.probe import boundary
     return boundary.run(args, parser)
+
+
+def _fights(args, parser) -> int:
+    from . import fights
+    return fights.run(args, parser)
 
 
 def _nexus(args, parser) -> int:
@@ -151,6 +157,18 @@ def build_parser() -> argparse.ArgumentParser:
     runtime.add_world_options(p)
     runtime.add_preview_save_options(p)
     p.set_defaults(handler=_runtime, parser=p, audit=None, strict=False, dry_run=True, script=None)
+
+    p = commands.add_parser("fights", help="fights with a zone's foes, as the engine tells them (no model)",
+                            description="Of each foe of the zone's foes.json: how often a player wins, by three ways to play, and some fights with the "
+                                        "sentences they are told in. No model is called and nothing is written.")
+    p.add_argument("zone", type=Path, help="zone directory")
+    runtime.add_pack_root(p)
+    p.add_argument("--foe", metavar="ID", help="only this one of the zone's foes")
+    p.add_argument("--weapon", metavar="ID", help="what the player holds, of the pack's items.yaml (default: nothing, where it has weapons)")
+    p.add_argument("--wears", action="append", default=[], metavar="ID", help="what the player has on, of the pack's items.yaml; may be given more than once, and the best of each part counts (default: nothing)")
+    p.add_argument("--times", type=int, default=3, metavar="N", help="how many fights of each to show, one player's, one after another (default: 3)")
+    p.add_argument("--seed", type=int, default=1, metavar="N", help="which fights: the same number, the same ones (default: 1)")
+    p.set_defaults(handler=_fights, parser=p)
 
     p = commands.add_parser("probe", help="the NPC knowledge-boundary probe (a sampling check, not proof)",
                             description="The Seed knowledge-boundary probe (sampling check, not proof)")

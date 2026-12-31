@@ -104,6 +104,8 @@ def _sessions(data: dict) -> dict:
 def _turns_of(data: dict, pid: str) -> list[dict]:
     """The records of a player's turn file, each of them theirs and of the shape the server keeps. One that is not spoils the
     file (the server sets such a one aside whole): a file put back under another player's name is nobody's to read."""
+    if data.get("player_id", pid) != pid:
+        raise ValueError("not their turn file")
     for rec in data["turns"]:
         if rec["player_id"] != pid or not all(isinstance(rec[k], str) for k in ("id", "zone", "action")) \
                 or number(rec["created_at"]) is None or rec["status"] not in ("queued", "running", *TERMINAL) \
@@ -142,7 +144,8 @@ def _world(data: dict) -> dict:
     return {"minute": minute, "seed": seed, "turn": whole(data.get("turn")), "version": whole(data.get("version")),
             "shared_flags": strings(data["shared_flags"]),
             "zones": {zid: strings(entry["world_flags"]) for zid, entry in data["zones"].items()},
-            "pack": pack.get("files") if isinstance(pack, dict) else None}
+            "pack": pack.get("files") if isinstance(pack, dict) else None,
+            "living": data["living"] if isinstance(data.get("living"), dict) else {}}
 
 
 def _server(data: dict) -> str:

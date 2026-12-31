@@ -44,6 +44,8 @@ in **saves**, and samples whether NPCs keep their knowledge limits with a **know
 | check one zone | `seed validate mypack/zones/zone-001 --pack-root mypack` | [validation-errors.md](references/validation-errors.md) |
 | check a whole pack (CI) | `seed audit mypack --strict` | [validation-errors.md](references/validation-errors.md) |
 | understand an error message | find it | [validation-errors.md](references/validation-errors.md) |
+| have the world do things by itself, or stop an event | write the optional files and fields; `seed-server play admin --data DATA event-stop` | [living-world.md](references/living-world.md) |
+| let a player fight something | write `<zone>/foes.json` (optional) | [fights.md](references/fights.md) |
 | see the requests a turn sends (a preview: no model is called) | `seed preview mypack/zones/zone-001 --pack-root mypack` | [engine-turns.md](references/engine-turns.md) |
 | play | `seed play ... --base-url URL --model NAME` | [engine-turns.md](references/engine-turns.md), [models.md](references/models.md) |
 | know why a turn was discarded | read its notes | [engine-turns.md](references/engine-turns.md) |
@@ -195,10 +197,10 @@ or persona, run again: [personas-and-probe.md](references/personas-and-probe.md)
   `does_not_know` because the prompt says so, and `seed probe` samples whether it does. Write concrete `knows` items
   (the probe asks about each one and fails an NPC that refuses) and `does_not_know` items the NPC can plausibly lack.
 - **Flags are rules.** Declare each flag in a quest (`world_flag.<name> = true` or a `flag_rules` key); express "when"
-  with `phases`, "after what" with `requires_flags`, "not both" with `excludes_flags`, "only with this person" with
+  with `phases`, "after what" with `requires_flags`, "after any of these" with `requires_any_flags`, "not both" with `excludes_flags`, "only with this person" with
   `npc_present`. The `trigger` text is what the planner reads to decide whether the action earned the flag. A flag
   that other zones read is listed in `world-pack.yaml`'s `shared_flags` with its owner zone: only the owner zone may
-  set it, and another zone reads it as `<zone_id>/<flag>` in `requires_flags`/`excludes_flags`.
+  set it, and another zone reads it as `<zone_id>/<flag>` in `requires_flags`/`requires_any_flags`/`excludes_flags`.
 - **No hidden characters.** Files under `npcs/` and `personas/` refuse invisible format characters (zero-width, bidi
   controls, ...; U+200C and U+200D excepted), raw or as YAML escapes; every YAML file refuses unpaired surrogates,
   anchors, aliases and duplicate keys.
@@ -257,6 +259,9 @@ or persona, run again: [personas-and-probe.md](references/personas-and-probe.md)
 | :--- | :--- |
 | [references/world-pack-format.md](references/world-pack-format.md) | every file of a pack, every field (type, required, limits), with the template it comes from; cycles, flag rules, budgets |
 | [references/validation-errors.md](references/validation-errors.md) | every validation message, grouped, with its meaning and fix (checked against the source) |
+| [references/trades.md](references/trades.md) | money and things: `items.yaml`, `trades.yaml`, what a turn is told of them and what the audit says |
+| [references/living-world.md](references/living-world.md) | what a world does by itself, by its clock, its weather and its flags: who is where when (`routine.json`), an NPC card of several times (`periods`), bells that ring the time (`chimes`), the weather of a day (`weather_days`), events with stages, counts and an end that always comes (`events/*.yaml`), what is still to be seen after a quest (`afterwards`) |
+| [references/fights.md](references/fights.md) | whom a player may fight in a zone (`foes.json`): the numbers, the moves and what is seen before each, and what a round does |
 | [references/engine-turns.md](references/engine-turns.md) | planner, gatekeeper, writer, commit; what voids a turn and what retries; flags, `appears_when`, `npc_present`, cycles; `--no-plan`; `seed preview`; in-game commands; golden turns |
 | [references/personas-and-probe.md](references/personas-and-probe.md) | the persona layer (frontmatter, sections, anchor table) and the boundary probe (kinds, prechecks, judge, evidence rule, verdicts, reports) |
 | [references/models.md](references/models.md) | the five capabilities, Unconfigured and Fake, the OpenAI-compatible text endpoint, keys, network rules, User-Agent, headers and `{session}`, the models file, decisions (typed questions), embeddings (base or whole URL), speech and transcription |

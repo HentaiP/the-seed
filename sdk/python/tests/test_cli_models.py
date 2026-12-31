@@ -183,6 +183,19 @@ class CommandLineTests(unittest.TestCase):
             self.assertEqual(sent(request, "X-Tenant"), ["from-option"])
             self.assertEqual(sent(request, "X-Kept"), ["kept"])
 
+    def test_the_planner_and_the_writer_of_a_file_carry_fields_of_their_own_and_an_option_replaces_them(self):
+        stub = Stub(self)
+        models = self.script.parent / "models.json"
+        models.write_text(json.dumps({"text": {"model": "m", "base_url": stub.url, "extra_body": {"top_p": 0.9}, "extra_body_by_call": {
+            "turn_plan": {"reasoning_effort": "low"}, "turn": {"thinking": {"type": "disabled"}}}}}), encoding="utf-8")
+        keys = ("top_p", "reasoning_effort", "thinking")
+        for options, told in (((), [(0.9, "low", None), (0.9, None, {"type": "disabled"})]),
+                              (("--extra-body", '{"top_p": 0.5}'), [(0.5, None, None)] * 2)):
+            stub.requests.clear()
+            code, _, err = self.play(stub, "--models", str(models), *options)
+            self.assertEqual(code, 0, err)
+            self.assertEqual([tuple(request["body"].get(key) for key in keys) for request in stub.requests], told)
+
     def test_the_headers_of_a_file_that_gives_no_host_are_never_sent(self):
         """The file gives the text model headers but no host: the host --base-url gives is not one the file gave them
         for, so its key must be named and the file's headers stay behind; the --header options still go."""

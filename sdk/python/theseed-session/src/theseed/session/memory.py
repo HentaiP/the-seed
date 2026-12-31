@@ -29,12 +29,13 @@ world's (RFC-0003 §2.3).
 from __future__ import annotations
 
 from theseed.core.ids import NAME_RE
-from theseed.core.text import dump_json, has_visible_text, report_text
-from theseed.memory import MAX_TEXT_CHARS, SPOKEN, MemoryEvent, is_echo
+from theseed.core.text import dump_json, has_visible_text, name_in, report_text, safe_line
+from theseed.memory import MAX_TEXT_CHARS, SPOKEN, MemoryEvent, TierPolicy, is_echo
 from theseed.memory.events import MAX_ACTORS, MAX_FLAGS, NARRATED_MAX_IMPORTANCE
+from theseed.memory.stores import _is_zone_id
 from theseed.world.state import World, canonical_speaker, phase_at
 
-from .gate import OWN_BEAT
+from .gate import engine_beat
 from .speech import clean_line
 
 IMPORTANCE_FLAG = 8          # the NPC saw the engine establish a world flag
@@ -50,6 +51,13 @@ SCENE_CHARS = 200            # how much of the narration a scene keeps without a
 CORE_PROMPT_CHARS = 1200     # how much of the core impressions a block carries
 
 
+def vendor_warnings(policy: TierPolicy, zones) -> list[str]:
+    """Check the active store's policy, which may override both the pack and the host's tiers."""
+    return [f"VENDOR {safe_line(npc_id)} keeps no memory: give it a zone_id that can name a memory directory"
+            for npc_id in sorted({npc.id for zone in zones for npc in zone.npcs})
+            if policy.rule(npc_id).zone_scoped and not _is_zone_id(policy.zone_of(npc_id))]
+
+
 def _text(value: str) -> str | None:
     """`value` as one line a reader sees, cut to fit an event; None when nothing visible is left."""
     text = report_text(value)
@@ -63,8 +71,8 @@ def _names(npc) -> tuple[str, ...]:
 
 
 def _trigger(world: World, flag: str) -> str | None:
-    """The trigger the quest file of `flag` declares, as far as the player may be told it (`World.trigger_of`), None without one."""
-    trigger = world.trigger_of(flag)
+    """The trigger the quest file of `flag` declares, None without one: as it was told when the turn set the flag (`World.brought`)."""
+    trigger = world.brought[flag] if flag in world.brought else world.trigger_of(flag)
     return trigger if isinstance(trigger, str) and trigger.strip() else None
 
 
@@ -86,7 +94,7 @@ def appears_to_some(world: World, npc) -> bool:
     """Whether an NPC appears to some players alone: its `appears_when` names, to begin or to end it, a `player` scope
     flag (a personal flag of its zone, or a `<zone_id>/<flag>` whose owner's rule is `scope: player`, the default). Such an NPC is never named in
     public content (RFC-0003 §2.3): another player could not have met it."""
-    return any(world.rule_scope(flag) != "world" for flag in (*(npc.requires_flags or ()), *npc.until_flags))
+    return any(world.rule_scope(flag) != "world" for flag in (*npc.waits_for, *npc.until_flags))
 
 
 def turn_events(world: World, *, turn: int, minute: int, cast: set[str], records, player_input: str, plan: dict | None,
@@ -116,7 +124,7 @@ def turn_events(world: World, *, turn: int, minute: int, cast: set[str], records
         line = clean_line(entry.get("line", "")) if isinstance(entry.get("line"), str) else ""
         if npc is not None and has_visible_text(line):
             spoken.setdefault(npc.id, []).append(line)
-    narrated = plan.get("beat", "") if plan and plan.get("beat") != OWN_BEAT else report_text(scene.get("narration", ""))[:SCENE_CHARS]
+    narrated = plan.get("beat", "") if plan and not engine_beat(plan.get("beat")) else report_text(scene.get("narration", ""))[:SCENE_CHARS]
     public_cast = {i for i in cast if i in by_id and not appears_to_some(world, by_id[i])}
     player = _text(f"玩家說：「{player_input}」")
     out: list[MemoryEvent] = []
@@ -180,7 +188,7 @@ def turn_events(world: World, *, turn: int, minute: int, cast: set[str], records
         if mine:
             add(npc_id, "narrated", "said", _text("我說：" + "".join(f"「{line}」" for line in mine)), IMPORTANCE_SAID,
                 (npc_id,))
-        named = any(name and name in player_input for name in _names(npc))
+        named = any(name_in(name, player_input) for name in _names(npc))
         add(npc_id, "told", "utterance", player, IMPORTANCE_TOLD_NAMED if named else IMPORTANCE_TOLD, ("player", npc_id))
         for other, lines in sorted(spoken.items()):
             if other != npc_id and other in by_id:
@@ -197,7 +205,7 @@ def speaker_of(event: MemoryEvent) -> str | None:
 def recall_text(player_input: str, plan: dict | None, names: list[str]) -> str:
     """What a recall looks for: the player's input, the validated beat (with a plan) and the names on stage."""
     parts = [player_input]
-    if plan and plan.get("beat") != OWN_BEAT:
+    if plan and not engine_beat(plan.get("beat")):
         parts.append(str(plan.get("beat", "")))
     parts += names
     return " ".join(p for p in parts if p)

@@ -71,6 +71,18 @@ class UntilCase(KnownCase):
 
 
 class EndTests(UntilCase):
+    def test_restoring_the_owner_restores_both_names_of_a_shared_flag(self):
+        world = World(self.zones["zone-a"])
+        world.shared_flags.add("zone-b/other")
+        before = world.snapshot()
+        self.assertEqual(world.commit_flags(["keepsake_received"], set()), (["keepsake_received"], []))
+        after = world.snapshot()
+        for snapshot, held in ((before, False), (after, True)):
+            world.restore(snapshot)
+            self.assertEqual(world.ref_is_set("keepsake_received"), held)
+            self.assertEqual(world.ref_is_set("zone-a/keepsake_received"), held)
+            self.assertTrue(world.ref_is_set("zone-b/other"))
+
     def test_a_refused_preview_cannot_drop_the_proposal(self):
         s = Session(World(self.zones["zone-a"]), script(*LIT))
         context = s._output_context
@@ -488,8 +500,19 @@ class DepartedTests(UntilCase):
                                  ("harbor_bell_rung",))
                 asked = self.told(w)[2].calls[0]["messages"]
                 self.assertEqual(json.loads(next(m["content"] for m in asked if m["role"] == "assistant")),
-                                 {"player_intent": sent, "beat": sent, "progress": "推進劇情", "on_stage": [], "set_flags": ["harbor_bell_rung"]})
+                                 {"player_intent": sent, "beat": sent, "progress": "推進劇情", "on_stage": [], "set_flags": ["harbor_bell_rung"],
+                                  "from_memory": []})                 # (a world whose NPCs keep memory: `FROM_MEMORY`)
                 self.assertIn('{"成立旗標":["harbor_bell_rung"],"實際在場":[]}', asked[-1]["content"].replace(" ", ""))
+
+    def test_who_was_to_remember_something_is_a_list_of_people_too(self):
+        self.guard(until=["harbor_bell_rung"])
+        self.reload()
+        w = self.make_world(save=False)
+        asks = plan("守門人想了想", ["守門人"], ["harbor_bell_rung"])
+        asks["from_memory"] = ["守門人"]
+        self.assertTrue(self.act(w, [asks, scene("有人敲響了港鐘，灰衣人退到一旁。", ["守門人"])]).committed)
+        kept = json.loads(next(m["content"] for m in self.told(w)[2].calls[0]["messages"] if m["role"] == "assistant"))
+        self.assertEqual((kept["on_stage"], kept["from_memory"]), ([], []))
 
     def test_a_name_no_card_has_any_more_is_in_no_list_of_people(self):
         """On stage without a word, gone, and given another name by the pack: neither is told."""

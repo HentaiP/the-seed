@@ -4,8 +4,15 @@
 
 const BUILD = '';                                             // written into index.html, shell.css, start.js and here by deploy_files.py
 const TRIED = 'seed.shell.build';
+const STYLE_MS = 20000;                                       // how long a style is waited for that says neither that it came nor that it did not
 
 const sheet = () => getComputedStyle(document.documentElement).getPropertyValue('--build').trim().replace(/^["']|["']$/g, '');
+
+/** The styles are here, or will not come. WebKit runs this before they are: then the page would be taken for one of two builds. */
+const styled = () => Promise.all([...document.querySelectorAll('link[rel="stylesheet"]')].filter((link) => link.sheet === null).map((link) => new Promise((ok) => {
+  const timer = setTimeout(ok, STYLE_MS);
+  for (const type of ['load', 'error']) link.addEventListener(type, () => { clearTimeout(timer); ok(); });
+})));
 
 /** Load the page again, twice in five minutes at most, whichever builds there were. False: that was done, or it cannot be known. */
 function onceMore() {
@@ -34,7 +41,7 @@ function wayOut() {
   again.onclick = () => window.location.reload();
   const text = document.createElement('a');
   text.className = 'btn';
-  text.textContent = '到文字版';
+  text.textContent = '文字版';
   text.setAttribute('href', '/');
   const box = document.createElement('main');
   box.className = 'way-out';
@@ -43,6 +50,7 @@ function wayOut() {
 }
 
 try {
+  await styled();
   if ((document.documentElement.dataset.build ?? null) !== BUILD || sheet() !== BUILD) throw new Error('page, style and program are of different builds');
   const shell = await import('./start.js');
   if (shell.BUILD !== BUILD) throw new Error('the programs are of different builds');

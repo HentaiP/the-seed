@@ -15,11 +15,12 @@ import re
 import stat
 import threading
 import time
-import urllib.parse
 from pathlib import Path
 
 from theseed.core.text import display_text, json_nesting_exceeds, safe_line
 from theseed.fs import PackRoot
+
+from theseed_server.settings import http_url
 
 from .settings import Settings, Source
 
@@ -40,7 +41,7 @@ ACCESS_RE = re.compile(r"\A(?P<address>\S+) (?P<rest>(?:GET|HEAD|POST|PUT|PATCH|
 FAILED_RE = re.compile(r"\A(?P<address>\S+) (?P<rest>(?:GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS|-) \S+ failed: .*|"
                        r"the connection failed: .*)\Z")
 TROUBLE_RE = re.compile(r"cannot|could not|failed|failure|stopped at|stopped part way|damaged|unreadable|set_aside|"
-                        r"unchecked|not checked|interrupted|left before this start|was voided: (?:internal|model_unavailable)")
+                        r"unchecked|not checked|interrupted|left before this start|takes no more calls|was voided: (?:internal|model_unavailable)")
 
 
 def one_line(text) -> str:
@@ -190,8 +191,10 @@ class Health:
     the server audit its world pack anew, and it may take five to say so (`theseed_server.settings`)."""
 
     def __init__(self, url: str, *, ttl: float = 20.0, timeout: float = 8.0):
-        parts = urllib.parse.urlsplit(url)
-        self.host, self.port = parts.hostname, parts.port or 80
+        parts = http_url(url)
+        if parts is None or parts.scheme != "http":
+            raise ValueError("invalid health URL")
+        self.host, self.port = parts.hostname, 80 if parts.port is None else parts.port
         self.ttl, self.timeout = ttl, timeout
         self.lock = threading.Lock()
         self.kept: tuple[float, str] | None = None

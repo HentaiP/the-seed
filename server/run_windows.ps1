@@ -487,6 +487,8 @@ function Assert-NoReparsePoint {
 # one of them (all, write, read).
 $Reach = 0x1 -bor 0x2 -bor 0x4 -bor 0x40 -bor 0x10000 -bor 0x40000 -bor 0x80000 -bor 0x10000000 -bor 0x40000000 -bor [int]::MinValue
 
+$AllowNotice = 'The launcher checks Allow entries even if a Deny entry blocks access. Remove the Allow entry for other accounts, not the Deny entry.'
+
 function Get-Others([string]$Path) {
     # Who else an Allow entry of $Path's access list lets read or change it ($Reach), $Path itself or what it will hold,
     # besides you, SYSTEM, Administrators, CREATOR OWNER and OWNER RIGHTS (owners checked first): one object per SID,
@@ -596,11 +598,11 @@ if ($known.Count -gt 0) {
     foreach ($item in $known) {
         $who = ($item.Others | ForEach-Object { "$(Get-AccountName $_.Sid) ($($_.Sid))" }) -join ", "
         if ($item.Path -ne $SecretsPath -and $item.Path -ne $TokenPath) {
-            [Console]::Error.WriteLine("${Name}: $($item.Path) lets others read or change it ($who), so what it holds may be known to them already; nothing was started.")
+            [Console]::Error.WriteLine("${Name}: An Allow entry on $($item.Path) lets others read or change it ($who), so what it holds may be known to them already; nothing was started. $AllowNotice")
         } elseif ($tokenThere) {
-            [Console]::Error.WriteLine("${Name}: $($item.Path) lets others read or change it ($who), so the token in $TokenPath may be known to them already; nothing was started.")
+            [Console]::Error.WriteLine("${Name}: An Allow entry on $($item.Path) lets others read or change it ($who), so the token in $TokenPath may be known to them already; nothing was started. $AllowNotice")
         } else {
-            [Console]::Error.WriteLine("${Name}: $($item.Path) lets others read or change it ($who), and the token would be made there; nothing was started.")
+            [Console]::Error.WriteLine("${Name}: An Allow entry on $($item.Path) lets others read or change it ($who), and the token would be made there; nothing was started. $AllowNotice")
         }
     }
     [Console]::Error.WriteLine("A secrets directory, or anything in it, that lets others in is never repaired or used again, -ProtectData included.")
@@ -654,7 +656,7 @@ function Assert-ErasureAncestors {
         foreach ($rule in $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {
             if ($rule.AccessControlType -ne "Allow" -or ($rule.PropagationFlags -band [System.Security.AccessControl.PropagationFlags]::InheritOnly)) { continue }
             if (([int]$rule.FileSystemRights -band $replace) -and ($owners -notcontains $rule.IdentityReference.Value) -and $rule.IdentityReference.Value -ne "S-1-3-4") {
-                Stop-Script "$path lets others replace a directory above the erasure log; nothing was started"
+                Stop-Script "An Allow entry on $path lets others replace a directory above the erasure log; nothing was started. $AllowNotice"
             }
         }
         $parent = $parent.Parent
@@ -705,7 +707,7 @@ function Assert-ErasureHeld([switch]$OwnEntries) {
     if ($open.Count -eq 0) { return }
     foreach ($item in $open) {
         $who = ($item.Others | ForEach-Object { "$(Get-AccountName $_.Sid) ($($_.Sid))" }) -join ", "
-        [Console]::Error.WriteLine("${Name}: $($item.Path) lets others read or change it ($who), whatever the directory's own access list says; nothing was started.")
+        [Console]::Error.WriteLine("${Name}: An Allow entry on $($item.Path) lets others read or change it ($who), whatever the directory's own access list says; nothing was started. $AllowNotice")
     }
     [Console]::Error.WriteLine("Whoever can write there can have a restore delete what players did: see that nobody else did, then make each yours alone (you, SYSTEM and Administrators) with its command in PowerShell (-ProtectData does not):")
     foreach ($item in $open) { [Console]::Error.WriteLine("  $(Format-Command $item.Arguments)") }
@@ -726,7 +728,7 @@ if ($Erasure) {
     $erasureExposed = Get-ErasureExposure $ErasurePath
     if ($null -ne $erasureExposed -and -not $ProtectData) {
         $who = ($erasureExposed.Others | ForEach-Object { "$(Get-AccountName $_.Sid) ($($_.Sid))" }) -join ", "
-        [Console]::Error.WriteLine("${Name}: $ErasurePath lets others read or change it ($who), and the erasure log is kept there; nothing was started.")
+        [Console]::Error.WriteLine("${Name}: An Allow entry on $ErasurePath lets others read or change it ($who), and the erasure log is kept there; nothing was started. $AllowNotice")
         [Console]::Error.WriteLine("Make it yours alone (you, SYSTEM and Administrators) with this one command in PowerShell, or run again with -ProtectData:")
         [Console]::Error.WriteLine("  $(Format-Command $erasureExposed.Arguments)")
         exit 2
@@ -737,7 +739,7 @@ if ($exposed.Count -gt 0) {               # only the data directory can be here 
     $exposedData = @($exposed | Where-Object { $_.Path -eq $DataPath })[0]
     $who = ($exposedData.Others | ForEach-Object { "$(Get-AccountName $_.Sid) ($($_.Sid))" }) -join ", "
     if (-not $ProtectData) {
-        [Console]::Error.WriteLine("${Name}: $($exposedData.Path) lets others read or change it ($who), and the token is kept there; nothing was started.")
+        [Console]::Error.WriteLine("${Name}: An Allow entry on $($exposedData.Path) lets others read or change it ($who), and the token is kept there; nothing was started. $AllowNotice")
         [Console]::Error.WriteLine("Make it yours alone (you, SYSTEM and Administrators) with this one command in PowerShell, or run again with -ProtectData:")
         [Console]::Error.WriteLine("  $(Format-Command $exposedData.Arguments)")
         exit 2

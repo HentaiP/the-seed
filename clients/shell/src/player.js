@@ -2,7 +2,6 @@
 // sent, and what is kept when the page has to be left to sign in. No elements.
 
 import { createBridge } from '../../bridge3d/src/bridge.js';
-import { oneLine } from '../../bridge3d/src/turn-text.js';
 import { TURN_EVENTS, createConversations } from '../../bridge3d/src/conversations.js';
 import { describeEnded } from './delivery.js';
 import { KEPT_MS, createKept } from './kept.js';
@@ -11,7 +10,13 @@ const LEAVING_MS = 10000;
 const SIGNED = new Set(['ready', 'consent', 'no_character', 'not_member']);        // the server said who it is
 const OUT = new Set(['login']);                                    // it said that nobody is
 
-export function createPlayer({ zone, names, returnTo = null, store = null, storeKey = '', wall = () => Date.now(), visible = () => document.visibilityState === 'visible', toast = () => {}, back = () => {}, turn = () => {}, bridge: options = {} }) {
+/**
+ * `zone`: of the scene, or a function that says it, of one with several. `names`: the characters, and of such a scene a Map of each
+ * to their zone. `along()`: the player walked into another zone, and their character is on its way.
+ */
+export function createPlayer({ zone, zones, names, along = () => false, returnTo = null, store = null, storeKey = '', wall = () => Date.now(), visible = () => document.visibilityState === 'visible', toast = () => {}, back = () => {}, turn = () => {}, bridge: options = {} }) {
+  const here = typeof zone === 'function' ? zone : () => zone;
+  const all = names instanceof Map ? [...names.keys()] : names;
   const tab = createKept(store, storeKey);
   const kept = tab.read(wall());
   const sending = new Set();                                  // words taken from the input, and what became of them is not known yet
@@ -20,17 +25,18 @@ export function createPlayer({ zone, names, returnTo = null, store = null, store
   let warned = false;                                         // told that the tab cannot keep the words: the next press leaves
   let cutOff = null;                                          // what of ENDED (delivery.js)
   // Words that came with turns are that player's, and wait (`theirs`) until the server says it is them; others are of whoever wrote them here
-  const book = createConversations({ names, zone, guests: true, kept: kept?.guest ?? (kept?.turns ? null : kept?.words ?? null), theirs: kept?.turns ? kept.words : null });
-  const bridge = createBridge({ npcNames: names, visible, recall: kept?.turns ? { ...kept.turns, until: kept.at + KEPT_MS } : null, now: wall, ...options });
+  const book = createConversations({ names, zones, zone: here(), guests: true, kept: kept?.guest ?? (kept?.turns ? null : kept?.words ?? null), theirs: kept?.turns ? kept.words : null });
+  const bridge = createBridge({ npcNames: all, visible, onSending: saveHidden, recall: kept?.turns ? { ...kept.turns, until: kept.at + KEPT_MS } : null, now: wall, ...options });
   let leaving = false;                                        // what is kept is for the next page: this one takes nothing of it away
   let signed = false;                                         // somebody is signed in, as far as the server said last
   let waits = null;                                           // takes away what was said about waiting
   // What the server says of the turns and of who is here goes through the record first, and then to the page (`turn`), one
   // after another. Of an `identity` the page also hears whether a draft was put away
   for (const type of TURN_EVENTS) bridge.on(type, (e) => {
-    const wrote = type === 'identity' && book.owned && names.some((name) => book.draft(name).text.trim());
+    const wrote = type === 'identity' && book.owned && all.some((name) => book.draft(name).text.trim());
     if (type === 'identity' && book.owned) keptAt = wall();
     const who = book.event(type, e);
+    if (type === 'turn-failed' || (type === 'turn-progress' && e.retryCode)) saveHidden();
     turn(type, e, type === 'identity' ? wrote : who);
   });
   bridge.on('state', ({ status }) => {
@@ -44,7 +50,8 @@ export function createPlayer({ zone, names, returnTo = null, store = null, store
       keptAt = null;
       if (!book.owned) back(book.confirm());
     }
-    if (!leaving) tab.drop();
+    // While nobody looks a phone may take the page away without a word: then the tab goes on keeping it, as new as it is
+    if (!leaving) { if (visible()) tab.drop(); else put(unfinished(true)); }
   });
   /** The page goes now, or in a moment. Does it not after all, everything is as before. */
   let leavingT = null;
@@ -52,42 +59,45 @@ export function createPlayer({ zone, names, returnTo = null, store = null, store
   function stays() { clearTimeout(leavingT); if (!leaving) return; leaving = false; if (signed) tab.drop(); }
   /**
    * What is not finished, as the tab keeps it, or null: the turns and unsent words of the player who is or was here, and
-   * apart from them what a guest wrote. `out`: also the words that are on their way, as a draft, which goes when the turn
-   * turns out to be there.
+   * apart from them what a guest wrote. A submission already travels in bridge.remember().
    */
   function unfinished(out = false) {
     const at = signed && book.owned ? wall() : keptAt ?? wall();
     const turns = bridge.remember(at + KEPT_MS);
     let words = book.owned ? book.unsent() : book.aside;
     if (book.owned && !turns) return null;                    // (it cannot be said whose they are)
-    if (out && turns) for (const { name, mode, text } of sending) {
+    if (out && turns) for (const { name, mode, text, beside, submissionId } of sending) {
+      if (beside || words?.drafts.some(([n]) => n === name)) continue;
+      if (submissionId != null && !turns.unsettled.some((e) => e.id === submissionId && e.refused)) continue;
       words ??= { drafts: [], failed: [] };
-      if (words.drafts.some(([n]) => n === name)) continue;
-      const sent = mode === 'talk' ? oneLine(text) : text.trim();
-      const e = turns.unsettled.find((x) => x.kind === mode && (x.npc ?? x.near) === name && x.words === sent);
-      words.drafts.push([name, { mode, text, from: e ? { ids: [e.id], mode, text } : null }]);
+      const from = submissionId == null ? null : { ids: [submissionId], mode, text };
+      words.drafts.push([name, { mode, text, from }]);
     }
     const guest = book.owned ? null : book.unsent();
     const theirs = turns && (words || turns.open.length || turns.unsettled.length);
     if (!theirs) return guest ? { at: guestAt ?? wall(), turns: null, words: guest, guest: null } : null;
     return { at, turns, words, guest: guest && { at: guestAt ?? wall(), words: guest } };
   }
+  function saveHidden() { if (!leaving && !visible()) put(unfinished(true)); }
   const put = (x) => { if (!x) { tab.drop(); return true; } if (!tab.write(x)) return false; if (!book.owned) guestAt = x.guest?.at ?? (x.turns ? null : x.at); return true; };
 
   return {
-    bridge, book, zone,
+    bridge, book,
+    get zone() { return here(); },
     /** What is missing before the player can speak here, or null. */
     get need() {
       const s = bridge.state;
       switch (s.status) {
-        case 'ready': return s.zone?.id === zone ? null : 'travel';
+        case 'ready': return along() ? 'moving' : s.zone?.id === here() ? null : 'travel';          // (first the way: one that is under way may take them out of here)
         case 'no_character': return 'name';
         case 'login': case 'not_member': case 'consent': case 'offline': return s.status;
         default: return 'connecting';
       }
     },
     /** The zone was reached without the way there: nothing after it opens. */
-    get direct() { return Boolean(bridge.state.travel?.destinations.find((d) => d.zoneId === zone)?.direct); },
+    /** They have been somewhere else before: somebody new has no progress yet to wonder about. */
+    get climbs() { return Boolean(bridge.state.travel?.destinations.some((d) => d.visited)); },
+    get direct() { return Boolean(bridge.state.travel?.destinations.find((d) => d.zoneId === here())?.direct); },
     cut(what) { cutOff = what; },
     /** Something is written: a guest's words are as new as that. */
     writes() { guestAt = null; },
@@ -98,8 +108,8 @@ export function createPlayer({ zone, names, returnTo = null, store = null, store
     },
     get left() { return cutOff === null ? '' : describeEnded(cutOff, !returnTo || tab.works); },
     /** With whom the player has something written that was not sent, as far as this page may show it. */
-    get drafts() { return names.filter((name) => book.draft(name).text.trim()); },
-    /** The browser takes the page away (loaded again, closed, another address), and nothing can be asked any more. */
+    get drafts() { return all.filter((name) => book.draft(name).text.trim()); },
+    /** The browser takes the page away (loaded again, closed, another address), or may from now on: it is not looked at. */
     hide() { put(unfinished(true)); },
     /** The page is not left after all. */
     stays,
@@ -116,7 +126,7 @@ export function createPlayer({ zone, names, returnTo = null, store = null, store
       if (warned) return true;
       warned = true;
       const own = new Set([x.words, x.guest?.words].flatMap((w) => [...(w?.drafts ?? []).map(([, d]) => d.text), ...(w?.failed ?? []).map((r) => r.words)]).concat((x.turns?.unsettled ?? []).map((e) => e.words)));
-      toast(`離頁將遺失${own.size ? ` ${own.size} 段` : ''}未完成的內容。再按一次離開。`, 'ask');
+      toast(`離頁會遺失${own.size ? ` ${own.size} 段` : ''}未完成內容。\n再按一次離開。`, 'ask');
       return false;
     },
   };

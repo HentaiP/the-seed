@@ -7,6 +7,11 @@
     seed-server play admin --data DATA pause | resume         new turns, moves and characters are refused (503
                                                               world_paused) or taken again
     seed-server play admin --data DATA move PLAYER ZONE       put a player in a zone
+    seed-server play admin --data DATA world                  the day, the hour and the weather of every zone, and the events
+    seed-server play admin --data DATA event-start EVENT      begin an event of the pack now
+    seed-server play admin --data DATA event-stop             stop the event that is on: it closes, or is over at once
+    seed-server play admin --data DATA weather ZONE DAY ID    give a day of the world a weather (DAY: its number, today, or +N;
+                                                              ID: -, to take it back)
     seed-server play admin --data DATA delete-actions PLAYER  a player's request to delete their data: turn records,
                                                               support conversation, their set-aside copies,
                                                               dialogue history, NPC memories
@@ -53,7 +58,7 @@ and was carried out says that this was looked at (`"bound": true`: a server of b
 commands (another one at every start; the file goes at a stop); `until` the time (seconds since the epoch) by which it is
 to be begun; `character` which character the player had, if any (`character_mark`). Each is judged when the command is
 begun, the player held still, and any that does not hold refuses it with nothing changed: `server_restarted`, `expired`,
-`character_changed`, or `not_understood` for one this server does not know. So what a person confirmed on a page a minute
+`character_changed`, `event_changed` (of an `event-stop`, whose `event` says which event it is to stop: `event_mark`), or `not_understood` for one this server does not know. So what a person confirmed on a page a minute
 ago is done to that character, by the server they saw, soon, or not at all.
 """
 
@@ -94,10 +99,11 @@ LONGEST_WAIT = 220                      # seconds one of them may wait: a turn's
 CLI_WAIT = 300.0                        # so the CLI waits longer than that for an answer
 NOT_STARTED = "not started: the server is stopping; give it again once it runs"
 LONGEST_UNTIL = 600.0                   # how far ahead `until` may be: a command is given for now, not for some day
-ONLY = ("server", "until", "character")
+ONLY = ("server", "until", "character", "event")
 DONE_SECONDS = 86400                    # an answer nobody collected is removed this long after it was written
 COMMANDS = {"reset": ("player",), "notice": ("text",), "pause": (), "resume": (), "move": ("player", "zone"),
-            "delete-actions": ("player",), "revoke-sessions": ("player",), "players": (), "consenting": (), "unfinished": ()}
+            "delete-actions": ("player",), "revoke-sessions": ("player",), "players": (), "consenting": (), "unfinished": (),
+            "world": (), "weather": ("zone", "day", "weather"), "event-start": ("event",), "event-stop": ()}
 
 
 def character_mark(player_id: str, rec: dict) -> str:
@@ -114,6 +120,14 @@ def character_mark(player_id: str, rec: dict) -> str:
     else:
         of = ["made", character.get("created_at"), character.get("name")]
     return hashlib.sha256(json.dumps([player_id, *of], ensure_ascii=False).encode("utf-8", "replace")).hexdigest()[:32]
+
+
+def event_mark(zone_id: str, event: dict) -> str:
+    """Which event is on, told from what the world keeps of it (`living.event`): an opaque value, another one for another event, for the same
+    one begun again, in the same minute too (`run` counts them, and is saved), and for one a host has stopped since, for a second stop ends
+    what the first left to close."""
+    of = ["event", zone_id, event["id"], event["run"], bool(event.get("stopped"))]
+    return hashlib.sha256(json.dumps(of, ensure_ascii=False).encode("utf-8", "replace")).hexdigest()[:32]
 
 
 class ServerLock:
@@ -193,6 +207,16 @@ def _inbox_lock(root: SaveRoot, *, timeout: float = LOCK_TIMEOUT):
         yield
 
 
+def from_cli(root: SaveRoot, path: str) -> bool:
+    """Only new CLI records have this prefix. Unknown or unreadable records still need an audit lookup."""
+    prefix = b'{"source":"cli",'
+    try:
+        with root.opened_alone(path) as f:
+            return f.read(len(prefix)) == prefix
+    except OSError:
+        return False
+
+
 def take_back(root: SaveRoot, name: str) -> bool:
     """Withdraw a command before it is claimed. A removal by handle could otherwise follow a rename into taken/."""
     with _inbox_lock(root):
@@ -236,6 +260,7 @@ class Inbox:
         #: the commands a stop left claimed that are not answered yet; None until `taken/` could be listed: nothing is claimed
         #: before, for it would be taken for one of them
         self.interrupted: list[str] | None = None
+        self.blocked: str | None = None
         self.said: set[str] = set()               # what failed and is tried again was said once: a listing ("") or an answer
         #: the commands that were there when this start first listed the inbox, and that it has not come to yet; None until
         #: then: nothing is carried out before it is known what was there
@@ -330,6 +355,8 @@ class Inbox:
         answered as interrupted by the next start: never passed over in silence, nor run again."""
         try:
             self.root.makedirs(DONE)
+            if from_cli(self.root, f"{TAKEN}/{name}"):
+                answer = {"source": "cli", **answer}
             self.root.write_atomic(f"{DONE}/{name}", encode(answer))
         except OSError as failure:
             if name not in self.said:
@@ -395,18 +422,30 @@ class Inbox:
             return
         if self.earlier is None:
             self.earlier = set(names)
+        if not names or self.blocked != names[0]:
+            self.blocked = None
         for name in names[:MAX_COMMANDS]:
+            locking = False
             try:
                 self.root.makedirs(TAKEN)
+                locking = True
                 with _inbox_lock(self.root, timeout=0):
-                    os.replace(self.root.path / INBOX / name, self.root.path / TAKEN / name)
-            except TimeoutError:
-                return                              # a withdrawal: try again in order next tick
-            except FileNotFoundError:               # whoever left it took it back (the GM console's "cancel")
-                continue
+                    locking = False
+                    try:
+                        os.replace(self.root.path / INBOX / name, self.root.path / TAKEN / name)
+                    except FileNotFoundError:
+                        if self.root.look(f"{INBOX}/{name}") is None:
+                            continue                    # withdrawn
+                        raise
             except OSError as failure:
-                service.log(f"an operator command could not be taken from the inbox: {type(failure).__name__}")
-                return                              # never carried out unless claimed
+                if locking and isinstance(failure, TimeoutError):
+                    return                              # a withdrawal holds the lock
+                if self.blocked != name:
+                    self.blocked = name
+                    service.log(f"an operator command could not be taken from the inbox: {name} ({type(failure).__name__}); "
+                                "queue blocked, retrying in order")
+                return
+            self.blocked = None
             earlier = name in self.earlier
             self.earlier.discard(name)
             try:
@@ -459,9 +498,10 @@ def _still(service, command: dict, player: str | None):
         return None
     only, good = command["only"], {"server": lambda v: isinstance(v, str), "character": lambda v: isinstance(v, str)
                                    and player is not None, "until": lambda v: isinstance(v, (int, float))
-                                   and not isinstance(v, bool) and math.isfinite(v)}
+                                   and not isinstance(v, bool) and math.isfinite(v),
+                                   "event": lambda v: isinstance(v, str) and command["command"] == "event-stop"}
     if not isinstance(only, dict) or not only or set(only) - set(ONLY) or not all(good[k](v) for k, v in only.items()):
-        raise ValueError(f"not_understood: `only` holds {', '.join(ONLY)} (a player's command alone), and nothing else")
+        raise ValueError(f"not_understood: `only` holds {', '.join(ONLY)} (each of the command it is about), and nothing else")
 
     def still() -> None:
         if "server" in only and only["server"] != service.inbox.server:
@@ -506,6 +546,15 @@ def execute(service, command: dict):
         return {"player": args["player"], "sessions": service.revoke_sessions(args["player"])}
     if name == "consenting":
         return service.consenting_players()
+    if name == "world":
+        return service.world_now()
+    if name == "event-start":
+        return service.start_event(args["event"])
+    if name == "event-stop":
+        # (`only`'s event is compared by the world in the change that stops it: here another could begin between the two)
+        return service.stop_event((command.get("only") or {}).get("event"))
+    if name == "weather":
+        return service.give_weather(args["zone"], args["day"], None if args["weather"] == "-" else args["weather"])
     if name == "unfinished":
         return service.unfinished_work()
     with service.lock:
@@ -558,6 +607,17 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("revoke-sessions", help="end every session of a player (they sign in again)")
     p.add_argument("player", help="p_<id>, discord:<user id> or name:<character name>")
     sub.add_parser("players", help="list the players: id, Discord user id, character name, membership")
+    sub.add_parser("world", help="the day of the world, the hour and the weather of every zone, the event that is on and "
+                                  "every event of the pack. Read only")
+    p = sub.add_parser("event-start", help="begin an event of the pack now, for everybody, whatever it waits for by itself")
+    p.add_argument("event", help="the id of the event (`world` lists them), or <zone id>/<event id>")
+    sub.add_parser("event-stop", help="stop the event that is on, whatever stage it is at: it goes to its closing stage, or, where it "
+                                      "has none or is there already, is over at once")
+    p = sub.add_parser("weather", help="give a day of the world a weather, for everybody: it goes over the zone's own")
+    p.add_argument("zone", help="a zone id of the pack")
+    p.add_argument("day", help="the number of the day (`world` says which it is), today, or +N for N days from now")
+    p.add_argument("weather", help="the id of a weather of the zone (its weather_cycle, its special_weather), or - to take back what "
+                                   "was given")
     sub.add_parser("consenting", help="list the player ids whose data may be collected to improve the world (their "
                                       "last answer was yes, to the current play.consent.version); none while "
                                       "play.consent is off. Read only")
@@ -569,6 +629,17 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _print_answer(result, out) -> None:
+    text = json.dumps(result, ensure_ascii=False, indent=2)
+    encoding = getattr(out, "encoding", None)
+    if encoding and encoding != "utf-8":
+        try:
+            text.encode(encoding)
+        except UnicodeEncodeError:
+            text = json.dumps(result, indent=2)
+    print(text, file=out)
+
+
 def _unfinished(root: SaveRoot, wait: float, out, err) -> int:
     """`unfinished`: the answer of the server that runs, or, with none, what the files say. Whoever steps back to an earlier version
     goes by its exit status, so 0 is said of nothing but an answer that there are none."""
@@ -578,7 +649,7 @@ def _unfinished(root: SaveRoot, wait: float, out, err) -> int:
         if not isinstance(found, dict) or not isinstance(found.get("unfinished"), list):
             print("seed-server play admin: the server's answer is not one to this", file=err)
             return 1
-        print(json.dumps(found, ensure_ascii=False, indent=2), file=out)
+        _print_answer(found, out)
         return 4 if found["unfinished"] else 0
 
     def not_known(why: str) -> int:
@@ -588,7 +659,7 @@ def _unfinished(root: SaveRoot, wait: float, out, err) -> int:
         if _server_holds(root):
             root.makedirs(INBOX)
             name = f"{int(time.time() * 1000):013d}-{secrets.token_hex(4)}.json"
-            root.write_atomic(f"{INBOX}/{name}", encode({"command": "unfinished"}))
+            root.write_atomic(f"{INBOX}/{name}", encode({"source": "cli", "command": "unfinished"}))
             deadline, runs = time.monotonic() + wait, True
             while runs and time.monotonic() < deadline:
                 if root.kind(f"{DONE}/{name}") == "file":
@@ -629,7 +700,7 @@ def main(argv: list[str] | None = None, out=None, err=None) -> int:
         print("seed-server play admin: --wait 0 asks for no answer, and `unfinished` is nothing but one: leave it out, or give the "
               "seconds to wait", file=err)
         return 2
-    command = {"command": args.command}
+    command = {"source": "cli", "command": args.command}
     for key in COMMANDS[args.command]:
         command[key] = getattr(args, key)
     if getattr(args, "when_started", False):
@@ -689,7 +760,7 @@ def main(argv: list[str] | None = None, out=None, err=None) -> int:
                     root.remove(f"{DONE}/{name}")
                     answer = json.loads(raw.decode("utf-8"))
                     if answer.get("ok"):
-                        print(json.dumps(answer.get("result"), ensure_ascii=False, indent=2), file=out)
+                        _print_answer(answer.get("result"), out)
                         return 0
                     print(f"refused: {answer.get('error')}", file=err)
                     return 1

@@ -4,7 +4,7 @@ import { get, post } from './api.js';
 import { ask, askReason, cancelAction } from './dialogs.js';
 import { bars } from './chart.js';
 import { bdi, h, show } from './dom.js';
-import { ago, bytes, clock, counted, duration, hour, orDash } from './format.js';
+import { ago, bytes, clock, counted, duration, fitsText, hour, orDash } from './format.js';
 import { usageCard } from './usage.js';
 import { weatherText } from './weather.js';
 import { ACTION, CONSENT, HEALTH, RESULT, STATE, TURN, UNCONFINED, errorText, voidReason } from './strings.js';
@@ -152,7 +152,7 @@ function contentCard(p) {
       title: '查看回合內容', button: '記錄並查看',
       note: `會顯示這位玩家最近 ${p.content_turns} 個回合的行動原文與敘事。`,
       send: async (reason, alive) => {
-        const got = await post(`/api/players/${p.id}/content`, { reason });
+        const got = await post(`/api/players/${p.id}/content`, { reason, character: p.character });
         if (!alive()) return;
         if (got.turns?.length) {
           const current = await get(`/api/players/${p.id}`);
@@ -176,16 +176,16 @@ function contentCard(p) {
 function typedName(p, reasonNote) {
   const wanted = p.name === null ? p.id : p.name;
   const name = h('input', { type: 'text', id: 'confirm', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false' });
-  const reason = h('input', { type: 'text', id: 'reason', maxlength: '200', autocomplete: 'off' });
+  const reason = h('input', { type: 'text', id: 'reason', autocomplete: 'off' });
   return {
     nodes: [h('label', { for: 'confirm' }, `輸入${p.name === null ? '玩家 id' : '角色名'}「`, bdi(wanted), '」以確認'), name,
       h('label', { for: 'reason' }, reasonNote), reason],
-    ready: () => name.value === wanted && reason.value.trim().length >= 2,
+    ready: () => name.value === wanted && fitsText(reason.value, 2, 200),
     fields: () => ({ character: p.character, confirm: name.value, reason: reason.value }),
   };
 }
 
-const REASON = '理由（會寫進稽核紀錄；不要寫角色名）';
+const REASON = '理由（2～200 字，會寫進稽核紀錄；不要寫角色名）';
 
 function dangerCard(p, zones, reload) {
   const base = `/api/players/${p.id}`;
@@ -279,9 +279,29 @@ function pauseCard(w, reload) {
   return box;
 }
 
+/** The event that is on, and the one word that stops it, whatever stage it is at. */
+function eventCard(w, reload) {
+  if (w.state !== 'ok') return null;
+  const e = w.event;
+  if (e === null) return card('現在進行中的事', hint('沒有。'));
+  const p = e.pack;
+  const leads = p === null ? '它會進入收尾階段；沒有收尾階段，或已經在收尾，就當場結束。'
+    : p.stops_to === null ? '它會當場結束。' : `它會進入收尾階段「${p.stops_to}」，走完就結束。收尾時再停一次，就當場結束。`;
+  return card('現在進行中的事', facts([
+    ['事件', p === null ? h('code', {}, e.id) : [bdi(p.title), ' ', h('code', {}, e.id)]],
+    ['在哪一區', bdi(e.zone_name)],
+    ['階段', [h('code', {}, e.stage), e.stopped && tag('已停止，正在收尾')]],
+    p !== null && ['這個階段最多還有', `${p.left} 分鐘（世界時間）`],
+    ...(p === null ? [] : p.counts.map((c) => [c.name, `${orDash(c.have)} / ${c.goal}`])),
+  ]), p === null && hint('後台沒有世界正在用的那一份世界包（沒有設定、讀取中，或版本不同），所以沒有名稱、期限與計數，也不知道停下來會怎樣。'),
+  h('div', { class: 'row-end' }, button(e.stopped ? '立刻結束' : '停止事件', () => ask({ title: '停止事件', path: '/api/world/stop-event', button: '停止', danger: true,
+    after: () => reload(), fields: () => ({ event: e.mark }),
+    content: [h('p', {}, `${leads}對所有玩家都生效，不能復原：不重複的事件之後不會再來。玩家已經做到的事都留著。`)] }), 'btn-danger')));
+}
+
 function noticeDialog(reload) {
-  const text = h('textarea', { id: 'notice', rows: '4', maxlength: '1000' });
-  ask({ title: '發公告', path: '/api/world/notice', button: '發出', after: () => reload(), ready: () => text.value.trim() !== '',
+  const text = h('textarea', { id: 'notice', rows: '4' });
+  ask({ title: '發公告', path: '/api/world/notice', button: '發出', after: () => reload(), ready: () => fitsText(text.value, 1, 1000),
     content: [h('p', {}, '所有玩家都看得到。發出後不能修改或收回。'), h('label', { for: 'notice' }, '內容（單行，1～1000 字）'), text],
     fields: () => { if (/[\r\n]/.test(text.value.trim())) throw new Error('公告只能是一行，請去掉換行。'); return { text: text.value }; } });
 }
@@ -295,6 +315,7 @@ export async function world(main, { now, reload }) {
     w.state !== 'ok' && cannotRead('世界存檔', w.state),
     w.players_state !== 'ok' && cannotRead('玩家資料', w.players_state),
     w.unread > 0 && alert('bad', `有 ${w.unread} 份玩家檔讀不到，「誰在這裡」可能不完整。`),
+    eventCard(w, reload),
     w.state === 'ok' && [
       { off: hint('沒有設定世界包，所以沒有區域名稱、時段與天氣。'), loading: hint('世界包讀取中，稍後重新整理。'),
         unreadable: alert('bad', '世界包讀不到，所以沒有區域名稱、時段與天氣。'),

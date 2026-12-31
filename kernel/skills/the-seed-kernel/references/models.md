@@ -176,10 +176,27 @@ the text model's headers), then the writer. `ModelSet.from_config(...).configure
 | :--- | :--- |
 | top level | `base_url`, `api_key_env`, `timeout`, `user_agent` (defaults for every section), and the sections `text`, `decision`, `embedding`, `speech`, `transcription` |
 | every section | `model`, `base_url`, `api_key_env`, `timeout` (1-3600 s, one deadline for the whole request: connecting to every address of the host in turn, the TLS handshake, sending and every byte of the answer; default 600 for text, 120 otherwise), `user_agent`, `headers` |
-| `text` | also `temperature` (0-2, default 0.8), `max_tokens` (default 1200), `extra_body` |
+| `text` | also `temperature` (0-2, default 0.8; `null`: none is sent), `max_tokens` (default 1200), `extra_body`, `extra_body_by_call`, `schema_limits` (default `true`) |
 | `decision` | also `via` (`text` or `http`), `temperature` (with `via: text`, default 0.0), `endpoint` |
 | `embedding` | also `dimensions` (1-16384), `endpoint` |
 | `speech` | also `voice` |
+
+`extra_body` goes with every request of the text model. `extra_body_by_call` gives one kind of request fields of its own,
+over those of `extra_body` with the same name: `turn_plan` (a turn's plan), `turn` (its narration), `decision` (a decision
+answered `via: text`) and `support_reply` (a server's support). Any other name is refused. For a model that thinks before
+it answers, this is where the planner may think and the writer not; how that is said is the service's own, for example:
+
+```text
+"text": {"model": "your-model", "extra_body_by_call": {"turn_plan": {"reasoning_effort": "low"},
+                                                       "turn": {"thinking": {"type": "disabled"}}}}
+```
+
+`--extra-body`, when given, replaces both. A file without `extra_body_by_call` sends the same bytes as before there was one;
+an older version refuses a file that has it.
+
+Two keys are for services that refuse part of what is sent otherwise. `"temperature": null` sends none, not even the one the
+planner asks for. `"schema_limits": false` says `minItems`, `maxItems` and the other limits of a reply in its descriptions
+and not as keywords; the engine holds a reply to them either way. An older version refuses a file with either.
 
 A section without `model` (and a `decision` without `via: text`) leaves that capability unconfigured. Every value is
 taken from an option given on the command line, else from the file, else from the environment's defaults

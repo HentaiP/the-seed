@@ -436,10 +436,10 @@ class ProfileCatalog:
 
     def get(self, profile_id: Any) -> Profile:
         check_profile_id(profile_id)
-        if self.domains_error is not None:
-            raise self.domains_error
-        if profile_id in self.errors:
-            raise self.errors[profile_id]
+        error = self.domains_error or self.errors.get(profile_id)
+        if error is not None:
+            # Raising the cached instance would retain every caller in its traceback.
+            raise ProfileError(str(error), missing=error.missing)
         if profile_id not in self.profiles:
             raise ProfileError(f"conversion profile {profile_id}: not found", missing=True)
         return self.profiles[profile_id]

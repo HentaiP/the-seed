@@ -10,7 +10,13 @@ from theseed.core.limits import ValidationLimits
 from theseed.core.text import _NameSet, _list_text, _show, legacy_name_key as fold_name, name_in, names_of, tells_of, visible_form
 from theseed.core.types import Zone
 
+from .events import EVENTS_DIR, afterwards_problems, event_problems, event_refs, event_texts
+from .fields import _strs
+from .foes import foe_problems, foe_refs, foe_texts
+from .living import living_problems, told_texts
+from .trades import MAX_LISTED, PACK_TRADES, TRADES_FILE, trade_problems, trade_refs, trade_texts, trades_across
 from .places import extract_places, hidden_places, names_too_short, notes_on_places, opening
+from .ways import Ways
 
 
 class _AnalysisStop(Exception):
@@ -99,6 +105,12 @@ def shared_flags_of(zone: Zone) -> dict[str, str]:
     return out
 
 
+def near_of(zone: Zone) -> tuple[str, ...]:
+    """The zones one step away, as the README's optional `near` lists them (() when it lists none)."""
+    named = (zone.readme_meta or {}).get("near")
+    return tuple(z for z in named if isinstance(z, str)) if isinstance(named, list) else ()
+
+
 def _zone_label(zone: Zone) -> str:
     """A zone as a message names it: its directory below the pack root (`zones/zone-a`), else its directory name."""
     try:
@@ -109,7 +121,7 @@ def _zone_label(zone: Zone) -> str:
 
 def _qualified_refs(zone: Zone):
     """Every `<zone_id>/<flag>` reference of a zone: (where, the reference) for each in a flag rule's
-    `requires_flags` / `excludes_flags`, in an NPC's `appears_when`, in a quest's `until_flags`, and in its `prerequisites` when it is a shared flag's
+    `requires_flags` / `requires_any_flags` / `excludes_flags`, in an NPC's `appears_when`, in a quest's `until_flags`, and in its `prerequisites` when it is a shared flag's
     (any other text there is words for the reader)."""
     shared = {f"{owner}/{flag}" for flag, owner in shared_flags_of(zone).items() if owner != zone_identity_of(zone)}
     for q in zone.quests:
@@ -119,14 +131,19 @@ def _qualified_refs(zone: Zone):
             if "/" in ref:
                 yield f"quests/{q.path.name}: until_flags", ref
         for rname, r in q.rules.items():
-            for k in ("requires_flags", "excludes_flags"):
+            for k in ("requires_flags", "requires_any_flags", "excludes_flags"):
                 for ref in r.get(k, []):
                     if isinstance(ref, str) and "/" in ref:
                         yield f"quests/{q.path.name}: flag_rules.{rname}.{k}", ref
     for n in zone.npcs:
-        for ref in (*(n.requires_flags or ()), *n.until_flags):
+        for ref in (*n.waits_for, *n.until_flags):
             if isinstance(ref, str) and "/" in ref:
                 yield f"npcs/{n.path.name}: appears_when", ref
+        for period in n.periods:
+            for ref in period.when_flags:
+                if "/" in ref:
+                    yield f"npcs/{n.path.name}: periods.{period.id}.when_flags", ref
+    yield from ((where, ref) for where, ref in (*event_refs(zone), *foe_refs(zone), *trade_refs(zone)) if "/" in ref)
 
 
 def nested_packs(zones: list[Zone]) -> list[str]:
@@ -207,6 +224,47 @@ def cross_pack_validate(zones: list[Zone], limits: ValidationLimits | None = Non
         if together is not None:
             together += [where + note for note in joined]
     return out
+
+
+def _pack_trade_problems(by_id: dict[str, Zone]):
+    """What only the whole pack shows of the trades of its own file: a zone that is not there, a zone that has one of the same id, and days
+    of two lengths for what is counted by the day."""
+    every = {trade.id: trade for zone in by_id.values() for trade in zone.pack_trades}
+    for trade in every.values():
+        for zid in [zid for zid in trade.zones if zid not in by_id][:MAX_LISTED]:
+            yield True, f"{PACK_TRADES}: {trade.id}.zones: {_show(zid)} is not a zone of this world pack"
+        there = [zone for zid, zone in by_id.items() if not trade.zones or zid in trade.zones]
+        if trade.daily is not None and (lengths := main_cycle_lengths([zone for zone in there if zone.valid])):
+            yield True, f"{PACK_TRADES}: {trade.id}.daily: a day is not as long in every zone where it is ({lengths})"
+        own = [zone for zone in there if any(other.id == trade.id and not other.everywhere for other in zone.trades)]
+        for zone in own[:MAX_LISTED]:
+            yield False, f"{_zone_label(zone)}/{TRADES_FILE}: {trade.id} is there in place of the one of that id of {PACK_TRADES}; as it is, unless you mean it"
+
+
+def _told_to_all(zones, charge):
+    """Of what everybody is told of wherever they are, the lines of `newcomer.carries` and the things of items.yaml, what speaks of an NPC
+    who is not always there, one after another: there may be thousands of things and as many people, so whoever asks says when it is enough."""
+    lines = {line: None for zone in zones for line in zone.carries}
+    things = {key: item for zone in zones for key, item in (zone.items or {}).items()}
+    if not lines and not things:
+        return
+    said = {line: fold_name(line) for line in lines}
+    texts = {key: fold_name(" ".join((item.name, item.unit, item.about, *item.aliases))) for key, item in things.items()}
+    every = "\n".join((*said.values(), *texts.values()))
+    for zone in zones:
+        for npc in zone.npcs:
+            names = names_of(npc) if _conditional(npc) else ()
+            charge(1 + len(names) * (1 + len(every) // 1000))
+            if not any(name in every for name in names):
+                continue
+            charge(len(said) + len(texts))
+            whom = f"{_show(npc.name)} ({_zone_label(zone)}/npcs/{npc.path.name}), who is not always there (appears_when)"
+            for text in said.values():
+                if any(name_in(name, text) for name in names):
+                    yield f"world-pack.yaml newcomer.carries speaks of {whom}: everybody has these things from the first turn; leave them out of it"
+            for key, text in texts.items():
+                if any(name_in(name, text) for name in names):
+                    yield f"items.yaml: items.{key} speaks of {whom}: a thing is told of wherever somebody has it; leave them out of it"
 
 
 def cross_zone_validate(zones: list[Zone], limits: ValidationLimits | None = None,
@@ -292,6 +350,25 @@ def cross_zone_validate(zones: list[Zone], limits: ValidationLimits | None = Non
             reported.add(message)
             out.append(message)
 
+    if warnings is not None:             # (a part of a pack is played as it is: a zone that is not there is none one can go to)
+        nowhere = [(zone, z) for zone in by_id.values() for z in near_of(zone) if z not in by_id]
+        warnings += [f"{_zone_label(zone)}/README.md: near: {_show(z)} is not a zone of this world pack; nobody is told of it" for zone, z in nowhere[:MAX_LISTED]]
+        if len(nowhere) > MAX_LISTED:
+            warnings.append(f"near: {len(nowhere) - MAX_LISTED} more are not zones of this world pack, and are not listed")
+    try:
+        for n, said in enumerate(_told_to_all(by_id.values(), _step_counter(limits, "this world pack's"))):
+            if n == MAX_LISTED:
+                add("items.yaml, or world-pack.yaml newcomer.carries: more of them speak of somebody who is not always there, and are not listed")
+                break
+            add(said)
+    except _StepsSpent as stop:
+        if (told := unfinished if unfinished is not None else warnings) is not None:
+            told.append(f"{stop} (whether what everybody has speaks of somebody too soon was not all looked for)")
+    for wrong, said in _pack_trade_problems(by_id):
+        if wrong:
+            add(said)
+        elif warnings is not None:
+            warnings.append(said)
     declared_by = {zid: {flag for q in zone.quests for flag in q.flags} for zid, zone in by_id.items()}
     for zid, zone in by_id.items():
         for flag, owner in shared_flags_of(zone).items():
@@ -329,6 +406,9 @@ def cross_zone_validate(zones: list[Zone], limits: ValidationLimits | None = Non
                         if mine != theirs:
                             add(_scope_pair_text(f"zones/{zid}/quests/{q.path.name}: flag_rules.{rname}.excludes_flags",
                                                  rname, mine, ref, theirs))
+        for where, ref in event_refs(zone):
+            if scopes.get(ref) == "player":
+                add(f"zones/{zid}/{where}: {_show(ref)} is a flag of one player: what moves an event is a flag of scope world (or a count)")
     # the loops and the pairs are looked for within one step budget
     charge = charge or _step_counter(limits, "this world pack's")
     spent = False
@@ -358,7 +438,8 @@ def cross_zone_validate(zones: list[Zone], limits: ValidationLimits | None = Non
     for message in _public_npcs([z for z in zones if z.valid], scopes, told if told is not None else []):
         add(message)
     try:
-        for message in _early_names([z for z in zones if z.valid], _step_counter(limits, "this world pack's")):
+        whole = [z for z in zones if z.valid]
+        for message in [*_early_names(whole, _step_counter(limits, "this world pack's")), *_announced_names(whole, scopes)]:
             if early is None:
                 add(message)
             else:
@@ -367,11 +448,14 @@ def cross_zone_validate(zones: list[Zone], limits: ValidationLimits | None = Non
         if (told := unfinished if unfinished is not None else warnings) is not None:
             told.append(f"{stop} (the names that tell of somebody too soon were not all looked for)")
     if warnings is not None:                      # one zone's own are said by that zone
+        warnings.extend(trades_across([zone for zone in zones if zone.valid], None if limits is None else limits.max_graph_steps, unfinished))
         everyone = [(zone, n) for zone in zones if zone.valid for n in zone.npcs]
         for zone in zones:
             if zone.valid:
                 warnings.extend(f"zones/{zone_identity_of(zone)}/README.md: {note}"
                                 for note in _absent_in_places(zone, [(home, n) for home, n in everyone if home is not zone]))
+                warnings.extend(f"zones/{zone_identity_of(zone)}/{note}" for note in _absent_in_living(
+                    zone, [(home, n) for home, n in everyone if home is not zone]))
                 warnings.extend(f"zones/{zone_identity_of(zone)}/{note}" for note in _afterwards_too_soon(
                     zone, [(home, n) for home, n in everyone if home is not zone], [z for z in zones if z.valid and z is not zone]))
     if any(_ends_anything(zone) for zone in by_id.values()):
@@ -388,6 +472,14 @@ def cross_zone_validate(zones: list[Zone], limits: ValidationLimits | None = Non
         except _StepsSpent as stop:
             if (told := unfinished if unfinished is not None else warnings) is not None:
                 told.append(f"{stop} (what until_flags ends too early was not all looked for)")
+    whole = {zid: zone for zid, zone in by_id.items() if zid not in duplicated and zone.valid}
+    if len(whole) > 1 and any(map(_chooses, whole.values())):      # a budget of its own, as for the ends: what it finds is an error
+        try:                                                       # (a zone with one of its own is not among these)
+            _choice_problems(whole, _step_counter(limits, "this world pack's"), add if not alone else lambda message: together.append(
+                f"{message}: in a shared world, where every zone counts, it never can"))
+        except _StepsSpent as stop:
+            if (told := unfinished if unfinished is not None else warnings) is not None:
+                told.append(f"{stop} (what can never be, whichever flag of requires_any_flags holds, was not all looked for)")
     if not spent:
         for message in cross_zone_prerequisites(zones, limits, unfinished if unfinished is not None else warnings,
                                                 charge=charge):
@@ -416,7 +508,7 @@ def _world_ids_naming_personal_npcs(zones: list[Zone], scopes: dict[str, str]) -
     for zone in zones:
         rules = _zone_rules(zone)
         for npc in zone.npcs:
-            refs = [f for f in (*(npc.requires_flags or ()), *npc.until_flags) if isinstance(f, str)]
+            refs = [f for f in (*npc.waits_for, *npc.until_flags) if isinstance(f, str)]
             if any((scopes.get(f, "player") if "/" in f else flag_layer(f, rules)) == "player" for f in refs):
                 names = []
                 for name in (npc.id, npc.name, *npc.aliases):
@@ -458,7 +550,7 @@ def titles_too_soon(zones: list[Zone], limits: ValidationLimits | None = None) -
         pack = sorted(packs[root], key=_zone_label)
         if any(isinstance(zone.world, dict) and zone.world.get("shared_flags") for zone in pack):
             continue
-        waiting = [(zone, npc, names_of(npc)) for zone in pack for npc in zone.npcs if npc.requires_flags]
+        waiting = [(zone, npc, names_of(npc)) for zone in pack for npc in zone.npcs if npc.waits_for]
         for zone in pack if waiting else ():
             met = {name for npc in zone.npcs for name in names_of(npc)}       # (theirs is the card of this zone: `_named_here`)
             keys = _NameSet((n for _, _, names in waiting for n in names), among=met)
@@ -488,6 +580,7 @@ def rules_that_do_not_wait(zone: Zone, limits: ValidationLimits | None = None) -
     rules, out, found = _zone_rules(zone), [], 0
     charge = _step_counter(limits, "this zone's")
     known = {flag for quest in zone.quests for flag in quest.flags} | {f"{owner}/{flag}" for flag, owner in shared_flags_of(zone).items()}
+    chooses, after = _chooses(zone), {}           # where one of several flags will do: a flag -> every one no way to which goes around it
     try:
         for quest in zone.quests:
             waits = _flags_named(quest.meta.get("prerequisites"), known)
@@ -501,6 +594,11 @@ def rules_that_do_not_wait(zone: Zone, limits: ValidationLimits | None = None) -
                     asked |= new
                     left += new
                 missing = [p for p in waits if p not in asked]
+                if chooses and missing:
+                    for p in missing:
+                        if p not in after:
+                            after[p] = _always_after(p, rules, charge)
+                    missing = [p for p in missing if flag not in after[p]]
                 found += bool(missing)
                 if missing and (limits is None or found <= limits.max_diagnostics):
                     out.append(f"quests/{quest.path.name}: flag_rules.{flag}: the quest waits for {', '.join(missing)} (prerequisites), "
@@ -512,6 +610,24 @@ def rules_that_do_not_wait(zone: Zone, limits: ValidationLimits | None = None) -
     return out + ([f"… {found - len(out)} more flags whose rule does not ask for what their quest waits for"] if found > len(out) else [])
 
 
+def _always_after(first: str, rules: dict[str, dict], charge) -> set[str]:
+    """The flags of a zone whose rules ask for `first` whichever way they come about: by one of `requires_flags`, or by each of
+    `requires_any_flags`."""
+    out, more = {first}, True
+    while more:
+        charge(len(rules) + 1)
+        new = set()
+        for flag, rule in rules.items():
+            every, one_of = rule.get("requires_flags", ()), rule.get("requires_any_flags", ())
+            if flag not in out:
+                charge(1 + (len(every) + len(one_of)) // 16)
+                if not out.isdisjoint(every) or one_of and out.issuperset(one_of):
+                    new.add(flag)
+        out |= new
+        more = bool(new)
+    return out
+
+
 def _flags_named(prerequisites, known: set[str]) -> list[str]:
     """Those of a quest's `prerequisites` that are flags (`known`), each once; the others are words for the reader."""
     written = prerequisites if isinstance(prerequisites, list) else []
@@ -521,12 +637,13 @@ def _flags_named(prerequisites, known: set[str]) -> list[str]:
 class _Told:
     """When a quest is told of (`theseed.world.state.quest_waits`), as flags of the graph: every one of `all_of` holds (its own
     prerequisites, and what every NPC its title names waits for to appear), and every one of one of `one_of` (what one at least of
-    its rules asks of other quests; the shortest first)."""
+    its rules asks of other quests; the shortest first). `asks` is all of it, with what `requires_any_flags` adds (`Ways`), which
+    `all_of` and `one_of` leave out: who goes by them alone takes nothing for needed that is not. `until` is what ends the quest."""
 
-    __slots__ = ("all_of", "one_of")
+    __slots__ = ("all_of", "one_of", "asks", "until")
 
-    def __init__(self, all_of: set[str], one_of: list[frozenset[str]]):
-        self.all_of, self.one_of = all_of, one_of
+    def __init__(self, all_of: set[str], one_of: list[frozenset[str]], asks: list[list[frozenset[str]]], until: set[str]):
+        self.all_of, self.one_of, self.asks, self.until = all_of, one_of, asks, until
 
     def always(self) -> set[str]:
         return self.all_of | frozenset.intersection(*self.one_of)
@@ -534,16 +651,16 @@ class _Told:
 
 class _Untold:
     """The flags of a zone that no trigger tells of (`by`: each with the quests that declare it, `_Told`): one may be set only while
-    one of those is told of. `waiting` is every NPC with a condition, of another zone of the pack too: their folded names, and that
-    condition as nodes of the graph. `node` names a flag of this zone in the graph."""
+    one of those is told of. `waiting` is every NPC with a condition, of another zone of the pack too (`_waiting_npcs`).
+    `node` names a flag of this zone in the graph."""
 
-    def __init__(self, zone: Zone, waiting: list[tuple[list[str], set[str]]], node, charge):
+    def __init__(self, zone: Zone, waiting: list[tuple[list[str], set[str], list]], node, charge):
         rules = _zone_rules(zone)
         known = {flag for quest in zone.quests for flag in quest.flags} | {f"{o}/{f}" for f, o in shared_flags_of(zone).items()}
         self.by: dict[str, list[_Told]] = {}
         self._surely: dict[str, frozenset[str]] | None = None
         here = _named_here(zone, node)
-        keys = _NameSet((n for names, _ in waiting for n in names), among=here)
+        keys = _NameSet((n for names, _, _ in waiting for n in names), among=here)
         for quest in zone.quests:
             untold = [flag for flag in dict.fromkeys(quest.flags) if not rules.get(flag, {}).get("trigger")]
             if not untold:
@@ -551,15 +668,25 @@ class _Untold:
             charge(len(waiting) + len(here) + len(untold))
             mentions = keys.in_text(quest.title)
             all_of = {node(p) for p in _flags_named(quest.meta.get("prerequisites"), known)}
-            all_of.update(*(needs for name, needs in here.items() if mentions(name)))
-            for names, needs in waiting:
+            some: list[list[frozenset[str]]] = []
+            for needs, one_will_do in (said for name, said in here.items() if mentions(name)):
+                all_of |= needs
+                some += one_will_do
+            for names, needs, one_will_do in waiting:
                 if any(name not in here and mentions(name) for name in names):
                     all_of |= needs
+                    some += one_will_do
             own = set(quest.flags)
             one_of = {frozenset(node(ref) for ref in rule.get("requires_flags", ()) if isinstance(ref, str) and ref not in own)
                       for rule in quest.rules.values()} or {frozenset()}
             charge(len(all_of) + sum(map(len, one_of)))
-            told = _Told(all_of, sorted(one_of, key=lambda way: (len(way), sorted(way))))
+            ways: set[frozenset[str]] = set()
+            for rule in quest.rules.values():     # (a flag of the quest itself asks nothing of another: `theseed.world.state.begun_by`)
+                every = frozenset(node(ref) for ref in rule.get("requires_flags", ()) if isinstance(ref, str) and ref not in own)
+                refs = rule.get("requires_any_flags", ())
+                charge((len(every) + 1) * len(refs))
+                ways.update((every | {node(ref)} for ref in refs) if refs and own.isdisjoint(refs) else (every,))
+            told = _Told(all_of, sorted(one_of, key=lambda way: (len(way), sorted(way))), [[frozenset(all_of)], sorted(ways or one_of, key=sorted), *some], {node(ref) for ref in quest.until_flags})
             for flag in untold:
                 self.by.setdefault(node(flag), []).append(told)
 
@@ -578,21 +705,121 @@ class _Untold:
         return self._surely
 
 
-def _named_here(zone: Zone, node) -> dict[str, set[str]]:
-    """What each NPC of a zone is called, folded, with what they wait for to appear in it (nothing: they are there from the beginning).
+def _one_will_do(refs, node) -> list[list[frozenset[str]]]:
+    """A `requires_any_flags` as `Ways` takes what is needed: no group without one, else one, of which each flag alone will do."""
+    return [[frozenset((node(ref),)) for ref in refs]] if refs else []
+
+
+def _named_here(zone: Zone, node) -> dict[str, tuple[set[str], list]]:
+    """What each NPC of a zone is called, folded, with what they wait for to appear in it (nothing: they are there from the beginning),
+    and that of which one will do (`_one_will_do`).
     In their zone that alone counts for the name, whatever a card with it in another zone waits for (`theseed.world.state.names_absent`)."""
-    out: dict[str, set[str]] = {}
+    out: dict[str, tuple[set[str], list]] = {}
     for npc in zone.npcs:
         needs = {node(ref) for ref in npc.requires_flags or () if isinstance(ref, str)}
-        for name in names_of(npc):
-            out[name] = out[name] & needs if name in out else needs      # (two of one name are an error: what both need is sure)
+        for name in names_of(npc):          # (two of one name are an error: what both need is sure)
+            out[name] = (out[name][0] & needs, []) if name in out else (needs, _one_will_do(npc.requires_any_flags, node))
     return out
 
 
-def _waiting_npcs(zones, node) -> list[tuple[list[str], set[str]]]:
-    """(what an NPC with a condition is called, folded; that condition) for every one of `zones`, (zone id, zone) each."""
-    return [(names_of(npc), {node(zid, ref) for ref in npc.requires_flags if isinstance(ref, str)})
-            for zid, zone in zones for npc in zone.npcs if npc.requires_flags]
+def _waiting_npcs(zones, node) -> list[tuple[list[str], set[str], list]]:
+    """(what an NPC with a condition is called, folded; what all of has to hold; that of which one will do) for every one of `zones`, (zone
+    id, zone) each."""
+    return [(names_of(npc), {node(zid, ref) for ref in npc.requires_flags or () if isinstance(ref, str)},
+             _one_will_do(npc.requires_any_flags, lambda ref, zid=zid: node(zid, ref)))
+            for zid, zone in zones for npc in zone.npcs if npc.waits_for]
+
+
+def _chooses(zone: Zone) -> bool:
+    """Whether one of several flags will do for anything in a zone (`requires_any_flags`)."""
+    return any(n.requires_any_flags for n in zone.npcs) or any(r.get("requires_any_flags") for q in zone.quests for r in q.rules.values())
+
+
+def _asks_of_npc(zid: str, npc) -> list[list[frozenset[str]]]:
+    """What an NPC card waits for, as `Ways` takes it."""
+    return [[frozenset(_node(zid, ref) for ref in npc.requires_flags or ())], *_one_will_do(npc.requires_any_flags, lambda ref: _node(zid, ref))]
+
+
+def _ways_of(by_id: dict[str, Zone], charge, marks=()) -> tuple[Ways, Ways]:
+    """Every way the flags of some zones come about (`Ways`), and the same as if no `requires_any_flags` were written: what is found there
+    the other searches tell of. Only a pair both ends of which are flags of these zones counts, and of one layer (any other is an error of its own)."""
+    waiting = _waiting_npcs(by_id.items(), _node)
+    whole: dict[object, list] = {}
+    plain: dict[object, list] = {}
+    pairs, world = [], {_node(zid, f) for zid, zone in by_id.items() for f, r in _zone_rules(zone).items() if r.get("scope") == "world"}
+    declared = {_node(zid, f) for zid, zone in by_id.items() for q in zone.quests for f in q.flags}
+    over: dict[str, list] = {}
+    for zid, zone in by_id.items():
+        npcs = {n.id: n for n in zone.npcs}
+        declared_by: dict[str, list] = {}
+        for q in zone.quests:
+            for flag in dict.fromkeys(q.flags):
+                declared_by.setdefault(flag, []).append(q)
+        for flag, rule in _zone_rules(zone).items():
+            mine = _node(zid, flag)
+            cards = [_asks_of_npc(zid, npcs[i]) for i in rule.get("npc_present", ()) if i in npcs]
+            every = frozenset(_node(zid, ref) for ref in rule.get("requires_flags", ())).union(*(way for card in cards for way in card[0]))
+            plain[mine] = [[every]]
+            whole[mine] = [[every], *_one_will_do(rule.get("requires_any_flags"), lambda ref, zid=zid: _node(zid, ref)),
+                           *(group for card in cards for group in card[1:])]
+            quests = declared_by[flag]
+            charge(len(quests))
+            ends = [[{_node(zid, f) for f in npcs[i].until_flags}] for i in rule.get("npc_present", ()) if i in npcs and npcs[i].until_flags] \
+                + ([[{_node(zid, f) for f in q.until_flags} for q in quests]] if all(q.until_flags for q in quests) else [])
+            if ends:                              # (of no quest without an end)
+                over[mine] = ends
+            charge(len(every) + len(whole[mine]))
+            for other in (_node(zid, ref) for ref in rule.get("excludes_flags", ())):
+                if other != mine and other in declared and (other in world) == (mine in world):
+                    pairs.append((mine, other, "world" if mine in world else "player"))
+        for flag, quests in _Untold(zone, waiting, lambda ref, zid=zid: _node(zid, ref), charge).by.items():
+            # one quest has to be told of and go on, not one of them the one and another the other: so the flag comes about by a quest
+            for graph in (whole, plain):
+                rest = graph.get(flag, [])
+                graph[flag] = [[frozenset(((flag, quest),)) for quest in quests]]
+                for quest in quests:
+                    charge(1 + len(rest))
+                    graph[flag, quest] = [*rest, [frozenset((quest,))]]
+            for quest in quests:
+                whole[quest], plain[quest] = quest.asks, [[frozenset(quest.all_of)], quest.one_of]
+                if quest.until:
+                    over[flag, quest] = [[quest.until]]
+    return Ways(whole, pairs, over, marks, world, charge), Ways(plain, pairs, over, marks, world, charge)
+
+
+def _choice_problems(by_id: dict[str, Zone], charge, add) -> dict[tuple, str]:
+    """What can never be in some zones though one of several flags would do for it (`requires_any_flags`), each by what it is about and
+    given to `add` as it is found: a flag, or an NPC, every way to which needs both flags of an exclusive pair, that flag itself first, or
+    one by which it is over (`until_flags`). What is so whatever such a list says is not told of here."""
+    if not any(map(_chooses, by_id.values())):
+        return {}
+    ways, plain = _ways_of(by_id, charge, {_node(zid, f) for zid, zone in by_id.items() for npc in zone.npcs for f in npc.until_flags})
+    many, found = len(by_id) > 1, {}
+
+    def wrong(key: tuple, message: str) -> None:
+        if key not in found:
+            found[key] = message
+            add(message)
+
+    known = {node for node in plain.asks if not plain.found.get(node)}
+    for node in ways.dead_ends():
+        if node not in known:
+            zid, _, flag = node.rpartition("/")
+            wrong(("flag", node), (f"zones/{zid}: " if many else "") + f"flag_rules.{flag}: can never be set: whichever flags of requires_any_flags "
+                  "hold, what it needs includes mutually exclusive flags, this flag itself first, or what ends its quest or somebody it needs on stage")
+    for zid, zone in by_id.items():
+        at = f"zones/{zid}/" if many else ""
+        for n in zone.npcs:
+            asks, until = _asks_of_npc(zid, n), [_node(zid, f) for f in n.until_flags]
+            some = ways.together(asks)
+            if not some and ways.each_can_be(asks) and plain.together(asks[:1]):
+                wrong(("npc", zid, n.id), f"{at}npcs/{n.path.name}: appears_when: whichever flag of requires_any_flags holds, what the NPC waits for "
+                      "includes mutually exclusive flags (the NPC can never appear)")
+            elif some and until and all(ways.holds(way, until) for way in some) \
+                    and not all(plain.holds(way, until) for way in plain.together(asks[:1])):
+                wrong(("npc", zid, n.id), f"{at}npcs/{n.path.name}: appears_when: whichever flag of requires_any_flags holds, one of until_flags "
+                      "holds by then (the NPC can never appear)")
+    return found
 
 
 def _never_told_of(deps: dict[str, set[str]], by: dict[str, list[_Told]], charge) -> list[str]:
@@ -811,7 +1038,7 @@ def public_npc_problems(zones: list[Zone]) -> list[str]:
 
 def _public_npcs(zones: list[Zone], scopes: dict[str, str], warnings: list[str]) -> list[str]:
     """What an NPC card marked `publicly_known` may not be, for a client is told its name before its player met them:
-    one who appears to some players alone from the first (a flag of the `player` scope in its `requires_flags`: nobody
+    one who appears to some players alone from the first (a flag of the `player` scope in what it waits for, `Npc.waits_for`: nobody
     everyone knows of, and the list would say that a personal story moved on; one whom such a flag ends was there for
     everyone, so everyone may know of them, and who has left is on that player's list no more); one whose name holds the id, the name or an alias of another NPC
     that has a condition, of either scope, in any zone (the list would name them before they are there), or that of another
@@ -827,14 +1054,14 @@ def _public_npcs(zones: list[Zone], scopes: dict[str, str], warnings: list[str])
         return []
     named = [(zone, npc, [n for n in map(fold_name, dict.fromkeys((npc.id, npc.name, *npc.aliases))) if n])
              for zone, npc in ordered]
-    waiting = [entry for entry in named if entry[1].requires_flags]
-    unmarked = [entry for entry in named if not entry[1].requires_flags and not entry[1].publicly_known]
+    waiting = [entry for entry in named if entry[1].waits_for]
+    unmarked = [entry for entry in named if not entry[1].waits_for and not entry[1].publicly_known]
     out = []
     for zone, npc in ordered:
         if not npc.publicly_known:
             continue
         rules, name = _zone_rules(zone), fold_name(npc.name)
-        personal = next((f for f in npc.requires_flags or ()
+        personal = next((f for f in npc.waits_for
                          if (scopes.get(f, "player") if "/" in f else flag_layer(f, rules)) == "player"), None)
         if personal is not None:
             out.append(f"{where(zone, npc)}: publicly_known: NPC {_show(npc.id)} appears to some players alone (its "
@@ -866,6 +1093,22 @@ def _public_npcs(zones: list[Zone], scopes: dict[str, str], warnings: list[str])
     return out
 
 
+def _announced_names(zones: list[Zone], scopes: dict[str, str]) -> list[str]:
+    """The lines of events (`Stage.announce`) that speak of an NPC, of any zone, who waits for flags, or whom a flag of one player ends:
+    everybody reads them, those too to whom that NPC does not appear, so in a world that is played no more than that the zone changed is
+    published in their place."""
+    waiting = []
+    for zone in zones:
+        rules = _zone_rules(zone)
+        waiting += [(zone, npc, names_of(npc)) for npc in zone.npcs if npc.waits_for or any(
+            (scopes.get(f, "player") if "/" in f else flag_layer(f, rules)) == "player" for f in npc.until_flags)]
+    return [f"{_zone_label(zone)}/{EVENTS_DIR}/{event.path.name}: stages.{stage.id}.announce speaks of {_show(npc.name)} "
+            f"({_zone_label(home)}/npcs/{npc.path.name}), who does not appear to everybody (appears_when): everybody would read that name, so the line "
+            "is not published"
+            for zone in sorted(zones, key=_zone_label) for event in zone.events for stage in event.stages if stage.announce
+            for home, npc, names in waiting if tells_of(names, stage.announce)]
+
+
 def _early_names(zones: list[Zone], charge) -> list[str]:
     """The NPC cards that are not marked `publicly_known` (`_public_npcs` asks more of those) whose name holds the id, the
     name or an alias of another NPC who waits for flags, when the card itself may appear before those flags hold: the first
@@ -874,7 +1117,7 @@ def _early_names(zones: list[Zone], charge) -> list[str]:
     Names are compared as `_public_npcs` does. One message a card, naming both."""
     cards = [(zone, npc) for zone in sorted(zones, key=_zone_label) for npc in zone.npcs]
     hidden = [(zone, npc, [n for n in map(fold_name, dict.fromkeys((npc.id, npc.name, *npc.aliases))) if n])
-              for zone, npc in cards if npc.requires_flags]
+              for zone, npc in cards if npc.waits_for]
     if not hidden:
         return []
     label = {id(zone): zone_identity_of(zone) or _zone_label(zone) for zone in zones}
@@ -884,6 +1127,10 @@ def _early_names(zones: list[Zone], charge) -> list[str]:
         for flag, rule in _zone_rules(zone).items():
             rules[f"{zid}/{flag}"] = rule
             needs[f"{zid}/{flag}"] = {_node(zid, f) for f in _direct_prerequisites(rule, npc_req) if isinstance(f, str)}
+    by_label = {label[id(zone)]: zone for zone in zones}
+    choice = _ways_of(by_label, charge, {_node(label[id(zone)], f) for zone, npc, _ in hidden for f in npc.waits_for}
+                      | {_node(label[id(zone)], f) for zone, npc in cards for f in npc.until_flags})[0] \
+        if any(map(_chooses, zones)) else None
     # what a flag no trigger tells of waits for with its quests, too (`_Untold`)
     waiting = _waiting_npcs([(label[id(zone)], zone) for zone in zones], _node)
     for zone in zones:
@@ -916,9 +1163,15 @@ def _early_names(zones: list[Zone], charge) -> list[str]:
             hit = next((n for n in names if n in name), None) if other.id != npc.id else None
             if hit is None:
                 continue
-            mine = mine if mine is not None else waited_for(zone, npc)
-            if {_node(label[id(other_zone)], f) for f in other.requires_flags} <= mine:
-                continue                          # never before the other may appear
+            if choice is not None:                # one of several flags may do: then in each of the ways this card may come to appear, not gone yet
+                asks, until = _asks_of_npc(label[id(zone)], npc), [_node(label[id(zone)], f) for f in npc.until_flags]
+                mine = mine if mine is not None else [way for way in choice.together(asks) if not choice.holds(way, until)]
+                if not choice.tells_apart(asks) or all(other.begins(lambda f, way=way: choice.holds(way, (_node(label[id(other_zone)], f),))) for way in mine):
+                    continue
+            else:
+                mine = mine if mine is not None else waited_for(zone, npc)
+                if {_node(label[id(other_zone)], f) for f in other.requires_flags} <= mine:
+                    continue                      # never before the other may appear
             out.append(f"{_zone_label(zone)}/npcs/{npc.path.name}: the name {_show(npc.name)} holds {_show(hit)} of NPC "
                        f"{_show(other.id)} ({_zone_label(other_zone)}/npcs/{other.path.name}), who has a condition for "
                        "appearing that this NPC does not wait for: a player would read that name before it holds")
@@ -931,7 +1184,7 @@ def _ends_anything(zone: Zone) -> bool:
 
 
 def _conditional(npc) -> bool:
-    return bool(npc.requires_flags or npc.until_flags)
+    return bool(npc.waits_for or npc.until_flags)
 
 
 def _not_always(zone: Zone, npcs) -> list[tuple]:
@@ -940,6 +1193,17 @@ def _not_always(zone: Zone, npcs) -> list[tuple]:
     here = {name for n in zone.npcs for name in names_of(n)}
     return [(home, n, names if home is zone else [name for name in names if name not in here])
             for home, n in npcs if _conditional(n) for names in [names_of(n)]]
+
+
+def _absent_in_living(zone: Zone, npcs) -> list[str]:
+    """The texts of what a zone does by itself (`living.told_texts`) that speak of one of `npcs` (each with its zone) who is not always
+    there, but for the NPC a text is about."""
+    texts = [*told_texts(zone), *event_texts(zone), *foe_texts(zone), *trade_texts(zone)]
+    watched = _not_always(zone, npcs) if texts else []
+    return [f"{what} speaks of {_show(n.name)} ({'' if home is zone else f'zones/{zone_identity_of(home)}/'}npcs/{n.path.name}), "
+            "who is not always there (appears_when): the lines that speak of them are not told while they are away; leave them out of it"
+            for what, text, about in texts for said in [fold_name(text)] for home, n, names in watched
+            if not (home is zone and n.id == about) and any(name_in(name, said) for name in names)]
 
 
 def _absent_in_places(zone: Zone, npcs) -> list[str]:
@@ -1180,10 +1444,10 @@ def _cross_validate(zone: Zone, limits: ValidationLimits | None, add) -> None:
         # Everything the analysis would build is sized first, from lengths alone: the flags, the
         # edges (flag rules and NPC appears_when lists), and the dependency graph once `npc_present`
         # is expanded into the NPCs' own requirements (a rule naming many NPCs multiplies).
-        edges = sum(len(r.get("requires_flags", [])) + len(r.get("excludes_flags", []))
+        edges = sum(len(r.get("requires_flags", [])) + len(r.get("requires_any_flags", [])) + len(r.get("excludes_flags", []))
                     + len(r.get("npc_present", [])) + len(r.get("phases", []))
                     for r in rules.values())
-        edges += sum(len(n.requires_flags or ()) + len(n.until_flags) for n in zone.npcs) \
+        edges += sum(len(n.waits_for) + len(n.until_flags) + sum(len(p.when_flags) for p in n.periods) for n in zone.npcs) \
             + sum(len(q.until_flags) for q in zone.quests)
         expanded = sum(len(r.get("requires_flags", []))
                        + sum(len(npc_req.get(i, ())) for i in r.get("npc_present", []))
@@ -1218,7 +1482,7 @@ def _cross_validate(zone: Zone, limits: ValidationLimits | None, add) -> None:
             add(f"{where}: {_show(f)} is not a shared flag (shared_flags does not list {_show(flag)})")
 
     for name, r in rules.items():
-        for k in ("requires_flags", "excludes_flags"):
+        for k in ("requires_flags", "requires_any_flags", "excludes_flags"):
             for f in r.get(k, []):
                 if isinstance(f, str) and "/" in f:
                     if f.partition("/")[2] == name:
@@ -1236,6 +1500,11 @@ def _cross_validate(zone: Zone, limits: ValidationLimits | None, add) -> None:
                     add(_scope_pair_text(f"flag_rules.{name}.excludes_flags", name, mine, f, theirs))
         if set(r.get("requires_flags", [])) & set(r.get("excludes_flags", [])):
             add(f"flag_rules.{name}: a flag cannot be both required and excluded")
+        one_of = set(r.get("requires_any_flags", []))
+        if one_of & set(r.get("requires_flags", [])):
+            add(f"flag_rules.{name}: requires_flags has a flag of requires_any_flags already, so that list asks for nothing: leave it out of one")
+        if one_of & set(r.get("excludes_flags", [])):
+            add(f"flag_rules.{name}: a flag of requires_any_flags is excluded too, so it is no way to this one: leave it out")
         for p in r.get("phases", []):
             if p not in phases:
                 add(f"flag_rules.{name}.phases: {_show(p)} is not a phase of this zone")
@@ -1264,9 +1533,19 @@ def _cross_validate(zone: Zone, limits: ValidationLimits | None, add) -> None:
             if "zone_id" in q.meta and q.meta["zone_id"] != env_zone:
                 add(f"quests/{q.path.name}: zone_id {_show(q.meta['zone_id'])} does not match "
                     f"environment.yaml {_show(env_zone)}")
+    quest_ids = {q.meta.get("quest_id") for q in zone.quests}
+    opening_quests = zone.readme_meta.get("opening_quests")
+    for named in opening_quests if _strs(opening_quests) else ():
+        if named not in quest_ids:
+            add(f"README.md: opening_quests: {_show(named)} is not the quest_id of a quest of this zone")
+    near = zone.readme_meta.get("near")
+    if zone_id is not None and _strs(near) and zone_id in near:
+        add(f"README.md: near: {_show(zone_id)} is this zone itself")
     _analyse_prerequisites(zone, rules, npc_req, limits, add)
-    for where, refs in [(f"npcs/{n.path.name}: appears_when", dict.fromkeys((*(n.requires_flags or ()), *n.until_flags)))
-                        for n in zone.npcs] + [(f"quests/{q.path.name}: until_flags", q.until_flags) for q in zone.quests]:
+    for where, refs in [(f"npcs/{n.path.name}: appears_when", dict.fromkeys((*n.waits_for, *n.until_flags)))
+                        for n in zone.npcs] + [(f"quests/{q.path.name}: until_flags", q.until_flags) for q in zone.quests] \
+            + [(f"npcs/{n.path.name}: periods.{p.id}.when_flags", dict.fromkeys(p.when_flags)) for n in zone.npcs for p in n.periods] \
+            + [(where, (ref,)) for where, ref in (*event_refs(zone), *foe_refs(zone), *trade_refs(zone))]:
         for f in refs:
             if isinstance(f, str) and "/" in f:
                 qualified(where, f)
@@ -1278,6 +1557,11 @@ def _cross_validate(zone: Zone, limits: ValidationLimits | None, add) -> None:
     except _StepsSpent as spent:
         zone.unfinished.append(f"{spent} (what until_flags ends too early was not all looked for)")
         zone.warnings.append(zone.unfinished[-1])
+    try:
+        _choice_problems({zone_id or "": zone}, _step_counter(limits, "this zone's"), add)
+    except _StepsSpent as spent:
+        zone.unfinished.append(f"{spent} (what can never be, whichever flag of requires_any_flags holds, was not all looked for)")
+        zone.warnings.append(zone.unfinished[-1])
     if why := opening(zone.readme_body or "")[1]:
         zone.warnings.append(f"README.md: the zone has no opening line: {why}; an opening is a quotation of plain text, by itself, "
                              "before the first `## `")
@@ -1287,15 +1571,30 @@ def _cross_validate(zone: Zone, limits: ValidationLimits | None, add) -> None:
                              "same character in any other word: no model is told of it as a place of this zone; give it a "
                              "name of two characters or more")
     for n in zone.npcs:
+        if set(n.requires_any_flags).intersection(n.requires_flags or ()):
+            add(f"npcs/{n.path.name}: appears_when: requires_flags has a flag of requires_any_flags already, so that list asks for nothing: "
+                "leave it out of one")
         if n.until_flags and not n.afterwards:
             zone.warnings.append(f"npcs/{n.path.name}: until_flags without afterwards: once {_show(n.name)} has left, nobody here can say "
                                  "where to; write a line of what anybody may say of it (appears_when.afterwards)")
     zone.warnings.extend(f"README.md: {note}" for note in _absent_in_places(zone, [(zone, n) for n in zone.npcs]))
     zone.warnings.extend(_afterwards_too_soon(zone, [(zone, n) for n in zone.npcs], [zone]))
+    zone.warnings.extend(_absent_in_living(zone, [(zone, n) for n in zone.npcs]))
+    living_problems(zone, add)
+    event_problems(zone, rules, declared, add)
+    foe_problems(zone, rules, declared, add)
+    afterwards_problems(zone, add)
+    if (open_still := trade_problems(zone, phases, declared, add, None if limits is None else limits.max_graph_steps)) is not None:
+        zone.unfinished.append(open_still)
+        zone.warnings.append(open_still)
     for n in zone.npcs:
         unknown = sorted(set(n.persona["daily_routine"]) - phases)
         if unknown:
             add(f"npcs/{n.path.name}: daily_routine keys {_list_text(unknown)} are not phases of this zone")
+        for period in n.periods:
+            other = sorted(set(period.card.persona["daily_routine"]) - phases - set(unknown))
+            if other:
+                add(f"npcs/{n.path.name}: periods.{period.id}: daily_routine keys {_list_text(other)} are not phases of this zone")
     if not zone.quests:
         return
     for q in zone.quests:
@@ -1318,6 +1617,24 @@ def _cross_validate_personas(zone: Zone, add) -> None:
         if p.npc_id in by_npc_id:
             add(f"{where}: npc_id {_show(p.npc_id)} already has a persona ({by_npc_id[p.npc_id]})")
         by_npc_id.setdefault(p.npc_id, p.path.name)
+    periods = {(n.id, period.id) for n in zone.npcs for period in n.periods}
+    tiers = {p.npc_id: p.tier for p in reversed(zone.personas)}
+    taken: dict[tuple[str, str], str] = {}
+    for p in zone.period_personas:
+        where = f"personas/{p.path.name}"
+        if (p.npc_id, p.period) not in periods:
+            add(f"{where}: period {_show(p.period)} is not a period of the card of NPC {_show(p.npc_id)} in this zone")
+        elif p.npc_id not in tiers:
+            add(f"{where}: NPC {_show(p.npc_id)} has no persona for the time before: a persona of a period stands for another one")
+        elif tiers[p.npc_id] != p.tier:
+            add(f"{where}: tier {p.tier} is not that of the NPC's other persona ({tiers[p.npc_id]}): what they remember does not change "
+                "with a period")
+        if p.id in by_persona_id:
+            add(f"persona_id {_show(p.id)} is used by both {by_persona_id[p.id]} and {p.path.name}")
+        by_persona_id.setdefault(p.id, p.path.name)
+        if (p.npc_id, p.period) in taken:
+            add(f"{where}: period {_show(p.period)} of {_show(p.npc_id)} already has a persona ({taken[p.npc_id, p.period]})")
+        taken.setdefault((p.npc_id, p.period), p.path.name)
 
 
 def flag_layer(flag: str, rules: dict[str, dict], shared: dict[str, str] | None = None,

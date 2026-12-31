@@ -1053,6 +1053,18 @@ class PreviewCommandTests(CommandHarness):
         from theseed.core.text import display_text
         return "".join(f"===== {role}/{m['role']} =====\n{display_text(m['content'])}\n\n" for m in messages)
 
+    def test_a_vendor_of_a_zoneless_pack_warns_only_with_memory(self):
+        for path in self.zone_dir.rglob("*"):
+            if path.suffix in (".md", ".yaml"):
+                path.write_bytes(b"".join(line for line in path.read_bytes().splitlines(keepends=True) if not line.startswith(b"zone_id:")))
+        save = str(self.base / "save")
+        self.assertEqual(self.preview("--save", save)[2], "")
+        for code, _, err in (self.preview("--memory", save), self.play(StubChat(self, SCRIPT[:2]), [], "--memory", save)):
+            with self.subTest(err=err):
+                self.assertEqual(code, 0, err)
+                self.assertEqual(err.count("VENDOR npc-mw-ferry-girl"), 1)
+                self.assertIn("zone_id", err)
+
     def test_the_memory_blocks_are_shown_and_nothing_is_written(self):
         save = self.base / "save"
         self.assertEqual(self.play(StubChat(self, SCRIPT[:4]), ["小芮你好。"], "--memory", str(save))[0], 0)

@@ -9,6 +9,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import shutil
 import selectors
 import signal
 import subprocess
@@ -77,6 +78,22 @@ class NamedFileTests(unittest.TestCase):
     def play(self, script: Path):
         return seed("play", str(ZONE), "--pack-root", str(EXAMPLE), "--script", str(script), "--base-url",
                     "http://127.0.0.1:9/v1", "--model", "m")
+
+    def test_a_save_without_a_zone_says_how_to_give_one(self):
+        code, _, err = seed("play", "--save", str(self.base / "new"))
+        self.assertEqual(code, 2)
+        self.assertIn("seed play ZONE", err)
+
+    def test_a_utf8_signature_is_not_part_of_the_first_script_command(self):
+        sys.path[:0] = [p for p in SOURCES if p not in sys.path]
+        from theseed.cli.commands import build_parser
+        from theseed.cli.runtime import ready_to_play
+        from theseed.llm import FakeText
+
+        script = self.base / "actions.txt"
+        script.write_text("/quit\n", encoding="utf-8-sig")
+        args = build_parser().parse_args(["play", str(ZONE), "--script", str(script)])
+        self.assertEqual(ready_to_play(args, FakeText([])), (None, ["/quit"]))
 
     def test_a_script_too_large_not_utf8_or_not_a_file_stops_play_before_it_starts(self):
         big = self.base / "actions.txt"
@@ -175,6 +192,50 @@ class SameOutputTests(unittest.TestCase):
         shared = ": --base-url and --model are required to play; "      # each names its own way to see the prompts
         self.assertEqual(new[2].count(shared), 1)
         self.assertEqual(legacy[2].count(shared), 1)
+
+    def test_fights_are_told_without_a_model(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pack = Path(tmp) / "pack"
+            shutil.copytree(EXAMPLE, pack)
+            zone = next(p.parent for p in sorted(pack.glob("zones/*/environment.yaml")))
+            args = ("fights", str(zone), "--pack-root", str(pack))
+            self.assertEqual(seed(*args)[0], 2)
+            foes = {"schema": "the-seed/foes/v1", "hero": {"level": 1, "hp": 100, "attack": 20, "heavy": 32, "wields": "一根木棍"}, "wakes": "你在屋裡醒來。", "foes": [
+                {"id": "goose", "name": "大白鵝", "level": 1, "hp": 60, "flee": 60, "at": "蘆葦淺灘", "look": "一隻鵝伸長脖子。", "won": "鵝拍著翅膀走了。", "lines": {kind: ["木棍落在翅膀上，白毛亂飛。"] for kind in ("rush_in", "strike", "strike_open", "heavy", "heavy_open")},
+                 "moves": [{"id": "rush", "tell": "鵝伏低脖子。", "hit": 20, "opens": True}, {"id": "peck", "tell": "鵝張開嘴。", "hit": 8}]}]}
+            (zone / "foes.json").write_text(json.dumps(foes, ensure_ascii=False), "utf-8")
+            code, out, err = seed(*args, "--times", "4")
+            self.assertEqual((code, err), (0, ""))
+            self.assertRegex(out, "# 大白鵝（goose）\n\n- 看預兆打：贏 100%")
+            self.assertEqual(out.count("〔戰鬥開始〕"), 4)
+            self.assertIn("木棍落在翅膀上，白毛亂飛。", out)
+            self.assertEqual(seed(*args, "--times", "4"), (code, out, err))
+            self.assertNotEqual(seed(*args, "--times", "4", "--seed", "2")[1], out)
+            self.assertEqual((seed(*args, "--foe", "swan")[0], seed(*args, "--times", "-1")[0]), (2, 2))
+            self.assertEqual(seed(*args, "--weapon", "club")[0], 2)
+            (pack / "items.yaml").write_text(json.dumps({"schema": "the-seed/items/v1", "items": {"club": {"name": "木槌", "unit": "把", "weapon": 30}, "egg": {"name": "鵝蛋"}}}, ensure_ascii=False), "utf-8")
+            bare, armed = (seed(*args, "--times", "0", *more) for more in ((), ("--weapon", "club")))      # (what one has a weapon for is not the author's number any more)
+            self.assertIn("手上：什麼也沒有（攻擊 20，重擊 32）", bare[1])
+            self.assertIn("手上：一把木槌（攻擊 50，重擊 80）", armed[1])
+            self.assertEqual((bare[0], armed[0], seed(*args, "--weapon", "egg")[0]), (0, 0, 2))
+            things = {"vest": {"name": "草背心", "armor": 9}, "coat": {"name": "蓑衣", "armor": 40}, "lid": {"name": "鍋蓋", "armor": 10, "part": "shield"}, "egg": {"name": "鵝蛋"}}
+            (pack / "items.yaml").write_text(json.dumps({"schema": "the-seed/items/v1", "items": things}, ensure_ascii=False), "utf-8")
+            code, out, _ = seed(*args, "--times", "1", "--wears", "vest", "--wears", "coat", "--wears", "lid")      # (of the two for one part the better one)
+            self.assertEqual((code, "護具：蓑衣、鍋蓋（防禦 50）" in out, "護具：蓑衣、鍋蓋\n" in out), (0, True, True))
+            self.assertEqual(seed(*args, "--wears", "egg")[0], 2)
+            things["pike"] = {"name": "長矛", "weapon": 30, "hands": 2}
+            (pack / "items.yaml").write_text(json.dumps({"schema": "the-seed/items/v1", "items": things}, ensure_ascii=False), "utf-8")
+            self.assertIn("護具：蓑衣（防禦 40）", seed(*args, "--times", "0", "--weapon", "pike", "--wears", "coat", "--wears", "lid")[1])
+            (pack / "items.yaml").unlink()
+            goose = foes["foes"][0]                             # one of the zone's routine is seen as it says there
+            del goose["at"], goose["look"]
+            goose["group"] = "geese"
+            (zone / "foes.json").write_text(json.dumps(foes, ensure_ascii=False), "utf-8")
+            (zone / "routine.json").write_text(json.dumps({"schema": "the-seed/routine/v1", "groups": [
+                {"id": "geese", "name": "白鵝", "plan": [{"phase": "morning_mist", "at": "蘆葦淺灘", "say": "三隻白鵝在水邊排成一列。"}]}]}, ensure_ascii=False), "utf-8")
+            code, out, err = seed(*args, "--times", "1")
+            self.assertEqual((code, err), (0, ""))
+            self.assertIn("你朝大白鵝擺好架勢。三隻白鵝在水邊排成一列。", out)
 
     def test_probe(self):
         for extra in (["--dry-run"], ["--dry-run", "--npc", "npc-mw-ferry-girl", "--seed", "3"], ["--dry-run", "--npc", "nobody"]):
@@ -427,6 +488,16 @@ class SignalTests(unittest.TestCase):
 
 
 class PlayWithoutAModelTests(unittest.TestCase):
+    def test_missing_zone_hints_use_the_syntax_of_each_command(self):
+        code, _, err = seed("play")
+        self.assertEqual(code, 2)
+        self.assertIn("seed play ZONE", err)
+        self.assertNotIn("--zone", err)
+        self.assertNotIn("--audit", err)
+        code, _, err = old(OLD_RUNTIME)
+        self.assertEqual(code, 2)
+        self.assertIn("--zone or --audit", err)
+
     def test_play_without_a_model_says_so_without_a_traceback(self):
         env = environment()
         for name in ("SEED_LLM_BASE_URL", "SEED_LLM_MODEL", "SEED_LLM_API_KEY"):

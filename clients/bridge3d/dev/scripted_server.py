@@ -2,7 +2,7 @@
 """A real seed-server with a scripted model and a pretend Discord, for trying a 3D scene on your own machine.
 
     python3 clients/bridge3d/dev/scripted_server.py --checkout CHECKOUT --pack PACK --data DIR \\
-        --origin http://127.0.0.1:8790 [--port 8791] [--open ZONE_ID ...] [--return-path PATH ...] [--delay 1.5]
+        --origin http://127.0.0.1:8790 [--port 8791] [--open ZONE_ID ...] [--return-path PATH ...] [--scenes-file SCENES.json] [--delay 1.5]
 
 CHECKOUT is a checkout of this repository that has the play API (server/seed-server, sdk/python); it and PACK are only
 read. DIR is the one writable directory. The engine is the real one: it validates and commits every turn, keeps the
@@ -11,7 +11,8 @@ no network, no key) and Discord (`PretendDiscord`: the page `serve.py` shows). S
 the transport's, never a model's: `--delay` is how long each of the two model calls of a turn waits.
 
 With --open, only those zones are open to travel (the first one is where players start). With --return-path, a sign-in may
-end on that page (`play.auth.return_paths`; the checkout has to know it). Listens on 127.0.0.1 only.
+end on that page (`play.auth.return_paths`; the checkout has to know it). With --scenes-file, the story is told where the scene
+says that its characters are (`play.scenes_file`). Listens on 127.0.0.1 only.
 """
 
 from __future__ import annotations
@@ -105,6 +106,9 @@ def main(argv=None) -> int:
     ap.add_argument("--port", type=int, default=8791)
     ap.add_argument("--open", action="append", default=[], metavar="ZONE_ID", help="only these zones are open to travel")
     ap.add_argument("--return-path", action="append", default=[], metavar="PATH", help="a page a sign-in may end on")
+    ap.add_argument("--scenes-file", type=Path, help="the scenes.json of the shell page, for where its characters are")
+    ap.add_argument("--presence", action="append", default=[], metavar="SCENE=ZONE_ID,…", help="players see each other in this scene (play.presence)")
+    ap.add_argument("--names", action="store_true", help="with --presence: who lets it be read is named to whoever stands beside them")
     ap.add_argument("--delay", type=float, default=1.5, help="seconds each pretended model call takes (two per turn)")
     args = ap.parse_args(argv)
     checkout = args.checkout.resolve()
@@ -124,10 +128,17 @@ def main(argv=None) -> int:
         if unknown := sorted(set(args.open) - zones):
             ap.error(f"the pack has no zone {', '.join(unknown)}")
         closed = tuple(sorted(zones - set(args.open)))
+    if args.presence:
+        from theseed_server.settings import PlayPresence, PresenceScene
+        scenes = tuple((code, PresenceScene(tuple(zone.split(",")), (-5000.0, -5000.0, 5000.0, 5000.0))) for code, _, zone in (x.partition("=") for x in args.presence))
+        seen = {"presence": PlayPresence(True, scenes, max_people=20, names=args.names)}
+    else:
+        seen = {}                                               # (an older checkout has no such key)
     pages = {"return_paths": tuple(args.return_path)} if args.return_path else {}      # (an older checkout has no such key)
+    more = {"scenes_file": str(args.scenes_file.resolve())} if args.scenes_file else {}
     settings = Settings(root=pack, data=args.data.resolve(), checkout=checkout, port=args.port,
                         allowed_origins=(args.origin,), play=PlaySettings(
-                            enabled=True, trusted_proxies=("127.0.0.1",), travel=PlayTravel(closed),
+                            enabled=True, trusted_proxies=("127.0.0.1",), travel=PlayTravel(closed), **more, **seen,
                             auth=PlayAuth("1", "1", f"{args.origin}/play/v1/auth/callback", "/", **pages))).check()
     model = ScriptedModel(Capability, parse_model_json, args.delay)
     server, app, _ = start(settings, log=sys.stderr, play={

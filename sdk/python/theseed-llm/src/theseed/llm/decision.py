@@ -38,7 +38,7 @@ from typing import Literal, NotRequired, TypedDict
 from theseed.core.numeric import finite_number
 from theseed.core.text import dump_json
 
-from .client import DECODE_ERRORS, TRANSPORT_ERRORS, Endpoint, EndpointAdapter, bind_session, error_category
+from .client import DECODE_ERRORS, TRANSPORT_ERRORS, Endpoint, EndpointAdapter, bind_session, error_category, telling_refusals
 from .contracts import Capability, NotConfigured, UnconfiguredDecision, is_configured
 from .usage import judged, watched
 
@@ -217,6 +217,8 @@ class TextBackedDecision:
     object in their order. A failed call is an "error" result, an unconfigured text model a "not_configured" one;
     neither raises."""
 
+    via_text = True                             # what it asks, it asks of the text model's service
+
     def __init__(self, text, temperature: float = 0.0):
         self.text, self.temperature = text, temperature
 
@@ -243,7 +245,7 @@ class TextBackedDecision:
         messages = [{"role": "system", "content": DECISION_PROMPT},
                     {"role": "user", "content": dump_json({"state": state, "questions": shown}, 1)}]
         try:
-            with judged() as verdict:
+            with judged() as verdict, telling_refusals():
                 answers = self.text.chat_json(messages, decision_schema(questions), "decision", temperature=self.temperature)
                 result = check_result(questions, {"status": "selected", "answers": answers})
                 verdict.failed = result["status"] == "error"
@@ -424,7 +426,11 @@ class TypedQuestionsHTTP(EndpointAdapter):
         for name, question in questions.items():
             if question["type"] == "score" and not all(text.strip() for _, text in criteria_pairs(question)):
                 return error_result(f"{name}: every level of a score needs a text (the label the service answers with)")
-        payload = {"model": self.model, "state": state_text(state), "questions": typed_questions(questions)}
+        try:
+            encoded = state_text(state)
+        except TypeError:
+            return error_result("the state must have sortable JSON object keys")
+        payload = {"model": self.model, "state": encoded, "questions": typed_questions(questions)}
         try:
             with watched("decision", "", self.model) as call:
                 raw = call.answer = self.endpoint.post_json(None, payload)
@@ -477,7 +483,7 @@ class FakeDecision:
         self.calls.append({"state": copy.deepcopy(state), "questions": copy.deepcopy(questions)})
         if callable(self.script):
             raw = self.script(state, questions)
-            if isinstance(raw, dict) and "status" in raw:
+            if isinstance(raw, dict) and isinstance(raw.get("status"), str):
                 return check_result(questions, raw)
             return check_result(questions, {"status": "selected", "answers": raw})
         return check_result(questions, {"status": "selected",

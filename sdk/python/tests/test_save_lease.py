@@ -332,6 +332,28 @@ class SessionLeaseTests(TwoZoneCase):
         self.assertEqual(save_files(self.base / "save"), held)
         game.write(second, lock)
 
+    def test_a_preview_reads_the_new_index_when_a_save_retired_the_zone_file(self):
+        root = self.open_save()
+        game = SaveGame(root)
+        player, lock = self.playing(TIDE, FIND_RELIC)
+        game.start(player)
+        self.assertEqual(player.act("看看四周。").status, "committed")
+        game.write(player, lock)
+        self.assertEqual(player.act("翻找木箱。").status, "committed")
+        shown, _ = self.playing(TIDE)
+        reader = SaveGame(root, lock_save=False)
+        read = reader._read_zone
+
+        def during_save(*args, **kw):
+            if shown_read.call_count == 1:
+                game.write(player, lock)
+            return read(*args, **kw)
+
+        with mock.patch.object(reader, "_read_zone", side_effect=during_save) as shown_read:
+            reader.resume(shown, lock)
+        self.assertEqual((shown.turn, shown.world.flags), (2, {"relic_found"}))
+        self.assertEqual(player.standing(), "playing")
+
     def test_what_is_shown_is_what_was_read_and_is_never_written(self):
         """A preview read the first turn while the second was being saved: it is neither, whatever the disk says by then."""
         root = self.open_save()

@@ -16,7 +16,7 @@
 // turns out to hold its commit. A `corrected` event (or a committed snapshot carrying `corrected`) lifts the voided
 // turn back to running and then committed, with its narration; nothing else reopens a finished turn.
 
-import { cleanSuggestions, readPassages } from './guidance.js';
+import { cleanSuggestions, readPassages, readTrade } from './guidance.js';
 
 export const Phase = Object.freeze({
   IDLE: 'idle',
@@ -41,8 +41,7 @@ export function isActive(phase) {
 }
 
 /** The server writes it now: it neither waits in the queue nor is there anything of the answer (that only comes once it is written). */
-export const isWriting = (s) => s.phase === Phase.RUNNING && !s.lost;
-const hasBegun = (s) => s.phase === Phase.RUNNING || s.phase === Phase.NARRATING;
+export const isWriting = (s) => s.phase === Phase.RUNNING && !s.lost && !s.held;
 
 export function initialTurnState() {
   return {
@@ -51,22 +50,26 @@ export function initialTurnState() {
     seq: null,
     action: '',
     position: null,
+    startsIn: null,        // about how many seconds until it begins, while it waits and the server says so
+    startsLate: false,     // ... and whether that time is over
     segments: [],          // narration segments by index, as received
     narration: '',         // the full text once committed
     passages: null,        // what it is made of (narration, lines), when the server says it; null: only the text is known
     state: null,           // the committed state (same shape as /me)
-    suggestions: [],       // suggested next actions given with the commit (optional; cleaned, at most 4)
+    trade: null,           // { gave, got }: what changed hands in the turn, in the server's words; { none }: that nothing did
+    suggestions: [],       // suggested next actions given with the commit (optional; cleaned, at most 5)
     error: null,           // §2.9 error object (voided) or { code, ... } (failed)
     commitUnknown: null,   // { code, message } while the server cannot yet tell whether the turn was committed
     attempt: 0,            // submission attempt number (idempotent resends)
     retryCode: null,       // the error code that caused the current automatic resend (whyAgain in turns.js)
     retryAfter: null,      // its Retry-After, in seconds
+    held: false,           // it began, and waits because too many ask at once (the server says when that is over)
     slow: 0,               // how often it was said that it takes long (createSlowWatch in turns.js)
-    began: false,          // of a voided turn: the server had begun to write it
     lost: false,           // the server knows nothing of it any more: what became of it is not known here
     connection: 'idle',    // idle | stream | reconnecting | polling
     mismatch: false,       // the streamed segments did not add up to committed.narration (full text wins)
     corrected: null,       // { code, message } when the server corrected a turn it had called voided
+    unconfirmed: false,    // committed, and a step of it that nobody could confirm does not count yet
   };
 }
 
@@ -77,6 +80,9 @@ export function visibleNarration(s) {
   for (let i = 0; i < s.segments.length && typeof s.segments[i] === 'string'; i += 1) out += s.segments[i];
   return out;
 }
+
+const waits = (s, said) => ({ position: Number.isInteger(said?.position) ? said.position : s.position,
+  startsIn: Number.isInteger(said?.starts_in) && said.starts_in > 0 ? said.starts_in : null, startsLate: said?.starts_late === true });
 
 function advance(s, phase, patch = {}) {
   if (isTerminal(s.phase)) return s;
@@ -99,16 +105,16 @@ function fromTurn(s, turn) {
     action: typeof turn.action === 'string' ? turn.action : s.action };
   switch (turn.status) {
     case 'queued':
-      return advance({ ...s, ...base }, Phase.QUEUED, { position: Number.isInteger(turn.position) ? turn.position : s.position });
+      return advance({ ...s, ...base }, Phase.QUEUED, waits(s, turn));
     case 'running': {
-      const next = advance({ ...s, ...base }, Phase.RUNNING);
+      const next = { ...advance({ ...s, ...base }, Phase.RUNNING), held: turn.held === true };
       return turn.commit_unknown ? unknown(next, turn.commit_unknown) : next;
     }
     case 'committed':
       return commit({ ...s, ...base }, turn, corrected);
     case 'voided':
       return isTerminal(s.phase) ? s
-        : { ...s, ...base, phase: Phase.VOIDED, began: hasBegun(s), commitUnknown: null, error: turn.error || { code: 'unknown' } };
+        : { ...s, ...base, phase: Phase.VOIDED, commitUnknown: null, error: turn.error || { code: 'unknown' } };
     default:
       return s;
   }
@@ -122,13 +128,13 @@ function unknown(s, data) {
   return { ...base, commitUnknown: { code, message: typeof data?.message === 'string' ? data.message : '' } };
 }
 
-function commit(s, { narration, passages, state, suggestions } = {}, corrected = null) {
+function commit(s, { narration, passages, state, suggestions, unconfirmed, trade, no_trade, made_up } = {}, corrected = null) {
   if (s.phase === Phase.COMMITTED) return s;
   if (s.phase === Phase.VOIDED && !corrected) return s;   // voided is final unless the server corrects it
   const full = typeof narration === 'string' ? narration : visibleNarration(s);
   const streamed = s.segments.join('');
-  return { ...s, phase: Phase.COMMITTED, narration: full, passages: readPassages(passages), state: state ?? null, commitUnknown: null,
-    error: null, corrected: corrected || s.corrected || null,
+  return { ...s, phase: Phase.COMMITTED, narration: full, passages: readPassages(passages), state: state ?? null, trade: readTrade({ trade, no_trade, made_up }), commitUnknown: null,
+    error: null, corrected: corrected || s.corrected || null, unconfirmed: Boolean(unconfirmed),
     suggestions: cleanSuggestions(suggestions), mismatch: s.segments.length > 0 && streamed !== full };
 }
 
@@ -148,9 +154,11 @@ export function turnReducer(s, ev) {
       if (isActive(s.phase) && s.turnId === ev.turnId) return s;
       return { ...initialTurnState(), phase: Phase.QUEUED, turnId: ev.turnId, action: ev.action ?? '' };
     case 'queued':
-      return advance(s, Phase.QUEUED, { position: Number.isInteger(ev.data?.position) ? ev.data.position : s.position });
+      return advance(s, Phase.QUEUED, waits(s, ev.data));
     case 'started':
       return advance(s, Phase.RUNNING);
+    case 'held':
+      return s.phase === Phase.RUNNING ? { ...s, held: ev.data?.held === true, slow: 0 } : s;
     case 'commit_unknown':
       return unknown(s, ev.data);
     case 'corrected': {
@@ -172,7 +180,7 @@ export function turnReducer(s, ev) {
       return commit(s, ev.data);
     case 'voided':
       return isTerminal(s.phase) ? s
-        : { ...s, phase: Phase.VOIDED, began: hasBegun(s), commitUnknown: null, error: ev.data?.error || { code: 'unknown' } };
+        : { ...s, phase: Phase.VOIDED, commitUnknown: null, error: ev.data?.error || { code: 'unknown' } };
     case 'snapshot':
       return fromTurn(s, ev.turn);
     case 'slow':

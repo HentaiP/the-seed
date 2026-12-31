@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { ApiError, createApi } from '../src/api.js';
 import { createSessionCheck, isSamePlayer, isSameSession, isSameView, provenRead } from '../src/session.js';
-import { createTurnSubmitter } from '../src/turns.js';
+import { createSends } from '../src/sends.js';
 import { oneMore, together } from '../src/util.js';
 
 const JSON_TYPE = { 'Content-Type': 'application/json' };
@@ -202,7 +202,11 @@ test('a request without a signal of its own is ended with the page, a stream too
   const life = new AbortController(); const got = [];
   const api = createApi({ signal: life.signal, fetchImpl: async (url, init) => { got.push(init.signal); return new Response('{}', { headers: { 'Content-Type': url.endsWith('/events') ? 'text/event-stream' : 'application/json' } }); } });
   await api.getMe(); await api.travel('z'); await api.turnEvents('t'); await api.supportEvents('m');
-  assert.ok(got.length === 4 && got.every((signal) => signal === life.signal));
+  assert.equal(got.length, 4);
+  assert.ok(got.slice(0, 2).every((signal) => signal.aborted));  // requests have their own deadlines
+  assert.ok(got.slice(2).every((signal) => signal === life.signal));
+  life.abort();
+  assert.ok(got.every((signal) => signal.aborted));
 });
 
 test('nobody is over: a wait that fails is a server that does not answer, and a write that was done says that it was', async () => {
@@ -424,11 +428,12 @@ test('such a write whose outcome cannot be read is not repeated by itself, and k
   const s = lossy({ answer: (method, path) => (method === 'GET' ? new Response('', { status: 502 }) : {}) });
   s.lost = true;
   const ids = [];
-  const sender = createTurnSubmitter({ postTurn: (id, action) => { ids.push(id); return s.api.postTurn(id, action); }, newId: () => `id${ids.length}`, sleep: async () => {} });
-  await assert.rejects(sender.submit('走'), { code: 'view_unchecked' });
+  const sends = createSends({ newId: () => `id${ids.length}`, sleep: async () => {} });
+  const submit = (action) => { const x = sends.press(action); return sends.run(x, { post: (how) => { ids.push(x.id); return s.api.postTurn(x.id, action, how); } }); };
+  await assert.rejects(submit('走'), { code: 'view_unchecked' });
   assert.deepEqual(ids, ['id0']);
-  assert.equal(sender.pending.uncertain, true);
-  await sender.submit('走').catch(() => {});                   // the player presses again: the same id
+  assert.equal(sends.uncertain('走'), true);
+  await submit('走').catch(() => {});                   // the player presses again: the same id
   assert.deepEqual(new Set(ids), new Set(['id0']));
 });
 
@@ -442,4 +447,25 @@ test('together: calls that come at once are one, a later one is another', async 
   call();
   await new Promise((r) => setTimeout(r, 15));
   assert.equal(n, 2);
+});
+
+test('R7: crossing views requires the same player and generation, and a new view to send', () => {
+  const bound = { player_id: 'a', view: 'v1', character_generation: 'a'.repeat(32) };
+  const next = { ...bound, view: 'v2' };
+  assert.equal(isSameSession(bound, next), true);
+  for (const change of [{ player_id: 'b' }, { character_generation: 'b'.repeat(32) },
+    { character_generation: undefined }, { view: undefined }, { view: '' }]) {
+    assert.equal(isSameSession(bound, { ...next, ...change }), false);
+  }
+});
+
+test('R7: an unchecked private read must still be bracketed by the very same view', async () => {
+  let reads = 0;
+  const mark = 'a'.repeat(32);
+  const api = createApi({ guard: { lost: true },
+    sameSession: async () => { api.setView(++reads === 1 ? 'v1' : 'v2', mark); return true; },
+    fetchImpl: async () => new Response('{"items":[]}', { headers: JSON_TYPE }) });
+  api.setView('v1', mark);
+  await assert.rejects(api.listTurns(), { network: true });
+  assert.equal(reads, 2);
 });

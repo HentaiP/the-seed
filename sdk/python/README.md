@@ -26,7 +26,7 @@
 | `theseed-world` | `theseed.world` | 世界狀態：時鐘與週期、氣溫、天氣（同一個 seed 得到同樣的天氣）、旗標規則（含跨區的共用旗標與 RFC-0003 的 `scope`：`rule_scope()`）、登場、作息、地點；`snapshot()`／`restore()`（存檔與黃金測試用，只存引擎決定的東西，其餘都由它推得）；`zones_of_pack()` 載入整包每一區（共用世界用） |
 | `theseed-llm` | `theseed.llm` | 模型能力契約，五種：`TextGeneration`、`Decision`（引擎列出候選的題目，答案不在候選內就是 error，狀態與題目合計 24 KB 上限；`score` 的候選是依序由低到高的等級，寫成 `[鍵, 說明]` 的有序清單，或依插入順序的物件）、`Embedding`、`Speech`／`CloneSpeech`、`Transcription`；每種都有 `Unconfigured*`（沒接就關掉該功能）與 `Fake*`（腳本化、可重現）；OpenAI 相容的 adapter（`OpenAICompatible`、`OpenAIEmbedding`、`OpenAISpeech`、`OpenAITranscription`）、`TextBackedDecision`、`DecisionHTTP`（`POST <base>/decide` 的介面）、`TypedQuestionsHTTP`（型別化問題的決策服務，送到設定的完整 URL）全部走同一個 HTTP client（`Endpoint`）；`ModelSet` 一次帶齊五種，可由設定檔建立 |
 | `theseed-memory` | `theseed.memory` | NPC 記憶：事件（來源封閉集合：親眼所見〔只有引擎確認的事〕、敘事〔模型寫的場面，重要度最多 4，永不成為核心事實〕、有人說過、推論、作者設定；選填的 `audience`：`world` 或 `player:<id>`，共用世界的召回與核心印象只取讀得到的，而且每位 NPC 依 audience 分組存放：`world/` 一組、`players/<玩家>/` 每位玩家一組，各有事件帳、核心印象、整理紀錄與上限）、召回（關鍵字 BM25 × 世界時間衰減 × 重要度；選填的向量與決策篩選）、日終整理（規則版；模型版只有介面）、Tier 政策；`InMemoryStore` 與 `SqliteStore`（存檔裡每位 NPC 一個目錄，VENDOR 的放在它的區域底下 `memory/zones/<zone_id>/<npc_id>/`，換個區域重開存檔也不會讀到別區的同名 NPC；每位 NPC 的事件編號來自它自己的計數檔 `next_id`，絕不從文字推算；`events.jsonl` 是唯一的依據；搜尋索引不在存檔裡，由帳本在記憶體中建出；每位 NPC 的變更都在它的鎖底下進行） |
-| `theseed-session` | `theseed.session` | 回合引擎：規劃者 → 守門 → 敘事者 → 守門 → 提交；`Session.act()` 回傳 `TurnResult`（含 `world_snapshot`），`Session.preview()` 回傳一回合請求的預覽（不呼叫模型，與實際送出的差在哪裡見下）；給了記憶庫就記錄、召回、日終整理（規劃者從不看記憶，記憶出錯不擋回合）；`theseed.session.save` 是存檔格式 v2（`index.json` 加每區一檔：多區、共用旗標；讀得懂 v1，第一次寫回時備份成 `world.v1.json`）；`theseed.session.shared` 是多人共用世界（RFC-0003：世界層／玩家層、每區一條佇列、提交時重新驗證、`world-save/v1`＋`player-save/v1`、單人存檔匯入） |
+| `theseed-session` | `theseed.session` | 回合引擎：規劃者 → 守門 → 敘事者 → 守門 → 提交；`Session.act()` 回傳 `TurnResult`（含 `world_snapshot`），`Session.preview()` 回傳一回合請求的預覽（不呼叫模型，與實際送出的差在哪裡見下）；給了記憶庫就記錄、召回、日終整理（規劃者從不看記憶，只指出玩家要誰回想，記憶出錯不擋回合）；`theseed.session.save` 是存檔格式 v2（`index.json` 加每區一檔：多區、共用旗標；讀得懂 v1，第一次寫回時備份成 `world.v1.json`）；`theseed.session.shared` 是多人共用世界（RFC-0003：世界層／玩家層、每區一條佇列、提交時重新驗證、`world-save/v1`＋`player-save/v1`、單人存檔匯入） |
 | `theseed-probe` | `theseed.probe` | 知識邊界抽樣檢查 |
 | `theseed-nexus` | `theseed.nexus` | Seed Nexus 跨世界角色交換（[`nexus/NEXUS_PROTOCOL.md`](../../nexus/NEXUS_PROTOCOL.md)）：轉換設定是資料（`seed/profiles/`，套件內附複本；`ProfileCatalog`、`audit_problem` 供稽核用）、簽章的 v2 封包（`export_avatar`、`verify_packet`、`import_avatar`；ed25519 信任清單、目標世界綁定與必填效期、匯入紀錄防重放、只還原最新一份的原世界快照並帶回在外的進步，兩個世界互相宣告夥伴時也帶回新技能；快照屬於封存它的部署；不能還原的回家封包預設拒絕（`home_not_restorable`，可明確改當訪客；那份副本帶 `imported_as_visitor` 標記，再匯出時不會封新快照）；只有封存快照的部署能還原（每次匯入都要給本部署的 `--deployment`）；換算後再也匯出不了的訪客在匯入時就拒絕（`unexportable`），回家的快照照常還原、只在報告的 `warnings` 提醒；原世界匯出後角色外出中，`is_away`；`release_avatar` 只撤銷本部署記下的事件；紀錄只保留每個角色最新的一筆，其餘移到封存檔）、舊版 v1 轉換器與它的輸入規則（`check_avatar`、`check_packet`、`convert_checked`，MCP 工具與命令列共用；v1 對照表照 main 原樣凍結，不讀設定檔） |
 | `theseed-mcp` | `theseed.mcp` | MCP：`theseed.mcp.tools`（工具本身，不含傳輸層）與 `theseed.mcp.stdio`（JSON-RPC 與行程訊號） |
@@ -72,13 +72,13 @@ session = Session(World(zone, seed=0), None)       # 沒有模型也能看：這
 print(session.preview("我走到燈守塔下。"))
 ```
 
-要真的玩，給它一個模型：任何有 `/chat/completions` 的端點都可以，金鑰只從環境變數 `SEED_LLM_API_KEY` 讀。
+要真的玩，給它一個模型：任何有 `/chat/completions` 的端點都可以，用 `resolve_api_key()` 從環境變數 `SEED_LLM_API_KEY` 讀取金鑰，未設定時傳入 `None`。
 
 ```python
-from theseed.llm import OpenAICompatible
+from theseed.llm import OpenAICompatible, resolve_api_key
 
 base_url, model = "http://127.0.0.1:8000/v1", "text-model-a"            # 換成你的端點與模型名稱
-text_model = OpenAICompatible(base_url, model)
+text_model = OpenAICompatible(base_url, model, api_key=resolve_api_key())
 session = Session(World(zone, seed=0), text_model)
 result = session.act("我走到燈守塔下。")              # result.status、result.text、result.flags_set、result.notes、result.cause
 ```
@@ -94,7 +94,7 @@ result = session.act("我走到燈守塔下。")              # result.status、
 預設關閉，關閉時請求裡不帶任何記憶。
 
 ```python
-from theseed.llm import ModelSet, OpenAICompatible, TextBackedDecision
+from theseed.llm import ModelSet, OpenAICompatible, TextBackedDecision, resolve_api_key
 from theseed.memory import SqliteStore
 from theseed.session.save import SaveGame, pack_lock
 
@@ -102,7 +102,7 @@ with PackRoot.open("kernel/runtime/examples/mistweir") as root:
     reads = root.record_reads()                        # 存檔要記下讀了哪些檔案
     zone = load_zone(root, "zones/zone-001")
 
-text = OpenAICompatible(base_url, model)
+text = OpenAICompatible(base_url, model, api_key=resolve_api_key())
 with SqliteStore("saves/one") as store:                # saves/one/memory/<npc_id>/：core.md、events.jsonl、…
     session = Session(World(zone), ModelSet(text=text, decision=TextBackedDecision(text)), memory=store)
     game = SaveGame(store.place)                       # 記憶與存檔是同一個目錄
@@ -129,7 +129,7 @@ with SqliteStore("saves/one") as store:                # saves/one/memory/<npc_i
 誰會記憶由 persona 的 `tier` 決定：
 
 - 沒有 persona 就是 AMBIENT（不記）。只有某一區放了某位 NPC 的 persona 時，他出現的每一區都用那個等級（`TierPolicy`，不分載入順序）：`seed play --memory` 為此會讀同一個世界包的其他區。別區的 persona 等級互相不同、或是 `VENDOR`（記憶屬於那一區）時，單機照常遊玩、他在這一區不記，並印一行警告；共用世界則拒絕開啟。
-- VENDOR 只記在本區、區域重置就清空，不留核心印象（只有事件帳），存在 `memory/zones/<zone_id>/<npc_id>/`，所以區域沒寫 `zone_id`（`environment.yaml` 與 `README.md` 都沒有）時它不留任何記憶（每次讀寫都 `MemoryRuleError`，該回合只少這一位 NPC 的記憶並附註），絕不改存到同名夥伴用的 `memory/<npc_id>/`。
+- VENDOR 只記在本區、區域重置就清空，不留核心印象（只有事件帳），存在 `memory/zones/<zone_id>/<npc_id>/`，所以區域沒寫 `zone_id`（`environment.yaml` 與 `README.md` 都沒有）時它不留任何記憶（每次讀寫都 `MemoryRuleError`，該回合只少這一位 NPC 的記憶並附註），絕不改存到同名夥伴用的 `memory/<npc_id>/`。`seed play` 與 `seed preview` 搭配 `--memory` 時會在啟動時提示。
 - QUEST_GIVER 不另記。
 - COMPANION 與 WORLD_UNIQUE 另有核心印象。
 
@@ -146,7 +146,7 @@ with SqliteStore("saves/one") as store:                # saves/one/memory/<npc_i
 
 存檔也記下最後處理過的一天（區域檔的 `consolidated_day`，讀進記憶體後是 `zones.<zone_id>.consolidated_day`，每區各自一個）：在結束一天的回合或 `/wait` 之後停下、再讀檔續玩，那一天一樣在下一個回合或 `/wait` 開始時整理，與沒有停下的遊戲完全相同（沒有這個欄位的舊存檔，把世界當下的那一天當作已處理）。
 
-存檔格式 v2（`the-seed/save/v2`，RFC-0002 §2.6）讓一份存檔涵蓋一個世界包的多個區域，在磁碟上是索引加每區一檔：`index.json`（`schema`、`pack`、`current_zone`、`elapsed_minutes`、`shared_flags`、`zones.<zone_id>.{file, sha256, turn}`）是唯一的提交點，每個區域存在 `zones/<隨機十六進位>.json`（`the-seed/zone-save/v1`：`zone_id` 與 v1 的內容 `pack`、`world`、`turn`、`consolidated_day`）。寫入時只把有變動的區域寫成新檔名的區域檔（一般回合只寫目前區域的區域檔與索引兩個檔），再以原子替換寫入索引，最後刪掉索引不再指向的區域檔；中途失敗時舊索引與它指向的檔都還在。讀取時只讀索引指向的檔並比對 `sha256`，不符就拒絕並指出區域；索引沒有指向的檔一律忽略，下次寫入時清掉。索引與每個區域檔各自的讀回上限預設 1 MiB（`SaveGame(root, max_bytes=...)`）。`SaveGame.read()` 回傳的仍是一個物件：`zones.<zone_id>` 各自保存 v1 的內容（`pack`、`world`、`turn`、`consolidated_day`），`current_zone` 記住上次所在的區域，`elapsed_minutes` 是這份存檔經過的遊玩分鐘數（每個提交的回合加上目前區域時鐘前進的分鐘、和那次提交一起寫入，只增不減；v1 遷移時等於那一區快照的 `minute`），`shared_flags` 列出已成立的共用旗標（`<owner 區>/<flag>`）。各區的 `pack` 鎖住該區讀到的所有檔案（含存檔當時的 `world-pack.yaml`），所以某一區的檔案改了只影響那一區的續玩，而在某一區接受了 `world-pack.yaml` 的變更之後，其他在舊版 manifest 下存檔的區域仍會要求確認；最上層的 `pack` 只鎖最後一次寫入時的 `world-pack.yaml`（鍵是載入時實際找到它的路徑：`--pack-root` 指向世界包本身時是 `world-pack.yaml`，指向上層目錄時是 `<目錄>/world-pack.yaml`），存檔裡還沒有快照的區域就以它比對（較早寫成、區域鎖不含 manifest 的存檔，第一次寫入改動最上層鎖之前，會把原本的 manifest 雜湊補進其他區的鎖，確認不會因此消失）。一份存檔只屬於一個世界：快照的 `world_id` 不同就拒絕續玩或寫入。`shared_flags` 在每一次恢復時依目前的世界包與 owner 區的快照重新計算（經過其他版本或 v1 存檔也一樣）：不再共用的移除、新宣告而 owner 區快照已成立的加入，逐一列出，下一次寫入寫回索引；世界包改版使存檔裡已成立的兩個旗標互斥時（全包互斥索引，跨區也算）拒絕任何一區的恢復並指出那一對，帶 `--accept-pack-change` 也一樣；沒有宣告 `zone_id` 的區域（鍵是 `""`）以區域檔鎖記下的區域目錄判斷屬於哪一區，屬於別區時拒絕恢復與寫入。同一份存檔同時只有一個寫入者：恢復（或開始新存檔）時取得存檔目錄的 `.lock`，持有到 `SaveRoot` 關閉，別的行程等不到鎖就 `SaveError`（存檔正在使用中）；索引替換報錯時讀回磁碟判斷是否已替換，無法判斷就丟 `SaveCommitUnknown`，`seed play` 不再接受回合，先重新讀取並驗證存檔、以讀到的那一份重建工作階段，讀不回就結束遊玩。記憶的時間基準：`COMPANION`、`WORLD_UNIQUE` 的跨區記憶用 `elapsed_minutes`（寫入、召回與整理的「現在」都是），`VENDOR` 仍用自己的區域時鐘。`world-pack.yaml` 可以選填 `shared_flags: {<flag>: {owner: <zone_id>}}`；共用旗標仍由 owner 區的任務宣告，只有 owner 區能讓它成立（其他區域提出會被守門以「只有 owner 區可以寫入」拒絕）；旗標是單調的，一旦成立就不會撤回（沒有撤回的 API），其他區域的 `flag_rules` 與 NPC 的 `appears_when` 以 `<zone_id>/<flag>` 讀它（共用世界依旗標的作用域查世界層或本回合玩家的玩家層），`seed audit --strict` 會檢查區域存在、列在 `shared_flags`、owner 一致且 owner 區真的宣告了它。讀到 v1 存檔時在記憶體裡包成單區 v2（區域鍵是快照的 `zone_id`，沒有宣告 `zone_id` 的舊區域是 `""`，`seed play --save DIR` 不給區域時一樣找得到它；不給區域時只在存檔鎖住的那份 `world-pack.yaml` 所屬的世界包裡找 `current_zone`，`--pack-root` 指向包含好幾個世界包的上層目錄時，別的世界包裡同名的區域不算），第一次寫回存成索引加區域檔，原檔改名保留為 `world.v1.json`。開發中出現過的單檔 v2 `world.json` 也讀得懂，第一次寫回時轉成索引加區域檔，原檔保留為 `world.v2.json`。
+存檔格式 v2（`the-seed/save/v2`，RFC-0002 §2.6）讓一份存檔涵蓋一個世界包的多個區域，在磁碟上是索引加每區一檔：`index.json`（`schema`、`pack`、`current_zone`、`elapsed_minutes`、`shared_flags`、`zones.<zone_id>.{file, sha256, turn}`）是唯一的提交點，每個區域存在 `zones/<隨機十六進位>.json`（`the-seed/zone-save/v1`：`zone_id` 與 v1 的內容 `pack`、`world`、`turn`、`consolidated_day`）。寫入時只把有變動的區域寫成新檔名的區域檔（一般回合只寫目前區域的區域檔與索引兩個檔），再以原子替換寫入索引，最後刪掉索引不再指向的區域檔；中途失敗時舊索引與它指向的檔都還在。讀取時只讀索引指向的檔並比對 `sha256`，不符就拒絕並指出區域；索引沒有指向的檔一律忽略，下次寫入時清掉。索引與每個區域檔各自的讀回上限預設 1 MiB（`SaveGame(root, max_bytes=...)`）。`SaveGame.read()` 回傳的仍是一個物件：`zones.<zone_id>` 各自保存 v1 的內容（`pack`、`world`、`turn`、`consolidated_day`），`current_zone` 記住上次所在的區域，`elapsed_minutes` 是這份存檔經過的遊玩分鐘數（每個提交的回合加上目前區域時鐘前進的分鐘、和那次提交一起寫入，只增不減；v1 遷移時等於那一區快照的 `minute`），`shared_flags` 列出已成立的共用旗標（`<owner 區>/<flag>`）。各區的 `pack` 鎖住該區讀到的所有檔案（含存檔當時的 `world-pack.yaml`），所以某一區的檔案改了只影響那一區的續玩，而在某一區接受了 `world-pack.yaml` 的變更之後，其他在舊版 manifest 下存檔的區域仍會要求確認；最上層的 `pack` 只鎖最後一次寫入時的 `world-pack.yaml`（鍵是載入時實際找到它的路徑：`--pack-root` 指向世界包本身時是 `world-pack.yaml`，指向上層目錄時是 `<目錄>/world-pack.yaml`），存檔裡還沒有快照的區域就以它比對（較早寫成、區域鎖不含 manifest 的存檔，第一次寫入改動最上層鎖之前，會把原本的 manifest 雜湊補進其他區的鎖，確認不會因此消失）。一份存檔只屬於一個世界：快照的 `world_id` 不同就拒絕續玩或寫入。`shared_flags` 在每一次恢復時依目前的世界包與 owner 區的快照重新計算（經過其他版本或 v1 存檔也一樣）：不再共用的移除、新宣告而 owner 區快照已成立的加入，逐一列出，下一次寫入寫回索引；世界包改版使存檔裡已成立的兩個旗標互斥時（全包互斥索引，跨區也算）拒絕任何一區的恢復並指出那一對，帶 `--accept-pack-change` 也一樣；沒有宣告 `zone_id` 的區域（鍵是 `""`）以區域檔鎖記下的區域目錄判斷屬於哪一區，屬於別區時拒絕恢復與寫入。同一份存檔同時只有一個寫入者：恢復（或開始新存檔）時取得存檔目錄的 `.lock`，持有到 `SaveRoot` 關閉，別的行程等不到鎖就 `SaveError`（存檔正在使用中）；索引替換報錯時讀回磁碟判斷是否已替換，無法判斷就丟 `SaveCommitUnknown`，`seed play` 不再接受回合，先重新讀取並驗證存檔、以讀到的那一份重建工作階段，讀不回就結束遊玩。記憶的時間基準：`COMPANION`、`WORLD_UNIQUE` 的跨區記憶用 `elapsed_minutes`（寫入、召回與整理的「現在」都是），`VENDOR` 仍用自己的區域時鐘。`world-pack.yaml` 可以選填 `shared_flags: {<flag>: {owner: <zone_id>}}`；共用旗標仍由 owner 區的任務宣告，只有 owner 區能讓它成立（其他區域提出時，`World.check_flags_detail` 回報 `owner_only`；`TurnResult.notes` 對非本區宣告或尚未公開的旗標一律只說「未宣告」，公開旗標才列名稱與原因）；旗標是單調的，一旦成立就不會撤回（沒有撤回的 API），其他區域的 `flag_rules` 與 NPC 的 `appears_when` 以 `<zone_id>/<flag>` 讀它（共用世界依旗標的作用域查世界層或本回合玩家的玩家層），`seed audit --strict` 會檢查區域存在、列在 `shared_flags`、owner 一致且 owner 區真的宣告了它。讀到 v1 存檔時在記憶體裡包成單區 v2（區域鍵是快照的 `zone_id`，沒有宣告 `zone_id` 的舊區域是 `""`，`seed play --save DIR` 不給區域時一樣找得到它；不給區域時只在存檔鎖住的那份 `world-pack.yaml` 所屬的世界包裡找 `current_zone`，`--pack-root` 指向包含好幾個世界包的上層目錄時，別的世界包裡同名的區域不算），第一次寫回存成索引加區域檔，原檔改名保留為 `world.v1.json`。開發中出現過的單檔 v2 `world.json` 也讀得懂，第一次寫回時轉成索引加區域檔，原檔保留為 `world.v2.json`。
 
 `seed preview --memory` 顯示的就是續玩時會有的記憶（在記憶體裡算，不寫任何東西）。
 
@@ -182,6 +182,8 @@ world.close()                                            # 正在提交的回合
 - NPC 記憶依 `audience` 分組存放（RFC-0003 §2.3）：`memory/<npc_id>/world/` 是世界那一組，`memory/<npc_id>/players/<玩家>/` 是每位玩家一組（`VENDOR` 的在 `memory/zones/<zone_id>/<npc_id>/` 底下同樣分組；玩家 id 含大寫時目錄名是小寫加上識別碼，避免只差大小寫的 id 撞在一起）。每一組有自己的 `events.jsonl`、`core.md`、`consolidation.md`、`.lock` 與 `version`（建立時的隨機識別加寫入次數），層級上限各自計算（世界那一組裡，引擎確認成立的世界旗標先保留，一般回合的公開場景用剩下的名額；旗標本身就超過上限時才彼此比較，核心印象同樣）；事件編號整位 NPC 共用一個 `next_id`。召回只讀本回合玩家與世界這兩組，合起來評分、合用一次召回的上限，別的玩家的事件不讀也不影響排序；整理時各組獨立，讀不了或寫不進去的那一組維持原樣，其他組照常整理，回合註記只說有幾組與錯誤類型，不說是誰的；請求裡的核心印象兩組各半，用不完讓給另一組。NPC 同一回合記下的公開與私人兩筆 `witnessed`，私人那筆（或依據它的核心印象行）真的送出時，公開那筆才不送。公開那筆把玩家寫成「一位玩家」，私人那筆寫「玩家」；敘事者的記憶規則說明「一位玩家」不一定是眼前這位（舊的公開事件仍寫「玩家」，也一併說明）。
 - 舊版的共用世界每位 NPC 只有一份混在一起的記憶，`open` 在所有核對通過之後把它拆成上面的分組（結果列在 `world.notes`；中途停機，下次開啟會重做並得到同樣結果；拆不了的 NPC 先不使用，之後每次用到再試）。事件原樣移到自己那一組；舊的 `core.md` 與 `consolidation.md` 混著所有玩家的內容，不沿用：核心印象由各組自己的事件重建，舊的整理紀錄、讀不懂的行、依據別人事件的推論都刪除。單人存檔的配置不變。
 - 記憶的步調：`SharedWorld.create`／`open`／`import_save` 與 `Session` 的 `memory_pace=MemoryPace(half_life_days=1, consolidate_days=1)`，單位是世界的一天（主週期）：過 `half_life_days` 天，記憶的份量減半；每 `consolidate_days` 天整理一次。預設各 1，就是原本的行為。世界時鐘走得比現實快時調大，例如現實 4.4 小時是一天，用 `MemoryPace(6, 5)`：約 26 小時減半、約 22 小時整理一次。它不寫進存檔，每次開啟都要給，可以隨時改
+- 天氣與時鐘的步調：同樣三個入口的 `weather_pace=WeatherPace(minutes=30, stay_percent=0)`（`theseed.world`；`World` 也收）與 `clock_rate=None`。前者是每幾世界分鐘抽一次天氣、有百分之幾的機會維持原樣；天氣仍只由時鐘與種子推得。另有 `clock_step=1`，時鐘一次推進幾分鐘：會被跳過的短時段不會說還有多久才到。`clock_rate` 是玩家的一分鐘裡世界走幾分鐘：給了之後，請求裡的「還有多久」換算成玩家的時間，玩家等時間時多一段【等時間】。`SharedWorld.hour(zone_id)` 是同一刻、同一步調的那一區，給部署端顯示用。都不寫進存檔；不給就和以前一樣
+- 同一區的回合：同樣三個入口的 `zone_turns=1`，同一區最多同時進行幾個回合（RFC-0003 §2.6）。`act` 的 `again` 是一個函式：回合提交時世界已經變了、站不住腳，就問它要不要以最新的世界重跑一次；不給就照舊作廢。`SharedWorld.day_owed(zone_id)` 說下一個回合是不是要處理跨日（它會獨占整區）
 - 每一筆整理紀錄（改前備份）記下寫入時間，`SharedWorld.expire_memory_backups(before)` 刪掉早於 `before` 的，事件帳不動；主機要定期呼叫。`SqliteStore.prepare_consolidation`／`commit_consolidation` 把整理分成「算出結果」與「寫回」兩步，寫回時那一組的版本已不同（被別人寫過、被刪除、刪除後重建）就丟棄。
 - 已提交的狀態：`SharedWorld.committed_view(player_id)` 回傳同一刻的世界層與玩家層（`CommittedView(layer, player)`，只能讀），不含正在寫入、可能撤回的內容；`appearing(state, layer)` 可以用同一份世界層判斷。不要拿著 `commit_check` 會取的鎖呼叫它
 - 移除玩家：`SharedWorld.remove_player(player_id, records=…)` 依序 (a) 在玩家檔標上 `removing`、(b) 呼叫 `records(player_id)` 讓主機刪掉自己對這位玩家的紀錄、(c) 從 `world.json` 拿掉提交標記、(d) 刪除玩家檔。(a) 之前中斷什麼都沒變；之後中斷，這位玩家的其他操作都丟 `PlayerRemoving`（刪除他的話不受影響：`trim_history` 與 `forget_player_memory` 照常），再呼叫一次就做完，下次 `open` 也會跳過他的核對（主機的 `verify` 看 `world.removing`）並做完剩下的步驟，主機的那一步由 `open(finish_removal=…)` 提供。主機那一步失敗過而還沒做完時，`add_player` 用同一個 id、或不帶 `records` 再呼叫 `remove_player`，都丟 `PlayerRemoving`：帶著 `records` 再呼叫一次才會往下做。沒移除完的玩家檔還在磁碟上，所以照樣占一個玩家名額；加入只差大小寫的 id 時（有些檔案系統會當成同一個檔）先把它清完，清不了一樣丟 `PlayerRemoving`。會拒絕新玩家的事（重名、滿員、主機還欠的步驟）都在清之前問完；清到一半或新玩家檔寫不進去時，把清掉的放回去，存檔和加入前一個位元組都不差。呼叫開始時的那位玩家若已被別的呼叫移除，晚到的那一次丟 `UnknownPlayer`（沒有呼叫 `records`），不會動到之後用同一個 id 加入的新玩家。加入時寫檔回報失敗，以磁碟上的玩家檔為準：檔案已經寫成就算加入，沒寫成就丟原本的錯，看不出來就要重新開啟世界。
@@ -197,7 +199,7 @@ world.close()                                            # 正在提交的回合
 - 對話歷史每位玩家每區一份（RFC-0003 §2.1）：玩家檔的 `zones.<zone_id>` 放這一區的 `history`、`planner_history`、`planner_recent`、`last_outcome`（`PlayerState.talks`；`state.history` 等是目前所在區域的那一份）。回合只帶入所在區域的，換區不會把前一區的人與景帶進來，回到舊區時接得上那一區的對話。`SharedWorld.trim_history(player_id, keep=…, planner_keep=…)` 依保存期或玩家要求裁切（未提交而寫不回去的回合、寫到一半留下的暫存檔也一併清掉，清不掉就丟錯，主機不能當成刪完了）：`keep` 是一個數字（每一區都留這麼多則）或 `{zone_id: 則數}`（沒列的區域不留），玩家層與回滾副本 `previous` 一起裁；某區的規劃歷史一則都不留時，那一區的規劃摘要與結果也清掉。舊玩家檔只有一份歷史，開啟時歸到玩家所在的區域並寫成新的形狀。
 - 上限：玩家輸入最多 2000 字（`MAX_PLAYER_INPUT_CHARS`）、`history_turns` 最多 32（玩家檔每一區各留最後 32 回合的對話；兩份對話歷史、所有區域合計最多佔玩家檔上限的 1/4（`HISTORY_SHARE`），`previous` 也一樣，超過就從最舊的回合丟起，別的區域的先於目前區域的，單一回合本身就超過時那一回合不留在歷史裡，所以前面的回合再長，短回合永遠存得下）、規劃者文字與 `last_outcome` 寫檔前先截到存檔允許的長度、一個世界最多 4096 位玩家（`MAX_PLAYERS`）、世界事件紀錄的公開事件與私人事件各留最新 1000 筆，互不擠占（編號往下接，游標是事件編號；回合提交時游標只推進到回合開始時讀到的最後一筆，等待模型期間別人新增的事件、這個回合自己的事件都算未讀）；撞到存檔大小上限時該回合作廢，註記寫明原因，世界維持存檔的樣子。
 - `SharedWorld.import_save(zones, legacy_dir, save_dir, player_id=..., name=...)` 把單人 `the-seed/save/v2`（或 v1）匯入成一位玩家的共用世界：旗標依 `rule_scope` 分層；該區目前沒有宣告的旗標不匯入並列在 `world.notes`（例如改 `owner` 後舊 `owner` 區留下的）；共用清單依目前的世界包與 owner 區快照重新計算（不照存檔的 `shared_flags`）。寫入任何檔之前依全包互斥索引檢查世界層與這位玩家的玩家層，衝突就 `SaveError` 並指出那一對；來源含沒有 `zone_id` 的區域（鍵 `""`）也拒絕並指出它。讀取來源期間持有它的 `.lock`（與遊玩 session 的鎖相同），存檔正在使用中就拒絕。記憶事件一律改成 `player:<id>`（不管原本寫了什麼 audience），而且只帶入存檔已提交的部分（回合數超過存檔提交點的事件與依據它的推論不帶入，與單人續玩時丟棄的相同）。放進各 NPC 屬於這位玩家的那一組。只讀 NPC 目錄裡的帳本與整理紀錄：`core.md` 不複製，由規則從改寫後的帳本重建；`next_id` 不複製，下一個事件編號由帳本決定，所以存檔裡的任何一行都不能預先引用別的玩家之後會拿到的事件編號。區域 id 含 `/` 的舊存檔（v1 遷移而來）也能匯入。只匯入世界包裡有、而且記憶放在那個位置的 NPC；`VENDOR` 的事件分鐘夾到匯入後的世界時鐘（存檔目前區域的時鐘），跨區共用的照 `elapsed_minutes` 平移保留間隔（世界時鐘 −（`elapsed_minutes` − 原時間），不早於 0、不晚於世界時鐘）；帳本裡有超過 `e-99999999` 的事件編號就拒絕匯入（編號沿用，下一個編號接在最大的之後）。匯入先在目標目錄放一個標記 `import.json`、最後才寫 `world.json` 並拿掉標記，所以中途失敗的匯入可以直接重試；目標目錄就是來源存檔本身（以實際的目錄判斷，不看路徑）、已有單人存檔（`index.json`），或有玩家檔、NPC 記憶而沒有標記，都拒絕匯入，什麼都不改；有標記時，裡面有別的玩家檔、或有來源存檔沒有的 NPC 記憶，也拒絕。反向匯出不支援。
-- 主機可以指定 NPC 的記憶等級：`SharedWorld.create`／`open` 的 `npc_tiers`（`{npc_id: tier}`）優先於世界包（`TierPolicy` 的「明確給定」）；沒有列出的 NPC 照人格檔，沒有人格檔就是 `AMBIENT`。它不寫進存檔，每次開啟都要給；某位 NPC 之後不再記得事情時，已有的記憶留在原處、不讀取，玩家要求刪除與回到較舊存檔時照樣處理得到。
+- 主機可以指定 NPC 的記憶等級：`SharedWorld.create`／`open` 的 `npc_tiers`（`{npc_id: tier}`）優先於世界包（`TierPolicy` 的「明確給定」）；沒有列出的 NPC 照人格檔，沒有人格檔就是 `AMBIENT`。它不寫進存檔，每次開啟都要給；啟用記憶時，共用世界依記憶庫實際採用的分級檢查，每位缺少可作目錄名的 `zone_id` 的 `VENDOR` 在 `world.notes` 提示一次，不拒絕開啟。某位 NPC 之後不再記得事情時，已有的記憶留在原處、不讀取，玩家要求刪除與回到較舊存檔時照樣處理得到。
 - 日終整理以區為單位，由世界層記住（RFC-0003 §2.3）：`world.json` 的 `zones.<zone_id>.consolidated_day` 是那一區最後處理過的一天。一天結束後，那一區的第一個回合（不論哪位玩家）整理該區名冊裡的 NPC，每個 NPC 的每一組各自整理，之後的回合不再重做；別區的回合不會把這一區的那一天算成已處理。整理在回合開始時只算在記憶體裡，那個回合的召回與核心印象就用整理後的內容；回合提交後，日子隨 `world.json` 寫入（不遞增 `version`），整理結果先寫進各組，再追加這個回合的新記憶。回合作廢時什麼都不寫，下一個回合重算。提交後、寫記憶前中斷，記憶維持整理前的樣子，留待下一次整理。新加入世界包的區域把當下的一天當作已處理。匯入單人存檔時，各區一律設成世界時鐘所在的那一天。舊存檔的日子記在玩家檔裡，開啟時取各玩家在那一區最晚的一天寫進世界層。
 - 格式相容：`the-seed/world-save/v1` 的 `commits` 與 `the-seed/player-save/v1` 的 `commit`（含 `previous` 裡的）是必填鍵；這兩個格式在本分支之前沒有發佈，更早的開發版本寫出的同名檔案會被拒絕，需要重新建立或匯入。對話歷史裡引擎的回覆另帶 `body_chars`（這段文字的前幾個字是正文，其餘是選項；下一回合判定「與上一回合幾乎相同」只看這段正文），沒有這個鍵的舊玩家檔照樣讀得進來，以文字切開判定。回覆還帶 `commit`（那一回合的提交標記），舊玩家檔沒有，照樣讀得進來；加上之後舊版 SDK 會拒絕那個檔。
 - 這個原型只有程式內 API 與鎖，沒有 HTTP（另由 RFC 處理）。
@@ -225,6 +227,7 @@ seed play <zone> ... --memory saves/one --decision-via-text   # 記憶召回用�
 seed play <zone> ... --memory saves/one --decision-endpoint <完整 URL> --decision-model <name>   # 篩選交給型別化問題的決策服務
 seed play <zone> ... --save saves/one --accept-pack-change    # 世界包在存檔後改過：列出改了哪些檔，確認後才接著玩
 seed preview <zone> ... --memory saves/one             # 這個存檔下一回合請求的預覽，含 NPC 的記憶區塊；只讀：不建目錄、不寫檔、不記錄、不整理
+seed fights <zone> --pack-root <pack> --times 5        # 這一區 foes.json 的對手：三種打法的勝率，和幾場引擎寫的戰鬥；不呼叫模型
 seed probe <zone> --pack-root <pack> --dry-run
 seed nexus keygen --keys keys/ --deployment mw-main --world mistweir-example > trust.yaml   # 私鑰 0600，只印公鑰
 seed nexus trust-entry --key keys/<key_id>.key --world mistweir-example   # 從金鑰檔重印信任清單項目
@@ -317,6 +320,13 @@ models 設定檔的每個能力區段可以有自己的 `headers`（例如只有
 - **升級前備份整個存檔目錄**，包含 `memory/`。
 - 退回 0.1.0 時，**還原整份備份**。0.1.0 打不開新版寫過的存檔（結束碼 2，`world.json is not a save of this format`），什麼都不會改。**不要刪掉那個 `world.json`**：0.1.0 找不到它就當成新遊戲，開記憶遊玩時會把 NPC 的記憶退回到第 0 回合。只把 `world.v1.json` 改回原名也不夠，`memory/` 已經跟著新版走了。
 - 較早的試行版寫的 v2 存檔沒有這個佔位檔；用這一版寫入一次就會補上。
+
+**單人存檔換世界包：如何核對一次性補發**
+
+1. 關閉遊戲，分別保留換包前的完整備份和現檔（含記憶）。只把換包前的備份複製到另一個全新目錄。確認副本已有索引及對應的區域檔，別用空目錄開新遊戲。換包不等於格式轉換，不能假定每次換包都會自動留下舊檔。
+2. 用修正版和當時要換入的同一份世界包，先在副本上逐區執行 `seed preview <zone> --pack-root <pack> --save <副本目錄>`（原用 `--memory` 就把 `--save` 換成 `--memory`）。先不要帶 `--accept-pack-change`。改動清單不涵蓋其他區域：只改 A 區時，預覽 B 區可能不列任何改動。請逐一核對存檔中各區的清單，尤其是改過的區域。
+3. 核對完再用 `seed play` 續玩同一副本，遇到換包提示時，確認改動後才加 `--accept-pack-change` 重跑。即使從沒有提示的區域進入，`/bag` 也可能把跨區補發寫入存檔；剛進遊戲就直接 `/quit` 則不會寫入這次補發。存檔、關閉，再讀同一副本，核對背包及 `index.json` 中的 `bag.once`：符合補發條件的物品只補一次，重讀不能增加。
+4. 這只能重試首次換包，不能合併後來的進度。`once` 表示已結算，不是物品發放明細；物品可能已出售、用掉或交件。不要按缺件或餘額刪記號、補物品或覆蓋現檔。沒有完整備份、已有後續進度或無法確認時，保留現檔，不把副本當作修復結果。
 
 ## 開發
 

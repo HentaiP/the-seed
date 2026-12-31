@@ -37,27 +37,46 @@ def main() -> int:
         return 2
     commit = subprocess.run(["git", "-C", str(checkout), "rev-parse", "HEAD"], capture_output=True, text=True,
                             check=True).stdout.strip()
-    if cases.FIXTURES.exists():
-        shutil.rmtree(cases.FIXTURES)
-    shutil.copytree(checkout / "kernel" / "runtime" / "examples" / "mistweir", cases.PACK,
+    root = cases.FIXTURES
+    with tempfile.TemporaryDirectory(dir=root.parent, prefix="seed-capture-") as tmp:
+        staged = Path(tmp) / "main"
+        capture(checkout, commit, staged)
+        # The v1 converter is a separate baseline, not an output of these cases.
+        converter = root / "nexus_convert.py.txt"
+        if converter.exists():
+            shutil.copy2(converter, staged / converter.name)
+        previous = Path(tmp) / "previous"
+        if root.exists():
+            root.rename(previous)
+        try:
+            staged.rename(root)
+        except BaseException:
+            if previous.exists():
+                previous.rename(root)
+            raise
+    print(f"captured {len(cases.CASES)} cases from {commit}")
+    return 0
+
+
+def capture(checkout: Path, commit: str, staged: Path) -> None:
+    pack, invalid = staged / cases.PACK.name, staged / cases.INVALID.name
+    shutil.copytree(checkout / "kernel" / "runtime" / "examples" / "mistweir", pack,
                     ignore=shutil.ignore_patterns("__pycache__"))
-    shutil.copytree(cases.PACK, cases.INVALID)
+    shutil.copytree(pack, invalid)
     for name, old, new in cases.INVALID_EDITS:
-        path = cases.INVALID / name
+        path = invalid / name
         text = path.read_bytes().decode("utf-8")
         if text.count(old) != 1:
             raise SystemExit(f"capture_main.py: {name}: the edit's text is not there exactly once")
         path.write_bytes(text.replace(old, new).encode("utf-8"))
-    (cases.FIXTURES / "SOURCE").write_text(f"{commit}\n", encoding="utf-8")
+    (staged / "SOURCE").write_text(f"{commit}\n", encoding="utf-8")
     for case in cases.CASES:
         with tempfile.TemporaryDirectory(prefix="seed-compat-") as tmp:
-            out, err, code = cases.run(checkout, case, cases.places_in(Path(tmp)))
-        (cases.FIXTURES / f"{case.name}.stdout").write_bytes(out)
-        (cases.FIXTURES / f"{case.name}.stderr").write_bytes(err)
-        (cases.FIXTURES / f"{case.name}.exit").write_text(f"{code}\n", encoding="utf-8")
+            out, err, code = cases.run(checkout, case, dict(cases.places_in(Path(tmp)), pack=pack, invalid=invalid))
+        (staged / f"{case.name}.stdout").write_bytes(out)
+        (staged / f"{case.name}.stderr").write_bytes(err)
+        (staged / f"{case.name}.exit").write_text(f"{code}\n", encoding="utf-8")
         print(f"captured {case.name} (exit {code})")
-    print(f"captured {len(cases.CASES)} cases from {commit}")
-    return 0
 
 
 if __name__ == "__main__":

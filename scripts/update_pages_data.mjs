@@ -18,10 +18,11 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 
-const ROOT = path.resolve(import.meta.dirname, '..');
+const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const DOCS = path.join(ROOT, 'docs');
 const BASE_URL = 'https://waterdolphinkiller.github.io/the-seed/';
 const REPO_SLUG = 'waterdolphinkiller/the-seed';
@@ -85,19 +86,34 @@ async function fetchJson(url) {
   return res.json();
 }
 
+function recentCommits() {
+  const syncSubject = 'chore(pages): auto-sync live telemetry, RFCs, llms.txt & sitemap [skip ci]';
+  const commits = [];
+  let tip;
+  for (let skip = 0; commits.length < 8; skip += 8) {
+    const raw = git(['log', '-n', '8', `--skip=${skip}`, '--format=%h%x1f%cI%x1f%an%x1f%s']);
+    if (!raw) break;
+    const lines = raw.split(/\r?\n/);
+    for (const line of lines) {
+      const [sha, date, author, subject] = line.split('\x1f');
+      const commit = { sha, date, author, subject, url: `${REPO_URL}/commit/${sha}` };
+      tip ??= commit;
+      if (author === 'github-actions[bot]' && subject === syncSubject) continue;
+      commits.push(commit);
+      if (commits.length === 8) break;
+    }
+    if (lines.length < 8) break;
+  }
+  // A shallow checkout may contain nothing but the sync commit.
+  return commits.length ? commits : [tip];
+}
+
 async function collectData() {
   const prev = loadPreviousTelemetry();
   const builders = JSON.parse(readUtf8(path.join(DOCS, 'builders.json')));
-  const headSha = git(['rev-parse', '--short', 'HEAD']);
-  const headDateIso = git(['log', '-1', '--format=%cI']);
-  const logRaw = git(['log', '-n', '8', '--format=%h%x1f%cI%x1f%an%x1f%s']);
-  const commits = logRaw
-    .split(/\r?\n/)
-    .filter(Boolean)
-    .map((line) => {
-      const [sha, date, author, subject] = line.split('\x1f');
-      return { sha, date, author, subject, url: `${REPO_URL}/commit/${sha}` };
-    });
+  const commits = recentCommits();
+  const { sha: headSha, date: headDateIso } = commits[0];
+  const syncOnly = prev?.repo?.head_sha === headSha && git(['rev-parse', '--short', 'HEAD']) !== headSha;
 
   const metrics = {
     sdk_packages: countDir('sdk/python', (d) => d.isDirectory() && d.name !== 'tests'),
@@ -114,6 +130,7 @@ async function collectData() {
   };
 
   let repoLive = prev?.repo ? { ...prev.repo } : { stars: 0, forks: 0, open_issues: 0, pushed_at: headDateIso };
+  delete repoLive.head_sha; // Always take the revision from the local checkout.
   let openPrs = Array.isArray(prev?.open_prs) ? prev.open_prs : [];
   let ecosystemLive = Array.isArray(prev?.ecosystem) ? prev.ecosystem : ECOSYSTEM_REPOS.map((w) => ({
     ...w,
@@ -130,7 +147,8 @@ async function collectData() {
         stars: repoJson.stargazers_count ?? repoLive.stars,
         forks: repoJson.forks_count ?? repoLive.forks,
         open_issues: repoJson.open_issues_count ?? repoLive.open_issues,
-        pushed_at: repoJson.pushed_at ?? headDateIso
+        // The bot's own push advances the GitHub timestamp, not the content revision.
+        pushed_at: (syncOnly ? prev.repo.pushed_at : repoJson.pushed_at) ?? headDateIso
       };
       const pullsJson = await fetchJson(`https://api.github.com/repos/${REPO_SLUG}/pulls?state=open&per_page=20`);
       openPrs = pullsJson.map((pr) => ({
@@ -184,9 +202,12 @@ async function collectData() {
     .slice(0, 16);
 
   const unchanged = prev?.content_hash === contentHash;
-  const lastModifiedIso = unchanged && prev?.last_modified
-    ? prev.last_modified
-    : headDateIso;
+  const dates = [repoLive.pushed_at, ...commits.map(c => c.date), ...openPrs.map(pr => pr.updated_at),
+    ...ecosystemLive.map(world => world.pushed_at)];
+  const latest = dates.reduce((a, b) => Date.parse(b) > Date.parse(a) ? b : a, headDateIso);
+  // A removal or a change in counts may have no timestamp of its own.
+  const lastModifiedIso = unchanged && prev?.last_modified ? prev.last_modified
+    : Date.parse(latest) <= Date.parse(prev?.last_modified) ? new Date().toISOString() : latest;
   const lastModifiedDate = lastModifiedIso.slice(0, 10);
 
   return {
@@ -207,7 +228,7 @@ function replaceSlot(html, name, inner) {
   if (!re.test(html)) {
     throw new Error(`Missing BOT marker slot: ${name}`);
   }
-  return html.replace(re, `$1\n${inner}\n$2`);
+  return html.replace(re, (_, start, end) => `${start}\n${inner}\n${end}`);
 }
 
 function renderRfcList(prs, lang) {
@@ -291,6 +312,10 @@ function updateHtmlPage(relPath, lang, data) {
   if (!fs.existsSync(full)) return;
   let html = readUtf8(full);
 
+  // The skill summary and FAQ (including JSON-LD) share the count in all three languages.
+  html = html.replace(/(SKILL\.md(?:<\/code>)? (?:與 |and |\+ |と))\d+/g,
+    (_, prefix) => prefix + data.metrics.skill_refs);
+
   html = replaceSlot(html, 'PILL_DATE', `<span>HEAD <code data-metric="head_sha">${escapeHtml(data.repo.head_sha)}</code> · ${escapeHtml(data.last_modified_date)}</span>`);
   html = replaceSlot(html, 'KPI_STRIP', renderKpiStrip(data, lang));
   html = replaceSlot(html, 'BOT_META', `<span>SYNC: <code>${escapeHtml(data.last_modified_date)}</code> · COMMIT: <code>${escapeHtml(data.repo.head_sha)}</code> · SOURCE: <code>${escapeHtml(data.data_source)}</code> · HASH: <code>${escapeHtml(data.content_hash)}</code></span>`);
@@ -354,7 +379,7 @@ Live snapshot: HEAD ${data.repo.head_sha} (${data.last_modified_date}) · ${data
 - [Web Text Client README](${REPO_URL}/blob/main/clients/web/README.md): the static web client of the play API (/play/v1/*), no build step and no external resources, with its local fake server.
 - [3D Bridge README](${REPO_URL}/blob/main/clients/bridge3d/README.md): the module that joins a page of this site to the play API (no drawing, no DOM).
 - [Scene Shell README](${REPO_URL}/blob/main/clients/shell/README.md): the shell page that holds sign-in and the talk beside a 3D scene in a sandboxed iframe from another origin, with the kit for scene authors and the deploy check.
-- [AI Agent Kernel Skill](${REPO_URL}/blob/main/kernel/skills/the-seed-kernel/SKILL.md): Agent skill guide plus 10 reference specs verified by test_skill_docs.py.
+- [AI Agent Kernel Skill](${REPO_URL}/blob/main/kernel/skills/the-seed-kernel/SKILL.md): Agent skill guide plus ${data.metrics.skill_refs} reference specs verified by test_skill_docs.py.
 
 ## Ecosystem Worlds
 

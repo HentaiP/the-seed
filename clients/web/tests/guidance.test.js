@@ -1,11 +1,22 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { cleanSuggestions, readOpening, readPassages, readTravel, currentSuggestions, flagLabels, storyText, withTurnState, SUGGESTION_MAX_CHARS }
+import { cleanSuggestions, readBag, readOpening, readPassages, readTrade, readTravel, currentSuggestions, flagLabels, storyText, withTurnState, SUGGESTION_MAX_CHARS }
   from '../src/guidance.js';
+import { tradeText } from '../src/strings.js';
 
-test('suggestions: at most 4 distinct one-line strings of at most 40 characters', () => {
+test('a bag: only whole counts that are not negative, and names as one line; null where the server keeps none', () => {
+  assert.deepEqual(readBag({ money: 5, currency: '枚', items: [{ name: '燈\n油', count: 2, unit: '瓶', about: '' }, { name: '繩', count: 0 }, { name: '', count: 1 }, { name: '珠', count: '3' }, null] }),
+    { money: 5, currency: '枚', items: [{ name: '燈 油', count: 2, unit: '瓶', about: '' }] });
+  for (const raw of [undefined, null, [], {}, { money: -1 }, { money: 1.5 }, { money: '9' }, { money: 1e300 }]) assert.equal(readBag(raw), null);
+  assert.deepEqual([{ trade: { gave: '5 枚', got: '' } }, { trade: { gave: '', got: '' } }, null, { trade: { gave: 5 } }, { no_trade: true }, { no_trade: 'yes' }, { made_up: '麵包 2 條' }, { made_up: '麵包 2 條', trade: { gave: '', got: '燈 1 盞' } }, { trade: { gave: '', got: '', left: '繩\n1 捆' } }].map(readTrade),
+    [{ gave: '5 枚', got: '' }, null, null, null, { none: true }, null, { madeUp: '麵包 2 條' }, { gave: '', got: '燈 1 盞', madeUp: '麵包 2 條' }, { gave: '', got: '', left: '繩 1 捆' }]);
+  assert.deepEqual([{ gave: '', got: '', left: '繩 1 捆' }, { gave: '', got: '5 枚', left: '繩 1 捆' }, { gave: '', got: '', left: '繩 1 捆', madeUp: '麵包 2 條' }].map(tradeText),
+    ['背包已滿，未拿到 繩 1 捆。', '拿到 5 枚。背包已滿，未拿到 繩 1 捆。', '已補發任務用品：麵包 2 條。背包已滿，未拿到 繩 1 捆。']);
+});
+
+test('suggestions: at most 5 distinct one-line strings of at most 40 characters', () => {
   assert.deepEqual(cleanSuggestions(['向老樂師打聽笛子', '看看四周', '離開廣場']), ['向老樂師打聽笛子', '看看四周', '離開廣場']);
-  assert.deepEqual(cleanSuggestions(['a', 'b', 'c', 'd', 'e']), ['a', 'b', 'c', 'd']);
+  assert.deepEqual(cleanSuggestions(['a', 'b', 'c', 'd', 'e', 'f']), ['a', 'b', 'c', 'd', 'e']);
   assert.deepEqual(cleanSuggestions(['  看看\n四周  ', '看看 四周']), ['看看 四周'], 'white space folded, repeats dropped');
   const long = '字'.repeat(SUGGESTION_MAX_CHARS);
   assert.deepEqual(cleanSuggestions([long, `${long}字`]), [long], '41 characters is dropped, not cut');
@@ -43,6 +54,7 @@ test('travel: destinations with zone ids, names and visited; the current zone an
   assert.deepEqual(t, { current: 'zone-002', destinations: [
     { zoneId: 'zone-001', name: '起始廣場', visited: true, direct: false },
     { zoneId: 'zone-004', name: 'zone-004', visited: false, direct: true }] });
+  assert.deepEqual(readTravel({ destinations: [{ zone_id: 'a', near: true }, { zone_id: 'b', near: 'yes' }] }).destinations.map((d) => 'near' in d), [true, false]);
   assert.equal(readTravel(undefined), null, 'a server without travel');
   assert.equal(readTravel({ current: 'z' }), null);
   assert.deepEqual(readTravel({ current: 'z', destinations: [] }), { current: 'z', destinations: [] });

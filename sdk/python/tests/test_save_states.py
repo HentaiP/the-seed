@@ -31,6 +31,7 @@ from test_world_review import QuickLocks, files_of  # noqa: E402
 from theseed.fs import Lease, SaveRoot  # noqa: E402
 from theseed.fs import saves as saves_mod  # noqa: E402
 from theseed.fs.lease import LeaseEnded  # noqa: E402
+from theseed.llm import FakeEmbedding  # noqa: E402
 from theseed.memory import READS, WRITES, InMemoryStore, LeasedMemory, is_anothers, MemoryEvent, MemoryRuleError, RecallQuery, SqliteStore, TierPolicy  # noqa: E402
 from theseed.memory import stores as stores_mod  # noqa: E402
 from theseed.session import save as save_mod  # noqa: E402
@@ -798,7 +799,7 @@ class KeptMemoryTests(SaveCase):
         self.assertEqual([e.id for e in store.events(NPC)], [e.id for e in new.memory.events(NPC)])
 
     def test_who_lost_the_save_changes_nothing_of_the_memory_by_looking_at_it(self):
-        for method in sorted(READS - {"close", "hold_by", "clock", "fts5_available", "group_by_audience", "rebuild_index", "looked_at"}):
+        for method in sorted(READS - {"close", "keep_vectors", "hold_by", "clock", "fts5_available", "group_by_audience", "rebuild_index", "looked_at"}):
             with self.subTest(method):
                 self.setUp()
                 root, old, lock = self.owing()
@@ -808,7 +809,7 @@ class KeptMemoryTests(SaveCase):
                 new.act("我說新的一句。")
                 SaveGame(root).write(new, lock)
                 held = files_of(self.save)
-                arguments = {"recall": (RecallQuery("一句", now_minute=30),), "core_parts": ("world",)}.get(method, ())
+                arguments = {"recall": (RecallQuery("一句", now_minute=30),), "to_compare": (RecallQuery("一句", now_minute=30, embedding=FakeEmbedding()),), "core_parts": ("world",)}.get(method, ())
                 try:
                     getattr(store, method)(NPC, *arguments, **({"now_minute": 30} if method == "prepare_consolidation" else {}))
                 except MemoryRuleError:
@@ -873,6 +874,8 @@ class KeptMemoryTests(SaveCase):
                         store.hold_by(Lease())
                     held = files_of(self.base / "host")
                     arguments = {"recall": (NPC, RecallQuery("一句", now_minute=30, audience="player:alice")), "core_parts": (NPC, "player:alice"),
+                                 "to_compare": (NPC, RecallQuery("一句", now_minute=30, audience="player:alice", embedding=FakeEmbedding())),
+                                 "keep_vectors": (stores_mod.Wanted(NPC, [], {}), {}, "fake"),
                                  "hold_by": (Lease(),), "record": (MemoryEvent(NPC, 5, 1, "told", "utterance", "新的一句。", audience="player:alice"),),
                                  "commit_consolidation": (stores_mod.PreparedConsolidation(NPC),), "forget_audience": ("player:alice",),
                                  "expire_log": (0,), "reset_zone": ("zone-a",), "discard_after": (0,), "split_by_audience": (), "group_by_audience": (),

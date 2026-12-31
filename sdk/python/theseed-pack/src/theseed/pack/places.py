@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import functools
 import re
+import unicodedata
 from dataclasses import dataclass, field
 
 from markdown_it import MarkdownIt, __version__ as _PARSER
@@ -345,8 +346,10 @@ def _squeezed(text: str) -> str:
 def _name(label: str) -> str:
     def space(match) -> str:
         run = match[0]
-        if "\n" in run and not (label[match.start() - 1:match.start()] + label[match.end():match.end() + 1]).isascii():
-            return ""          # a line broken in Chinese has no space there
+        if "\n" in run:
+            sides = label[match.start() - 1:match.start()] + label[match.end():match.end() + 1]
+            if any(unicodedata.east_asian_width(ch) in ("W", "F") for ch in sides):
+                return ""          # a line broken in Chinese has no space there
         return run.replace("\n", " ")
     label = re.sub(r"\s+", space, label)
     return re.split(r"[（(／/]", label.split("：")[-1].strip())[0].strip(" ）)")

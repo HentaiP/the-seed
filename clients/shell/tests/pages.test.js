@@ -26,6 +26,15 @@ test('a part longer than a page is cut behind a mark, keeps who says it, and not
   }
 });
 
+test('each paragraph of a narration is a part of its own, and a page ends with a line rather than in it', () => {
+  const lines = '〔第 1 回合〕你受到 9 傷害。\n石蟹　9／9　你　8／8\n接下來：石蟹張開大螯';
+  const rows = (most) => (some) => some.reduce((k, x) => k + x.text.trim().split('\n').length, 0) <= most;
+  assert.deepEqual(paginate([n(`你往前一步。\n\n${lines}`)], rows(4)).map((p) => p.map((x) => x.text)), [['你往前一步。', lines]]);
+  assert.deepEqual(paginate([n(`你往前一步。\n\n${lines}`)], rows(3)).map((p) => p.map((x) => x.text)), [['你往前一步。'], [lines]]);
+  assert.deepEqual(paginate([n(lines)], rows(2)).flat().map((x) => x.text.trim().split('\n').length), [2, 1]);
+  assert.deepEqual(paginate([s('一\n\n二')], rows(9)).flat().map((x) => x.text), ['一\n\n二']);       // what somebody says stays one
+});
+
 test('without any mark it is cut where the page ends, never inside a character', () => {
   const text = '𠮷野家𠮷野家𠮷野家𠮷野家𠮷野家';
   const pages = paginate([n(text)], room(1, 4));

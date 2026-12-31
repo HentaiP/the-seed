@@ -1467,11 +1467,11 @@ class ImportSaveTests(SharedCase):
             target = self.base / filename
             failed = []
 
-            def once(root, rel, data):
+            def once(root, rel, data, *args, **kw):
                 if rel.endswith("/" + filename) and not failed:
                     failed.append(rel)
                     raise OSError("full")
-                return original(root, rel, data)
+                return original(root, rel, data, *args, **kw)
 
             with self.subTest(filename):
                 with mock.patch.object(SaveRoot, "write_atomic", once):
@@ -2236,6 +2236,29 @@ class SharedSaveRobustnessTests(SharedCase):
 
 
 class GivenTierTests(SharedCase):
+    def test_vendor_without_a_memory_directory_is_noted_at_start(self):
+        zone = self.zones["zone-a"]
+        zone.env.pop("zone_id", None)
+        zone.readme_meta.pop("zone_id", None)
+        for start in (SharedWorld.create, SharedWorld.open):
+            with self.subTest(start=start):
+                w = start(self.zones, self.save_dir, npc_tiers={NPC: "VENDOR"})
+                w.close()
+                self.assertEqual(len(w.notes), 1)
+                self.assertIn(NPC, w.notes[0])
+                self.assertIn("zone_id", w.notes[0])
+                self.assertIn("VENDOR", w.notes[0])
+
+    def test_vendor_warning_uses_only_the_active_store_and_its_effective_policy(self):
+        self.zones["zone-a"].env["zone_id"] = "aux"
+        for store, warn in ((False, False), (None, False), (InMemoryStore(), True),
+                            (InMemoryStore(policy=TierPolicy({NPC: "COMPANION"})), False),
+                            (InMemoryStore(policy=TierPolicy({NPC: "VENDOR"}, {NPC: "safe"})), False)):
+            with self.subTest(store=store):
+                w = SharedWorld.create(self.zones, memory=store, npc_tiers={NPC: "VENDOR"})
+                w.close()
+                self.assertEqual(len(w.notes), int(warn))
+
     def test_an_npc_with_a_persona_in_one_zone_alone_has_its_tier_in_both(self):
         there = self.pack / "zones" / "zone-b" / "npcs"
         there.mkdir()
@@ -2254,6 +2277,7 @@ class GivenTierTests(SharedCase):
             with self.subTest(given):
                 self.setUp()
                 w = SharedWorld.create(self.zones, self.save_dir, npc_tiers=given)
+                self.assertEqual(w.notes, [])
                 w.add_player("alice", "阿石", "zone-a")
                 self.assertEqual(w.act("alice", "我和老船家聊潮水。", script(*TALK)).status, "committed")
                 self.assertEqual(w.memory.policy.tier(NPC), (given or {NPC: "COMPANION"})[NPC])
@@ -3198,6 +3222,7 @@ class HostHookTests(SharedCase):
                             from theseed.session.shared import PlayerRemoving
                             if step != "after world.json":
                                 for change in (lambda: w.enter("alice", "zone-b"),
+                                               lambda: w.went_down("alice"),
                                                lambda: w.act("alice", "我看看。", script(*PLAIN))):
                                     with self.assertRaises(PlayerRemoving):
                                         change()

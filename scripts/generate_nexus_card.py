@@ -12,6 +12,9 @@ from __future__ import annotations
 
 import html
 import json
+import re
+import stat
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -56,6 +59,32 @@ TIER_STYLES = {
         "seal": "BLD-01",
     },
 }
+
+
+def card_path(directory: Path, handle: str) -> Path:
+    if not (
+        isinstance(handle, str)
+        and 1 <= len(handle) <= 39
+        and re.fullmatch(r"[A-Za-z0-9](?:-?[A-Za-z0-9])*", handle)
+    ):
+        raise ValueError(f"Invalid architect handle: {handle!a}")
+    if re.fullmatch(r"CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9]", handle.upper()):
+        raise ValueError(f"Reserved card filename: {handle}")
+
+    target = directory / f"{handle}.svg"
+    for path in (directory.parent, directory, target):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            break
+        if getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise ValueError(f"Linked card path: {path}")
+        if path == target:
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ValueError(f"Unsafe card file: {path}")
+        elif not stat.S_ISDIR(info.st_mode):
+            raise ValueError(f"Unsafe card directory: {path}")
+    return target
 
 
 def render_card(entry: dict) -> str:
@@ -163,13 +192,17 @@ def main() -> int:
 
     data = json.loads(BUILDERS_FILE.read_text(encoding="utf-8"))
     architects = data.get("architects", [])
-    CARDS_DIR.mkdir(parents=True, exist_ok=True)
 
     generated = 0
     for entry in architects:
-        handle = entry["handle"]
-        out_path = CARDS_DIR / f"{handle}.svg"
-        out_path.write_text(render_card(entry), encoding="utf-8")
+        out_path = card_path(CARDS_DIR, entry.get("handle"))
+        svg = render_card(entry)
+        try:
+            ET.fromstring(svg)
+        except (ET.ParseError, UnicodeError) as exc:
+            raise ValueError(f"Invalid XML for {out_path.name}: {exc}") from exc
+        CARDS_DIR.mkdir(exist_ok=True)
+        out_path.write_text(svg, encoding="utf-8")
         generated += 1
 
     print(f"[OK] Generated {generated} Seed Nexus Passport SVG card(s) in {CARDS_DIR}")

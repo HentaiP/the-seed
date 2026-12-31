@@ -164,23 +164,36 @@ def nobody_named_before_they_appear(expected: tuple[bytes, bytes, int]) -> tuple
 MAIN_RULE_2 = "2. 五感優先：每段敘事都要寫到溫度、腳下觸感與聲音、空氣裡的氣味。"
 MAIN_RULE_4_START = "4. NPC 只說自己知道的事（knows）"
 MAIN_CHOICES = "- choices：2–3 個玩家此刻能做的事"
+MAIN_NARRATION = "- narration：環境與動作敘述（第二人稱，150–300 字）"
+MAIN_DIALOGUE = "- dialogue：NPC 台詞，speaker 必須列在 present 裡；沒有 NPC 開口就給空陣列"
+MAIN_PLANNER_END_START = "set_flags：對照【目前可成立的旗標】每一條的條件與需要在場的人物"
 MAIN_PLANNER = "原則：回應玩家的具體行動；讓場面往前走（新資訊、新人物、新阻礙或代價），不要原地重複；"
 
 
 def narration_rules_rewritten(expected: tuple[bytes, bytes, int]) -> tuple[bytes, bytes, int]:
     """What main printed, with the writer's and the planner's rules as this tree has them: rule 2 (five senses) as
-    rewritten, rules 5 and on after rule 4, the line on choices, and the planner's principle line. The new lines are read
-    from this tree's prompts, so only main's lines are spelled out here."""
+    rewritten, rules 5 and on after rule 4, the lines on narration, dialogue (with what stands under it) and choices, and the
+    planner's principle line and its last, on people who speak. The new lines are read from this tree's prompts, so only main's lines are spelled out here."""
     from theseed.session.prompts import PLANNER_PROMPT, SYSTEM_RULES
     rules = SYSTEM_RULES.split("\n")
     rule_2 = next(line for line in rules if line.startswith("2. "))
     added = [line for line in rules if re.match(r"(\d+)\. ", line) and int(line.split(".")[0]) >= 5]
     choices = next(line for line in rules if line.startswith("- choices："))
     planner = next(line for line in PLANNER_PROMPT.split("\n") if line.startswith("原則："))
+    narration = next(line for line in rules if line.startswith("- narration："))
+    at = next(n for n, line in enumerate(rules) if line.startswith("- dialogue："))
+    dialogue = rules[at:next(n for n, line in enumerate(rules) if n > at and line.startswith("- "))]
+    speaking = next(line for line in PLANNER_PROMPT.split("\n") if line.startswith("人物開口的回合，"))
     out, err, code = expected
     lines, changed = [], 0
     for line in out.decode("utf-8").split("\n"):
-        if line == MAIN_RULE_2:
+        if line == MAIN_NARRATION:
+            lines.append(narration)
+        elif line == MAIN_DIALOGUE:
+            lines += dialogue
+        elif line.startswith(MAIN_PLANNER_END_START):
+            lines += [line, speaking]
+        elif line == MAIN_RULE_2:
             lines.append(rule_2)
         elif line.startswith(MAIN_RULE_4_START):
             lines += [line, *added]

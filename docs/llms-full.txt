@@ -10,7 +10,7 @@
 - Open PRs: 2
 - Python SDK packages (theseed namespace, Python 3.11+): 11
 - Python SDK test suites: 55
-- AI agent kernel skill references: 10
+- AI agent kernel skill references: 13
 - Golden turn scenarios: 10
 - Legacy CLI compatibility cases: 26
 - Starter templates: 11 (10 core + persona.md narrative companion)

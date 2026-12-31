@@ -28,7 +28,7 @@ def triggers_not_told(zone: Zone) -> list[str]:
     """One line for each flag whose `trigger` names an NPC of the zone who may not appear yet when the flag may be set: no model is told the
     trigger then (`theseed.world.state.World.trigger_of`), so a planner has the flag's name alone to judge by. An NPC who waits for no more
     than the rule itself asks for, or whom it wants on stage, is there."""
-    waiting = [(npc, names_of(npc)) for npc in zone.npcs if npc.requires_flags]
+    waiting = [(npc, names_of(npc)) for npc in zone.npcs if npc.waits_for]
     keys = _NameSet(key for npc in zone.npcs for key in names_of(npc)) if waiting else None
     out = []
     for quest in zone.quests if waiting else ():
@@ -38,7 +38,7 @@ def triggers_not_told(zone: Zone) -> list[str]:
             held = set(rule.get("requires_flags", ()))
             mentions = keys.in_text(rule["trigger"])
             named = next((npc for npc, names in waiting if npc.id not in rule.get("npc_present", ())
-                          and not held.issuperset(npc.requires_flags) and any(map(mentions, names))), None)
+                          and not npc.begins(held.__contains__) and any(map(mentions, names))), None)
             if named is not None:
                 out.append(f"quests/{quest.path.name}: {flag}: its trigger speaks of {named.name} (npcs/{named.path.name}), who may not appear yet "
                            "(appears_when): it is told to no model until they do, and a planner judges by the flag's name; say it without the name")

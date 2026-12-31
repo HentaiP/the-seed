@@ -195,6 +195,14 @@ class PreciseReleaseTests(unittest.TestCase):
         self.assertEqual(home.character["skills"]["melee_blade"], 722)
         self.assertFalse(is_away(self.shared, "sylph_07"))
 
+    def test_a_repeated_release_does_not_archive_the_seal(self):
+        packet_id = self.out["packet_id"]
+        release_avatar(self.shared, "sylph_07", deployment_id="wr-main", packet_id=packet_id, now=NOW)
+        before = copy.deepcopy((self.shared.entries, self.shared.archived))
+        with self.assertRaises(NexusError):
+            release_avatar(self.shared, "sylph_07", deployment_id="wr-main", packet_id=packet_id, now=NOW)
+        self.assertEqual((self.shared.entries, self.shared.archived), before)
+
     def test_another_deployments_record_is_never_released(self):
         with self.assertRaises(NexusError) as caught:                              # wr-second has nothing of its own
             release_avatar(self.shared, "sylph_07", deployment_id="wr-second", now=NOW)

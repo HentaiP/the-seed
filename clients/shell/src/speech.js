@@ -22,9 +22,10 @@ export function createSpeech({ synth = globalThis.speechSynthesis ?? null, stora
   let ending = null;                                          // of the line now: done() and the timer behind it
   function finish() {
     if (!ending) return;
-    const { done, timer } = ending;
+    const { done, timer, silence } = ending;
     ending = null;
     clearTimeout(timer);
+    if (typeof silence === 'function') silence();
     done();
   }
   /** Say nothing more. What waits for the line now hears that it is over. */
@@ -38,8 +39,8 @@ export function createSpeech({ synth = globalThis.speechSynthesis ?? null, stora
       const long = [...text].length;
       if (!voice) {
         const n = Math.max(2, Math.min(14, Math.round(long / 2)));
-        tone(base, n);
-        ending = { done, timer: setTimeout(finish, n * TONE_MS) };
+        const silence = tone(base, n);
+        ending = { done, silence, timer: setTimeout(finish, n * TONE_MS) };
         return 'tones';
       }
       const u = new SpeechSynthesisUtterance(text);
@@ -63,6 +64,7 @@ export function createSpeech({ synth = globalThis.speechSynthesis ?? null, stora
 let audio = null;
 function playTone(base, n) {
   try { audio ??= new AudioContext(); audio.resume(); } catch { return; }
+  const tones = [];
   for (let i = 0; i < n; i += 1) {
     const [osc, gain] = [audio.createOscillator(), audio.createGain()];
     const at = audio.currentTime + (i * TONE_MS) / 1000;
@@ -73,5 +75,7 @@ function playTone(base, n) {
     osc.connect(gain).connect(audio.destination);
     osc.start(at);
     osc.stop(at + 0.08);
+    tones.push(osc);
   }
+  return () => { for (const osc of tones) osc.stop(); };
 }

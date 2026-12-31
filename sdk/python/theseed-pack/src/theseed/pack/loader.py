@@ -7,9 +7,11 @@ error refuses to run: there is no partial acceptance and no guessing at non-stan
 
 from __future__ import annotations
 
+import dataclasses
 import errno
 import os
 import re
+from dataclasses import replace
 from itertools import islice
 from pathlib import Path
 
@@ -19,15 +21,20 @@ from theseed.core.errors import BudgetSpent, PackError
 from theseed.core.ids import FLAG_SET_RE, NAME_RE, WINDOWS_DEVICE_STEMS, ZONES_DIR
 from theseed.core.limits import Diagnostics, Meter, ValidationLimits, _file_scope, _nerr
 from theseed.core.sections import PERSONA_FORBIDDEN_TAGS
-from theseed.core.text import (SECTION_HEADS, _list_text, _short, _show, _text, has_visible_text, line_head,
+from theseed.core.text import (_list_text, _short, _show, _text, has_visible_text, line_head,
                                reject_format_characters, safe_line, visible_form)
-from theseed.core.types import Npc, Persona, Phase, Quest, ValidationResult, Zone
+from theseed.core.types import Npc, Period, Persona, Phase, Quest, ValidationResult, Zone
 from theseed.fs.access import (PackRoot, _link_below, _plain_parts, is_dir_beneath, is_link_beneath, kind_beneath,
                                lexists_beneath, read_limited, safe_file, scan_beneath, single_root)
 
-from .fields import (AFTERWARDS_CHARS, APPEARS_KEYS, ENV_REQUIRED, ENV_SPEC, MAGIC_SYSTEMS, MANIFEST_SPEC, NPC_SPEC, PERSONA_FM_SPEC, PERSONA_SPEC,
+from .fields import (AFTERWARDS_CHARS, CARRIES_CHARS, FINISHED_CHARS, APPEARS_KEYS, ENV_REQUIRED, ENV_SPEC, MAGIC_SYSTEMS, MANIFEST_SPEC, MAX_CARRIES, MAX_PERIODS, NPC_SPEC, ONE_OF_RULE, PERIOD_KEYS,
+                     PERSONA_FM_OPTIONAL, PERSONA_FM_SPEC, PERSONA_SPEC,
                      QUEST_SPEC, RULE_KEYS, RULE_SCOPES, ZONE_README_SPEC, _flag_ref_list, _is_num, _name_list, _num, _text_list,
-                     _txt, _unknown, check_fields)
+                     _txt, _unknown, check_fields, one_of_flags)
+from .living import ROUTINE_FILE, line_rule, one_line, parse_chimes, parse_routine, parse_weather
+from .events import EVENTS_DIR, MAX_EVENTS, event_files, parse_event
+from .foes import FOES_FILE, parse_foes
+from .trades import ITEMS_FILE, MAX_SIDES, TRADES_FILE, counts, in_zone, parse_items, parse_pack_trades, parse_trades
 from .yaml_loader import load_yaml
 
 FRONT_RE = re.compile(r"\A---[ \t]*\n(?:(.*?)\n)??---[ \t]*(?:\n|\Z)", re.S)
@@ -66,6 +73,10 @@ def read_text(path: Path, where: str, errors: list[str], limit: int | None = Non
         linked = e.errno in (errno.ELOOP, errno.ENOTDIR) and root is not None and _link_below(path, root)
         errors.append(f"{where}: cannot be read ({'symlinks are refused' if linked else e.strerror or type(e).__name__})")
         return None
+    return _decode_text(raw, where, errors, limit, meter)
+
+
+def _decode_text(raw: bytes, where: str, errors: list[str], limit: int, meter) -> str | None:
     if meter is not None:
         meter.read(len(raw))
     if len(raw) > limit:
@@ -151,9 +162,38 @@ def parse_manifest(path: Path, errors: list[str], root: Path | None, session: "V
         return {}
     check_fields(data, MANIFEST_SPEC, where, errors)
     parse_shared_flags(data, errors)
+    parse_newcomer(data, errors)
     if not (isinstance(data.get("ruleset"), dict) and "magic_system" in data["ruleset"]):
         errors.append(f"{where}: ruleset.magic_system is required ({' / '.join(MAGIC_SYSTEMS)})")
     return data
+
+
+def parse_newcomer(data: dict, errors: list[str]) -> None:
+    """The optional `newcomer` mapping of the manifest: `{carries: [...]}`, what everybody has with them when they come to this
+    world, a line each; in a pack with items.yaml, what is counted too, as `{<item id>: how many}` among the lines or alone."""
+    if "newcomer" not in data:
+        return
+    where, newcomer = "world-pack.yaml newcomer", data["newcomer"]
+    if not isinstance(newcomer, dict) or set(newcomer) != {"carries"}:
+        errors.append(f"{where}: must be {{carries: [lines]}}")
+        return
+    lines = newcomer["carries"]
+    if isinstance(lines, dict):                   # counted, for a pack with items.yaml (`trade_problems` knows the items)
+        counts(lines, f"{where}.carries", errors, least=0)
+        return
+    counted = [line for line in lines if isinstance(line, dict)] if isinstance(lines, list) else []
+    if not isinstance(lines, list) or not lines or len(lines) - len(counted) > MAX_CARRIES or len(counted) > MAX_SIDES:
+        errors.append(f"{where}.carries: must be a list of 1 to {MAX_CARRIES} lines")
+        return
+    had: set[str] = set()
+    for i, line in enumerate(lines):
+        if isinstance(line, dict):
+            for key in counts(line, f"{where}.carries[{i}]", errors, least=0):
+                if key in had:
+                    errors.append(f"{where}.carries[{i}]: {_show(key)} is counted twice")
+                had.add(key)
+        elif not one_line(line, CARRIES_CHARS):
+            errors.append(f"{where}.carries[{i}] {line_rule(CARRIES_CHARS)}")
 
 
 def parse_shared_flags(data: dict, errors: list[str]) -> None:
@@ -296,44 +336,89 @@ def parse_npc(path: Path, errors: list[str], root: Path | None, session: "Valida
             errors.append(f"{where}: npc_id {_show(npc_id)} names the directory of the zones' memories: give the NPC another id")
         elif npc_id.upper() in WINDOWS_DEVICE_STEMS:
             errors.append(f"{where}: npc_id {_show(npc_id)} names a device on Windows: give the NPC another id")
-    requires, until, afterwards = None, (), ""
+    requires, one_of, until, afterwards = None, (), (), ""
     if "appears_when" in card:
         aw = card["appears_when"]
         if not isinstance(aw, dict) or set(aw) - APPEARS_KEYS \
-                or not all(_flag_ref_list(refs) for key, refs in aw.items() if key != "afterwards"):
+                or not all(_flag_ref_list(refs) for key, refs in aw.items() if key not in ("afterwards", "requires_any_flags")):
             errors.append(f"{where}: appears_when must be {{requires_flags: [flag names or <zone_id>/<flag> "
                           f"references], until_flags: [the same]}}, either or both, and with until_flags afterwards: a line of text")
         else:
             requires, until = list(aw.get("requires_flags", [])), tuple(aw.get("until_flags", ()))
+            if "requires_any_flags" in aw:
+                if one_of_flags(aw["requires_any_flags"]):
+                    one_of = tuple(aw["requires_any_flags"])
+                else:
+                    errors.append(f"{where}: appears_when.requires_any_flags {ONE_OF_RULE}")
             if "afterwards" in aw:
                 said = aw["afterwards"]
                 if not until:
                     errors.append(f"{where}: appears_when.afterwards is what is said once until_flags ended it: there are none")
-                elif not isinstance(said, str) or not has_visible_text(said) or len(said.strip()) > AFTERWARDS_CHARS \
-                        or not said.strip().isprintable() or line_head(said).startswith(SECTION_HEADS):
-                    errors.append(f"{where}: appears_when.afterwards must be one line of 1 to {AFTERWARDS_CHARS} characters that does "
-                                  "not begin with a section marker (【 or =====)")
+                elif not one_line(said, AFTERWARDS_CHARS):
+                    errors.append(f"{where}: appears_when.afterwards {line_rule(AFTERWARDS_CHARS)}")
                 else:
                     afterwards = said.strip()
     persona = card.get("persona")
     if not isinstance(persona, dict):
         errors.append(f"{where}: persona must be a mapping")
         return None
-    check_fields(persona, PERSONA_SPEC, f"{where}.persona", errors)
-    if "speech_style" not in persona:
-        errors.append(f"{where}: persona.speech_style is required")
-    ks = persona.get("knowledge_scope")
-    if not (isinstance(ks, dict) and not set(ks) - {"knows", "does_not_know"}
-            and _text_list(ks.get("knows")) and _text_list(ks.get("does_not_know"))):
-        errors.append(f"{where}: persona.knowledge_scope must have non-empty knows and does_not_know lists")
-    routine = persona.get("daily_routine")
-    if not (isinstance(routine, dict) and routine and all(isinstance(k, str) and _text(v) for k, v in routine.items())):
-        errors.append(f"{where}: persona.daily_routine must map phase ids to text")
+    check_persona(persona, f"{where}.persona", f"{where}: persona", errors)
+    periods = parse_periods(card["periods"], where, errors) if "periods" in card else []
     if _nerr(errors) > before:
         return None
-    return Npc(path, card["npc_id"], card["name"].strip(), card.get("role", "").strip(),
-               [a.strip() for a in card.get("aliases", [])], requires, persona, card.get("publicly_known", False),
-               until, afterwards)
+    npc = Npc(path, card["npc_id"], card["name"].strip(), card.get("role", "").strip(),
+              [a.strip() for a in card.get("aliases", [])], requires, persona, card.get("publicly_known", False),
+              until, afterwards, requires_any_flags=one_of)
+    npc.periods = tuple(Period(item["id"], tuple(item["when_flags"]), replace(
+        npc, role=item.get("role", npc.role).strip(), persona={**persona, **item.get("persona", {})})) for item in periods)
+    return npc
+
+
+def check_persona(persona: dict, fields: str, where: str, errors: list[str], whole: bool = True) -> None:
+    """The `persona` of a card, or, not `whole`, what a period of it says in place of that: what is there is judged alike."""
+    check_fields(persona, PERSONA_SPEC, fields, errors)
+    if whole and "speech_style" not in persona:
+        errors.append(f"{where}.speech_style is required")
+    ks = persona.get("knowledge_scope")
+    if (whole or "knowledge_scope" in persona) and not (
+            isinstance(ks, dict) and not set(ks) - {"knows", "does_not_know"}
+            and _text_list(ks.get("knows")) and _text_list(ks.get("does_not_know"))):
+        errors.append(f"{where}.knowledge_scope must have non-empty knows and does_not_know lists")
+    routine = persona.get("daily_routine")
+    if (whole or "daily_routine" in persona) and not (
+            isinstance(routine, dict) and routine and all(isinstance(k, str) and _text(v) for k, v in routine.items())):
+        errors.append(f"{where}.daily_routine must map phase ids to text")
+
+
+def parse_periods(items, where: str, errors: list[str]) -> list[dict]:
+    """The `periods` of a card: each says which flags begin it and what of the card is another then (`role`, and of `persona`
+    each key whole)."""
+    if not isinstance(items, list) or not 1 <= len(items) <= MAX_PERIODS:
+        errors.append(f"{where}: periods must be a list of 1 to {MAX_PERIODS}")
+        return []
+    seen: set[str] = set()
+    for i, item in enumerate(items):
+        w = f"{where}: periods[{i}]"
+        if not isinstance(item, dict):
+            errors.append(f"{w}: must be a mapping")
+            continue
+        _unknown(item, PERIOD_KEYS, w, errors)
+        if not (isinstance(item.get("id"), str) and NAME_RE.fullmatch(item["id"])) or item["id"] in seen:
+            errors.append(f"{w}: id must be a unique name")
+        else:
+            seen.add(item["id"])
+        if not _flag_ref_list(item.get("when_flags")) or not item["when_flags"]:
+            errors.append(f"{w}: when_flags must be a non-empty list of flag names or <zone_id>/<flag> references")
+        if "role" not in item and "persona" not in item:
+            errors.append(f"{w}: says nothing that is another then: give role, or persona, or both")
+        if "role" in item and not _text(item["role"]):
+            errors.append(f"{w}: role must be text")
+        if "persona" in item:
+            if not isinstance(item["persona"], dict) or not item["persona"]:
+                errors.append(f"{w}: persona must be a mapping of what is another then")
+            else:
+                check_persona(item["persona"], f"{w}.persona", f"{w}: persona", errors, whole=False)
+    return items
 
 
 def _table_cells(line: str) -> list[str] | None:
@@ -496,7 +581,7 @@ def parse_persona(path: Path, errors: list[str], root: Path | None, session: "Va
         return None
     if _nerr(errors) > parsed:    # unterminated, oversized, not YAML or not a mapping: nothing below can be judged
         return None
-    check_fields(meta, PERSONA_FM_SPEC, where, errors)
+    check_fields(meta, {**PERSONA_FM_SPEC, **PERSONA_FM_OPTIONAL}, where, errors)
     for key in PERSONA_FM_SPEC:
         if key not in meta:
             errors.append(f"{where}: {key} is required")
@@ -533,7 +618,7 @@ def parse_persona(path: Path, errors: list[str], root: Path | None, session: "Va
     if _nerr(errors) > before:
         return None
     return Persona(path, meta["persona_id"].strip(), meta["npc_id"], meta["tier"], meta["version"].strip(),
-                   meta["source"], meta["license"].strip(), re.sub(r"\n{3,}", "\n\n", rest).strip(), anchors)
+                   meta["source"], meta["license"].strip(), re.sub(r"\n{3,}", "\n\n", rest).strip(), anchors, meta.get("period", ""))
 
 
 def validate_rule(name: str, rule, where: str, errors: list[str]) -> dict | None:
@@ -548,6 +633,8 @@ def validate_rule(name: str, rule, where: str, errors: list[str]) -> dict | None
     for k in ("requires_flags", "excludes_flags"):
         if k in rule and not _flag_ref_list(rule[k]):
             errors.append(f"{where}.{name}.{k}: must be a list of flag names or <zone_id>/<flag> references")
+    if "requires_any_flags" in rule and not one_of_flags(rule["requires_any_flags"]):
+        errors.append(f"{where}.{name}.requires_any_flags: {ONE_OF_RULE}")
     for k in ("phases", "npc_present"):
         if k in rule and not _name_list(rule[k]):
             errors.append(f"{where}.{name}.{k}: must be a list of names")
@@ -579,10 +666,28 @@ def parse_quest(path: Path, errors: list[str], root: Path | None, session: "Vali
                 r = validate_rule(name, rule, f"{where} flag_rules", errors)
                 if r is not None:
                     rules[name] = r
+    said = meta.get("afterwards", {})
+    if not isinstance(said, dict) or "afterwards" in meta and not said:
+        errors.append(f"{where}: afterwards must map a flag of the quest to what is still to be seen once it is set")
+        said = {}
+    for flag, text in said.items():
+        if not one_line(text, FINISHED_CHARS):
+            errors.append(f"{where}: afterwards.{flag if isinstance(flag, str) else _show(flag)} {line_rule(FINISHED_CHARS)}")
     if _nerr(errors) > before:
         return None
     flags = list(dict.fromkeys(list(rules) + FLAG_SET_RE.findall(body)))
-    return Quest(path, meta, body, flags, rules, tuple(meta.get("until_flags", ())))
+    for flag in said:
+        if flag not in flags:
+            errors.append(f"{where}: afterwards: {_show(flag)} is not a flag of this quest")
+    return Quest(path, meta, body, flags, rules, tuple(meta.get("until_flags", ())), tuple(meta.get("during", ())),
+                 {flag: text.strip() for flag, text in said.items()})
+
+
+def _weathers(env: dict) -> set[str]:
+    """The ids of the weathers that come by themselves in a zone."""
+    atmosphere = env.get("atmosphere") if isinstance(env, dict) else None
+    cycle = atmosphere.get("weather_cycle") if isinstance(atmosphere, dict) else None
+    return {name for name in cycle if isinstance(name, str)} if isinstance(cycle, list) else set()
 
 
 def _files(folder: Path, root: PackRoot, errors: list[str], meter: "Meter | None" = None) -> list[Path]:
@@ -638,10 +743,14 @@ class ValidationSession:
         self.meter = Meter(limits) if limits is not None else None
         self.parsed_manifests = 0
         self._manifests: dict[str, tuple[dict, list[str], int]] = {}
+        self._items: dict[str, tuple] = {}
+        self._pack_trades: dict[str, tuple] = {}
 
-    def yaml(self, text: str, refuse_escaped_format: bool = False):
-        """`load_yaml` under this run's limits, charged to this run's meter."""
-        return load_yaml(text, self.limits, self.meter, refuse_escaped_format)
+    def yaml(self, text: str, refuse_escaped_format: bool = False, nodes: int | None = None):
+        """`load_yaml` under this run's limits, charged to this run's meter. `nodes`: how many this document may have, when it is not
+        what any may."""
+        limits = self.limits if nodes is None or self.limits is None else dataclasses.replace(self.limits, yaml_nodes=nodes)
+        return load_yaml(text, limits, self.meter, refuse_escaped_format)
 
     def manifests(self) -> list[tuple[str, dict]]:
         """(path, parsed data) of every manifest this run parsed, in the order they were first parsed."""
@@ -649,14 +758,26 @@ class ValidationSession:
 
     def manifest(self, path: Path, errors: list[str], root: Path | None) -> dict:
         """The parsed manifest at `path`; its errors are added to `errors` exactly as parsing it would."""
+        if str(path) not in self._manifests:
+            self.parsed_manifests += 1
+        return self._once(self._manifests, path, parse_manifest, "world-pack.yaml", errors, root)
+
+    def items(self, path: Path, errors: list[str], root) -> tuple:
+        """The items of `items.yaml` at `path` (`parse_items`), read once for all the zones as the manifest is."""
+        return self._once(self._items, path, parse_items, ITEMS_FILE, errors, root)
+
+    def pack_trades(self, path: Path, errors: list[str], root) -> tuple:
+        """The trades of the pack's own file (`parse_pack_trades`), read once likewise."""
+        return self._once(self._pack_trades, path, parse_pack_trades, TRADES_FILE, errors, root)
+
+    def _once(self, kept: dict, path: Path, parse, label: str, errors: list[str], root):
         key = str(path)
-        cached = self._manifests.get(key)
+        cached = kept.get(key)
         if cached is None:
             own: list[str] = Diagnostics(self.limits) if self.limits is not None else []
-            with _file_scope(own, "world-pack.yaml"):
-                data = parse_manifest(path, own, root, self)
-            self.parsed_manifests += 1
-            cached = self._manifests[key] = (data, list(own), _nerr(own))
+            with _file_scope(own, label):
+                data = parse(path, own, root, self)
+            cached = kept[key] = (data, list(own), _nerr(own))
         data, messages, total = cached
         if isinstance(errors, Diagnostics):
             errors.replay(messages, total)
@@ -685,7 +806,7 @@ def load_zone_at(path: Path, boundary=None,
         boundary = Path(os.path.realpath(given))                                         # resolve in filesystem order
     raw_zone = single_root(Path(path) if Path(path).is_absolute() else Path(os.getcwd()) / Path(path))
     for prefix in (given, boundary):  # textual prefix (given or canonical spelling): rebase onto the real root
-        if raw_zone.parts[:len(prefix.parts)] == prefix.parts:
+        if raw_zone.is_relative_to(prefix):
             suffix = raw_zone.parts[len(prefix.parts):]
             if ".." in suffix:
                 raise SystemExit(f"zone path must not use '..' below the pack root: {safe_line(path)}")
@@ -701,6 +822,15 @@ def load_zone_at(path: Path, boundary=None,
         raise SystemExit(f"zone directory not found: {safe_line(path)}") from None
     with pack:
         return _load_zone(path, pack, limits, session)
+
+
+def _bag_file(path: Path, pack: PackRoot, errors: list[str]) -> bool:
+    """An unknown trade cannot count as an absent one when catching up a save."""
+    try:
+        return kind_beneath(pack, pack.parts(path)) is not None
+    except OSError as failure:
+        errors.append(f"{path.name}: cannot be checked ({failure.strerror or type(failure).__name__})")
+        return False
 
 
 def _load_zone(path: Path, pack: PackRoot, limits: ValidationLimits | None,
@@ -722,6 +852,11 @@ def _load_zone(path: Path, pack: PackRoot, limits: ValidationLimits | None,
     npcs: list[Npc] = []
     personas: list[Persona] = []
     quests: list[Quest] = []
+    routine, chimes, notes = (), None, []
+    special, weather_days, spots, events = {}, (), {}, []
+    foes, hero, wakes = (), None, ""
+    items, trades, of_the_pack = None, (), ()
+    trades_known = True
     stopped = False
     try:
         if mdir is None:
@@ -753,13 +888,63 @@ def _load_zone(path: Path, pack: PackRoot, limits: ValidationLimits | None,
                 with _file_scope(errors, f"{folder}/{p.name}"):
                     if (item := parse(p, errors, pack, session)):
                         found.append(item)
+        with _file_scope(errors, "environment.yaml"):
+            special, weather_days = parse_weather(env, errors, _weathers(env))
+        has_routine, has_chimes = lexists_beneath(pack, pack.parts(path / ROUTINE_FILE)), "chimes" in env
+        written, notes = event_files(path / EVENTS_DIR, pack, limits)
+        if len(written) > MAX_EVENTS:
+            errors.append(f"{EVENTS_DIR}/: {len(written)} events; a zone has at most {MAX_EVENTS}")
+            written = []
+        has_foes = lexists_beneath(pack, pack.parts(path / FOES_FILE))
+        if has_routine or has_chimes or written or has_foes:
+            from .places import extract_places            # (a reader of Markdown: only who has one of these needs it here)
+            places = extract_places(readme_body)
+        if has_chimes:
+            with _file_scope(errors, "environment.yaml"):
+                chimes = parse_chimes(env["chimes"], errors, primary, places)
+        if has_routine:
+            with _file_scope(errors, ROUTINE_FILE):
+                routine, more, spots = parse_routine(path / ROUTINE_FILE, errors, pack, session, primary, places, {*_weathers(env), *special})
+            notes = [*notes, *more]
+        if has_foes:
+            with _file_scope(errors, FOES_FILE):
+                foe_places = {**{name: name for name in (*places, *spots.values())}, **spots}
+                foes, hero, wakes, more = parse_foes(path / FOES_FILE, errors, pack, session, primary, foe_places,
+                                                     {group.id for group in routine if group.npc_id is None})
+            notes = [*notes, *more]
+        about = {"routine": {group.id: group.name for group in routine}, "npcs": {npc.id for npc in npcs},
+                 "bells": {bell.id for bell in chimes.bells} if chimes is not None else set(), "every_min": chimes.every_min if chimes is not None else 0,
+                 "weathers": {*_weathers(env), *special}}
+        for p in written:
+            with _file_scope(errors, f"{EVENTS_DIR}/{p.name}"):
+                event = parse_event(p, errors, pack, session, primary, {**{name: name for name in places}, **spots}, about)
+            if event is not None:
+                events.append(event)
+        if mdir is not None and _bag_file(mdir / ITEMS_FILE, pack, errors):
+            items, more = session.items(mdir / ITEMS_FILE, errors, pack)
+            notes = [*notes, *more]
+        if _bag_file(path / TRADES_FILE, pack, errors):
+            with _file_scope(errors, TRADES_FILE):
+                trades, more = parse_trades(path / TRADES_FILE, errors, pack, session)
+            trades_known = not more
+            if items is not None:                 # (in a pack that counts nothing a file of theirs is nobody's business)
+                notes = [*notes, *more]
+        if mdir is not None and mdir != path and _bag_file(mdir / TRADES_FILE, pack, errors):       # (a pack of one zone has one file)
+            of_the_pack, more = session.pack_trades(mdir / TRADES_FILE, errors, pack)
+            trades_known = trades_known and not more
+            trades = in_zone(trades, of_the_pack, env.get("zone_id") or readme_meta.get("zone_id"))
+            if items is not None:
+                notes = [*notes, *more]
     except BudgetSpent as spent:
         # The YAML of this validation (or of the whole audit it belongs to) is more than the budget
         # allows: what is left is not parsed and the cross-file analysis, which would be running on
         # half a zone, is skipped. One bounded error says so.
         stopped = True
         errors.append(str(spent))
-    zone = Zone(path, root, world, readme_meta, readme_body, env, npcs, quests, errors, personas, stopped)
+    zone = Zone(path, root, world, readme_meta, readme_body, env, npcs, quests, errors,
+                [p for p in personas if not p.period], stopped, list(notes), routine=routine, chimes=chimes, special_weather=special, weather_days=weather_days, events=tuple(events),
+                period_personas=[p for p in personas if p.period], foes=foes, hero=hero, wakes=wakes, items=items, trades=trades, pack_trades=of_the_pack,
+                trades_known=trades_known)
     zone._primary, zone._extra = primary, extra  # type: ignore[attr-defined]
     if not stopped:
         from .analysis import cross_validate      # (it reads READMEs, and their Markdown: `parse_manifest` alone needs none of it)

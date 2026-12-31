@@ -4,7 +4,7 @@ export const VOID = {
   format: '敘事格式不符', plan_format: '規劃格式不符', flag: '旗標不成立', cast: '人物不該登場', plan_cast: '規劃的人物不該登場',
   other_player: '提到其他玩家的名字（以前的版本，現在不會再有）', magic: '沒有魔法的世界寫了魔法', repeat: '和上一回合重複', left_out: '漏了必須在場的人物',
   commit: '提交前檢查沒過', rule_violation: '違反規則', turn_timeout: '執行逾時', queue_timeout: '排隊逾時',
-  model_unavailable: '模型服務沒有回應', revalidation_failed: '提交時世界已改變', cancelled: '玩家取消',
+  model_unavailable: '模型服務沒有回應', provider_busy: '模型服務一時不收更多', revalidation_failed: '提交時世界已改變', cancelled: '玩家取消',
   server_restarted: '伺服器重啟', internal: '內部錯誤', unknown: '沒有記下原因',
 };
 
@@ -27,7 +27,7 @@ export const CONSENT = {
 };
 
 export const ACTION = {
-  pause: '暫停新回合', resume: '恢復新回合', notice: '發公告', move: '移區', 'revoke-sessions': '登出所有裝置',
+  pause: '暫停新回合', resume: '恢復新回合', notice: '發公告', 'event-stop': '停止事件', move: '移區', 'revoke-sessions': '登出所有裝置',
   reset: '重置角色', 'delete-actions': '刪除行動資料', 'view-content': '查看內容', 'view-discord': '顯示 Discord ID',
 };
 
@@ -64,9 +64,11 @@ export const ERROR = {
   server_slow: '伺服器沒有在 8 秒內回答，不確定它還在不在，所以沒有送出。請等它恢復再做重置或刪除。',
   server_not_taking: '伺服器有回應，但沒有在接收營運指令（正在啟動或停止、沒有開遊玩功能，或版本比後台舊），所以沒有送出。',
   character_changed: '這位玩家的角色已經和你看到的不同（被重置、重新建立，或剛建立），所以沒有執行。請關掉對話框、重新整理頁面，確認是誰再做。',
+  event_changed: '你看到的那件事已經結束，或已經有人停過，所以沒有執行。請重新整理頁面，看現在的狀態再決定。',
   server_restarted: '伺服器在執行之前重新啟動了。指令只給送出當時的那一次，所以沒有執行。',
   expired: '伺服器沒有在 1 分鐘內開始執行，指令已經作廢，確定沒有執行。',
   left_over: '這個指令是在伺服器啟動之前留下的，沒有說明要留到啟動後執行，所以沒有執行。請重新做一次。',
+  unattributed: '隔離區仍有歸屬不明的檔案，未刪除。請由營運核對，詳見伺服器紀錄。',
   not_checked: '但伺服器的版本比後台舊，沒有核對是不是你看到的那個角色。請到玩家頁確認，並更新伺服器。',
   not_understood: '伺服器看不懂這個指令的條件（版本比後台舊），所以沒有執行。',
   not_started: '伺服器尚未開始，請查看伺服器日誌，排除問題後再送一次。',

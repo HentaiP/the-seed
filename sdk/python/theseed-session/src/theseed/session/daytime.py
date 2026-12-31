@@ -2,7 +2,8 @@
 
 "上午第 100 分／共 360 分" told a writer nothing about where the sun stands, and a character could read the number out
 loud. A request now says which part of the phase it is, about how long until the next one and, where that is known,
-where the light comes from. The command line keeps `World.clock_text`, and saves and memory keep their minutes.
+where the light comes from. How long is in the player's own time where the host says how fast the clock runs
+(`World.clock_rate`): what a character says of it is then what the player finds. The command line keeps `World.clock_text`, and saves and memory keep their minutes.
 
 A pack names its own phases, so the light is said only for the engine's own day (the pack loader's `DEFAULT_PHASES`:
 morning, afternoon, evening, night, in that order, whatever their lengths): a cycle with any other phase id has its
@@ -43,13 +44,13 @@ def span_text(minutes: int) -> str:
     return f"大約{_HOURS[hours - 2]}小時後" if hours <= 10 else "還要很久才"
 
 
-def _next_text(phases: list, minute: int) -> str:
-    """"大約一小時後是「下午」", or nothing for a cycle of one phase."""
-    if len(phases) < 2:
+def _next_text(world: World, phases: list) -> str:
+    """"大約一小時後是「下午」", or nothing for a cycle of one phase (or one whose others the clock passes over)."""
+    ahead = world.phases_ahead(phases)
+    if not ahead:
         return ""
-    phase, into, _ = phase_at(phases, minute)
-    left = phase.minutes - into
-    return f"{span_text(left)}是「{phase_at(phases, minute + left)[0].name}」"
+    phase, left = ahead[0]
+    return f"{span_text(world.real_minutes(left) or left)}是「{phase.name}」"
 
 
 def daylight(phases: list, minute: int) -> str:
@@ -67,7 +68,7 @@ def time_text(world: World) -> str:
     label = phase.name if phase.name == phase.id else f"{phase.name}（{phase.id}）"
     light = daylight(world.phases, world.minute)
     return "；".join(part for part in (f"第 {cycle + 1} 輪・{label}{PARTS[part_of(into, phase.minutes)]}",
-                                      _next_text(world.phases, world.minute),
+                                      _next_text(world, world.phases),
                                       f"戶外光線：{light}" if light else "") if part)
 
 
@@ -77,6 +78,6 @@ def cycle_texts(world: World) -> dict:
     for cid, phases in world.extra_cycles:
         phase, into, _ = phase_at(phases, world.minute)
         entry = {"階段": phase.name, "進度": PARTS[part_of(into, phase.minutes)],
-                 "接下來": _next_text(phases, world.minute) or None, "說明": phase.note or None}
+                 "接下來": _next_text(world, phases) or None, "說明": phase.note or None}
         out[cid] = {key: value for key, value in entry.items() if value is not None}
     return out

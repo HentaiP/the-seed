@@ -11,7 +11,7 @@ beside the console would be. `openssl` makes the certificate. A line on stdin is
 `start-server`, `freeze` (it answers, and takes no command), `thaw`, `later SECONDS` (the clock goes on), `remake NAME` (that
 player is reset and makes a character of the same name), `damage-turns NAME`, `no-config`, `lose-answer` (of the next write), `with-config`,
 `flat-price` (from today the text model costs the same all day, and was pointed at an id without a price yet), `damage-world`, `mend-world`,
-`no-usage`, `unconfined`, `login NAME` (whom the proxy says it is from now on); its end stops everything.
+`no-usage`, `unconfined`, `event` (one begins: the page of the world shows it and stops it), `login NAME` (whom the proxy says it is from now on); its end stops everything.
 """
 
 from __future__ import annotations
@@ -21,16 +21,18 @@ import http.client
 import http.server
 import json
 import random
+import shutil
 import ssl
 import subprocess
 import sys
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
 
-from console_case import GM, ConsoleCase  # noqa: E402
+from console_case import GM, PACK, ConsoleCase  # noqa: E402
 from test_play import EchoSupport  # noqa: E402
 
 from theseed_gm.sources import Health  # noqa: E402
@@ -39,6 +41,13 @@ from theseed_server.settings import PlayConsent, RateLimits  # noqa: E402
 NAME = "gm.test"
 PEOPLE = [("阿石", "zone-a", 9, True), ("小滿", "zone-b", 6, True), ("林深", "zone-a", 4, False), ("Mira", "zone-b", 3, None),
           ("渡鴉", "zone-a", 2, True), ("一二三四五六七八九十一二三四五六", "zone-a", 1, None)]
+
+
+EVENT = {"schema": "the-seed/world-event/v1", "event_id": "still-water", "title": "水不動的那幾天",
+         "counts": {"kept": {"name": "攔下來的人", "goal": 3, "flags": ["lantern_lit"]}}, "stages": [
+             {"id": "alarm", "minutes": 2880, "signs": [{"say": "水面底下有什麼繞著船底轉。"}], "announce": "入夜以後請不要靠近石階。",
+              "done_when": {"counts": ["kept"]}},
+             {"id": "after", "minutes": 1440, "closing": True, "signs": [{"say": "水又開始拍石階了。"}], "announce": "石階可以走了。"}]}
 
 
 class Proxy(http.server.BaseHTTPRequestHandler):
@@ -113,6 +122,15 @@ class Demo(ConsoleCase):
 
     def now(self) -> float:
         return time.time() + self.clock[0]
+
+    def settings(self, **play):
+        """The pack of the tests, with an event."""
+        self.pack = self.base / "pack"
+        if not self.pack.exists():
+            shutil.copytree(PACK, self.pack, ignore=shutil.ignore_patterns("__pycache__"))
+            (self.pack / "zones/zone-a/events").mkdir()
+            (self.pack / "zones/zone-a/events/still-water.yaml").write_text(json.dumps(EVENT, ensure_ascii=False), "utf-8")
+        return replace(super().settings(**play), root=self.pack)
 
     def fill(self) -> None:
         """Players and their turns, spread over the last day."""
@@ -226,7 +244,7 @@ def main() -> int:
     demo.setUp()
     try:
         demo.fill()
-        demo.console(allowed_hosts=[f"{NAME}:{args.port}"], answer_seconds={"pause": 5.0, "resume": 5.0}, **demo.files())
+        demo.console(allowed_hosts=[f"{NAME}:{args.port}"], pack=str(demo.pack), answer_seconds={"pause": 5.0, "resume": 5.0}, **demo.files())
         demo.gm.views.health = Health(f"http://127.0.0.1:{demo.port}/health", ttl=1)
         unconfined, demo.gm.views.unconfined = demo.gm.views.unconfined, []      # (a demo has no unit to be limited by)
         key, certificate = demo.base / "key.pem", demo.base / "cert.pem"
@@ -280,6 +298,9 @@ def main() -> int:
                 world.write_bytes(whole[:200])
             elif word == "mend-world":
                 world.write_bytes(whole)
+            elif word == "event":
+                demo.service.start_event("still-water")
+                demo.service.world.advance_clock(90)
             elif word == "unconfined":
                 demo.gm.views.unconfined = unconfined
             elif word == "no-usage":

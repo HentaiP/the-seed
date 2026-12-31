@@ -122,6 +122,7 @@ label { display: block; font-weight: 600; margin-bottom: .3rem; }
 .field .hint { margin: .3rem 0 0; }
 .hint { color: var(--text-dim); font-size: .9rem; }
 .hint.block { display: block; }
+#travel-confirm-text, .turn-void { white-space: pre-line; }
 .field-error { color: var(--error); font-size: .9rem; margin: .25rem 0 0; min-height: 0; }
 .field-error:empty { display: none; }
 .counter { color: var(--text-dim); font-size: .85rem; font-variant-numeric: tabular-nums; white-space: nowrap; }
@@ -149,6 +150,7 @@ label { display: block; font-weight: 600; margin-bottom: .3rem; }
 .topbar-world { display: flex; align-items: baseline; gap: .75rem; min-width: 0; flex-wrap: wrap; }
 .brand { font-weight: 700; letter-spacing: .04em; }
 .world-info { color: var(--text-dim); font-size: .9rem; }
+.world-info span { display: inline-block; }
 .topbar-actions { display: flex; gap: .25rem; flex-wrap: wrap; }
 
 .notice {
@@ -167,6 +169,10 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; }
   border: 1px solid var(--border); border-radius: .75rem; background: var(--bg-elev);
 }
 .card-narrow { max-width: 30rem; }
+@media (max-width: 23rem) {
+  #view-login, #view-login .card { padding-inline: .5rem; }
+  #view-login .hint { letter-spacing: -.03em; }
+}
 .brand-title { font-size: 2rem; letter-spacing: .06em; }
 
 /* Play */
@@ -176,10 +182,8 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 /* position: relative keeps the absolutely positioned .sr-only labels inside the scroller (no page scrollbar). */
 .story-scroll { position: relative; flex: 1; min-height: 0; overflow-y: auto; padding: 1rem; overscroll-behavior: contain; }
 .story-log,
-.older,
-.empty-log { max-width: 46rem; margin-left: auto; margin-right: auto; }
+.older { max-width: 46rem; margin-left: auto; margin-right: auto; }
 .older { text-align: center; margin-bottom: .5rem; }
-.empty-log { margin-top: 2rem; text-align: center; }
 
 .turn { padding: .9rem 0 1rem; border-bottom: 1px solid var(--border); }
 .turn:last-child { border-bottom: 0; }
@@ -247,6 +251,12 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .status-list { margin: 0 0 .75rem; }
 .status-list dt { color: var(--text-dim); font-size: .85rem; margin-top: .5rem; }
 .status-list dd { margin: 0; overflow-wrap: anywhere; }
+.bag-money { margin: 0 0 .5rem; font-weight: 700; font-variant-numeric: tabular-nums; }
+.bag-list li { display: flex; justify-content: space-between; gap: 1rem; }
+.bag-list li + li { margin-top: .4rem; }
+.bag-name { overflow-wrap: anywhere; }
+.bag-count { flex: none; font-variant-numeric: tabular-nums; }
+.turn-trade { margin: .5rem 0 0; padding-left: .6rem; border-left: 3px solid var(--accent); font-size: .9rem; }
 .plain-list { margin: 0; padding-left: 1.1rem; }
 .ann-list { list-style: none; margin: 0; padding: 0; }
 .ann { padding: .5rem 0; border-bottom: 1px solid var(--border); }
@@ -258,6 +268,8 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 /* Travel gate */
 
 .travel-list { list-style: none; margin: 0 0 .5rem; padding: 0; display: flex; flex-direction: column; gap: .35rem; }
+.travel-group { font-size: .95rem; font-weight: 600; line-height: 1.6; margin: 0 0 .35rem; }
+.travel-far > summary { cursor: pointer; padding: .35rem 0; }
 .travel-dest { width: 100%; justify-content: space-between; text-align: left; }
 .travel-name { overflow-wrap: anywhere; }
 .travel-dest .tag { margin: 0 0 0 .5rem; flex: none; }
@@ -295,9 +307,10 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 @media (max-width: 899px) {
   .only-narrow { display: inline-flex; }
   .side-panel { display: none; }
+  .play.panel-open { position: relative; }
   .play.panel-open .side-panel {
-    display: block; position: fixed; z-index: 20; inset: auto 0 0 0;
-    width: 100%; max-height: 75dvh; border-left: 0; border-top: 1px solid var(--border);
+    display: block; position: absolute; z-index: 20; inset: auto 0 0 0;
+    width: 100%; max-height: min(100%, 75dvh); border-left: 0; border-top: 1px solid var(--border);
     border-radius: .75rem .75rem 0 0; box-shadow: 0 -8px 24px rgb(0 0 0 / .35);
   }
   .story-scroll { padding: .75rem; }

@@ -1,11 +1,11 @@
-// Submitting a turn with idempotent resends (client_turn_id, §2.5) and following a turn to its end over SSE,
-// reconnecting with Last-Event-ID and falling back to polling GET /turns/{id} (§2.7). No DOM, no globals:
-// every effect (HTTP, timers, ids) is passed in, so this is tested directly with node --test.
+// Following a turn to its end (sending one is sends.js): over SSE, reconnecting with Last-Event-ID, and falling back to
+// polling GET /turns/{id} (§2.7). No DOM, no globals: every effect (HTTP, timers, ids) is passed in, so this is tested
+// directly with node --test.
 
 import { ApiError } from './api.js';
 import { parseEventData, readSse } from './sse.js';
 
-export const TURN_EVENTS = new Set(['queued', 'started', 'commit_unknown', 'narration', 'committed', 'voided', 'corrected']);
+export const TURN_EVENTS = new Set(['queued', 'started', 'held', 'commit_unknown', 'narration', 'committed', 'voided', 'corrected']);
 export const TURN_TERMINAL = new Set(['committed', 'voided']);
 export const SUPPORT_EVENTS = new Set(['reply', 'done', 'failed']);
 export const SUPPORT_TERMINAL = new Set(['done', 'failed']);
@@ -18,15 +18,11 @@ export function isRetryable(err) {
   return err.status === 503 && (err.code === 'server_busy' || err.code === 'zone_busy');
 }
 
-/**
- * What seed-server says while a model call of the player's turn before (cancelled, or out of time) has not returned: until
- * then it takes no turn of theirs. Its code is the one of every busy server, and `message` is not promised to stay as it is
- * (§2.9). So it is these very words, or it is not known why. clients/shell/tests/server asks the real server for them.
- */
-const LAST_TURN = '你上一個回合的模型呼叫還沒結束，請稍後再送。';
-export const isLastTurn = (err) => err?.status === 503 && err.code === 'server_busy' && err.message === LAST_TURN;
-/** Why the same is sent again: the code of the refusal, `last_turn`, or `network`. */
-export const whyAgain = (err) => (err?.network ? 'network' : isLastTurn(err) ? 'last_turn' : err?.code ?? null);
+/** Why the server is busy, when it says so and it is known here (§2.9 `details.reason`), or null. */
+const REASONS = new Set(['last_turn', 'full', 'maintenance']);
+export const busyReason = (err) => (err?.status === 503 && err.code === 'server_busy' && REASONS.has(err.details?.reason) ? err.details.reason : null);
+/** Why the same is sent again: `network`, the reason a busy server gave, or the code of the refusal. */
+export const whyAgain = (err) => (err?.network ? 'network' : busyReason(err) ?? err?.code ?? null);
 
 /** How long a turn is written before that is said, and said once more. */
 export const SLOW_MS = Object.freeze([20000, 45000]);
@@ -53,131 +49,7 @@ export function backoffDelay(attempt, retryAfterSeconds = null, { base = 1000, c
 }
 
 /** A failure that does not say whether the server took the request, or (view_unchecked) what became of it. */
-export const leavesItOpen = (err) => err instanceof ApiError && (err.writeReceived === true || err.network || err.status === 500 || err.code === 'view_unchecked');
-/** Only a refusal after comparing the id proves that it has no turn. A stopped attempt or a refusal
- * before that comparison leaves the earlier outcome alone. A local interruption after dispatch proves nothing. */
-function afterFailure(err, previous, notSent) {
-  if (err?.writeReceived) return 'unknown';                   // the failure was from reading the result, not sending
-  if (notSent || err?.notAccepted === true) return previous;
-  if (err instanceof ApiError && !err.network) {
-    if (err.status === 401 || err.status === 403 || (err.status === 409 && err.code === 'view_changed')) return previous;
-    if ([409, 422, 429, 503].includes(err.status)) return 'refused';
-  }
-  return 'unknown';
-}
-
-/**
- * Keeps one pending (client_turn_id, action) pair. Sending the same action again — automatically after a lost
- * answer, or by the player pressing retry — reuses the id, so the server answers 200 with the turn it already has
- * instead of queueing a second one. A different action gets a new id. The pair is forgotten once a turn is
- * accepted, or on idempotency_conflict (the id is taken by different content). `pending.uncertain` is true while the
- * server may have taken it: only an answer to a send with the id settles that, so not what `beforeResend` throws. That
- * is waited for before every repeat. It can return a corrected commit instead of a second send.
- */
-export function createTurnSubmitter({ postTurn, newId, sleep, maxAttempts = 5, onRetry = null,
-  now = Date.now, sentAt = undefined, wasRefused = false, recent = null, renewId = newId,
-  pick = (res) => res?.data?.turn, inProgress = { code: 'turn_in_progress', key: 'turn_id' } }) {
-  let pending = null, first = sentAt, refused = false;
-  const tooOld = () => !Number.isFinite(first) || Math.abs(now() - first) >= 86400000;
-  return {
-    get pending() { return pending; },
-    get refused() { return refused; },
-    discard() { pending = null; },
-    async submit(action, { beforeResend = null, ...how } = {}) {
-      if (!pending || pending.action !== action) {
-        refused = wasRefused === true && Number.isFinite(sentAt);
-        first = sentAt === undefined ? now() : sentAt;          // null: an older page kept the id without its age
-        pending = { clientTurnId: newId(), action, uncertain: !Number.isFinite(first) };
-      }
-      if (refused && tooOld()) {
-        // Only a new press after an explicit refusal, never an automatic retry or an unanswered send.
-        first = now();
-        pending = { clientTurnId: renewId(first), action, uncertain: false };
-        refused = false;
-      }
-      const mine = pending;
-      const { clientTurnId } = mine;
-      let unasked = null;                                       // what the look before a repeat threw: nothing was sent with the id
-      // The same id becomes a new turn after a day (§2.5). A tab may sleep even during a session check.
-      const expired = new ApiError({ code: 'retry_expired' });
-      const checkAge = () => { if (tooOld()) throw expired; };
-      const corrected = new Error('already committed');
-      const look = beforeResend && (async () => {
-        try {
-          const turn = await beforeResend();
-          if (turn?.status === 'committed') { corrected.turn = turn; throw corrected; }
-        } catch (err) { unasked = err; throw err; }
-      });
-      for (let attempt = 1; ; attempt += 1) {
-        const previous = refused ? 'refused' : mine.uncertain ? 'unknown' : 'new';
-        try {
-          checkAge();
-          if (attempt > 1) { await look?.(); checkAge(); }
-          refused = false;
-          const res = await postTurn(clientTurnId, action, { ...how, beforeResend: look, checkAge });
-          const turn = pick(res);
-          if (!turn || typeof turn.id !== 'string') throw new ApiError({ status: res?.status ?? 0, network: true });
-          pending = null;
-          return { kind: 'accepted', turn, reused: res.status === 200, clientTurnId, headers: res.headers ?? null };
-        } catch (err) {
-          const outcome = afterFailure(err, previous, err === expired || err === unasked);
-          refused = outcome === 'refused';
-          mine.uncertain = outcome === 'unknown';
-          if (err?.writeReceived) throw err;
-          if (err === expired) {
-            const items = (await recent?.())?.data?.items;
-            const turn = Array.isArray(items) && items.find((t) => t?.client_turn_id === clientTurnId);
-            if (!turn?.id) throw expired;
-            pending = null;
-            return { kind: 'accepted', turn, reused: true, clientTurnId, headers: null };
-          }
-          if (err === corrected) {
-            pending = null;
-            return { kind: 'accepted', turn: corrected.turn, reused: true, clientTurnId, headers: null };
-          }
-          if (err instanceof ApiError && err.code === inProgress.code && typeof err.details?.[inProgress.key] === 'string') {
-            pending = null;
-            return { kind: 'in_progress', turnId: err.details[inProgress.key], clientTurnId };
-          }
-          if (err instanceof ApiError && err.code === 'idempotency_conflict') pending = null;
-          if (isRetryable(err) && attempt < maxAttempts) {
-            onRetry?.(attempt + 1, err);
-            await sleep(backoffDelay(attempt, err.retryAfter));
-            continue;
-          }
-          throw err;
-        }
-      }
-    },
-  };
-}
-
-/**
- * The player's sends. A send that was not accepted keeps its client_turn_id for as long as the page lives, also when
- * other words are sent after it: the same words again are that send, so the server never makes a second turn of them.
- */
-export function createTurnSends(options) {
-  const open = new Map();                                         // action → the submitter of a send not settled
-  return {
-    /** Whether these words are a send not settled; whether the server may have taken it. */
-    has: (action) => open.has(action),
-    uncertain: (action) => Boolean(open.get(action)?.pending?.uncertain),
-    /** The turn of this client_turn_id was found: the send is settled. Its action, or null when it is none of these. */
-    claim(clientTurnId) {
-      if (typeof clientTurnId !== 'string') return null;
-      for (const [action, s] of open) if (s.pending?.clientTurnId === clientTurnId) { open.delete(action); return action; }
-      return null;
-    },
-    /** `in_progress`: another turn is under way, so this one was not taken. It is no more settled than one refused. */
-    async submit(action, how) {
-      if (!open.has(action)) open.set(action, createTurnSubmitter(options));
-      const result = await open.get(action).submit(action, how);  // a failure leaves it open
-      if (result.kind !== 'in_progress') open.delete(action);
-      return result;
-    },
-  };
-}
-
+export const leavesItOpen = (err) => err instanceof ApiError && (err.writeReceived || err.network || err.status === 500 || err.code === 'view_unchecked');
 /** A read that has to be answered: a temporary failure (or a limit) waits and asks again. Anything else is thrown. */
 export async function readPatiently(ask, sleep, { cap = 30000 } = {}) {
   for (let attempt = 1; ; attempt += 1) {
@@ -191,20 +63,13 @@ export async function readPatiently(ask, sleep, { cap = 30000 } = {}) {
 }
 
 /**
- * The same idempotent sender for support messages (client_message_id, §2.11). One message waits for its reply at a
- * time: `409 message_in_progress` (details.message_id) comes back as `{ kind: 'in_progress', turnId: <message id> }`.
- */
-export function createSupportSender({ postSupport, newId, sleep, maxAttempts = 5, onRetry = null }) {
-  return createTurnSubmitter({ postTurn: postSupport, newId, sleep, maxAttempts, onRetry,
-    pick: (res) => res?.data?.message, inProgress: { code: 'message_in_progress', key: 'message_id' } });
-}
-
-/**
  * Build the stream() that followStream() wants from open({ lastEventId, signal }) → Response. A connection
  * that goes quiet for `idleMs` (the server pings every 15 s) is cut and reported as a drop, so a silently dead
- * connection is reconnected instead of waiting forever.
+ * connection is made again, and said to be, instead of "still writing".
  */
-export function sseStream(open, { idleMs = 45000, read = readSse } = {}) {
+export const IDLE_MS = 20000;
+const OPEN_MS = 10000;                  // until the server has answered at all
+export function sseStream(open, { idleMs = IDLE_MS, openMs = Math.min(OPEN_MS, idleMs), read = readSse } = {}) {
   return async ({ lastEventId, signal, onEvent, onOpen = () => {} }) => {
     const inner = new AbortController();
     const relay = () => inner.abort(signal.reason);
@@ -214,18 +79,18 @@ export function sseStream(open, { idleMs = 45000, read = readSse } = {}) {
     }
     let timer = null;
     let idled = false;
-    const arm = () => {
+    const arm = (ms = idleMs) => {
       clearTimeout(timer);
-      timer = setTimeout(() => { idled = true; inner.abort(new DOMException('Idle', 'AbortError')); }, idleMs);
+      timer = setTimeout(() => { idled = true; inner.abort(new DOMException('Idle', 'AbortError')); }, ms);
     };
     try {
-      arm();
+      arm(openMs);
       const response = await open({ lastEventId, signal: inner.signal });
       arm();
       onOpen();
-      await read(response, { signal: inner.signal, onComment: arm, onEvent: (ev) => { arm(); onEvent(ev); } });
+      await read(response, { signal: inner.signal, onComment: () => arm(), onEvent: (ev) => { arm(); onEvent(ev); } });
     } catch (err) {
-      if (idled && !signal?.aborted) throw new ApiError({ network: true });
+      if (idled && !signal?.aborted) throw new ApiError({ silent: true });
       throw err;
     } finally {
       clearTimeout(timer);
@@ -266,8 +131,10 @@ export async function followStream({ stream, poll, onEvent, onConnection = () =>
 
   const handle = (ev) => {
     if (end || signal?.aborted) return;
-    if (ev.id !== null && lastId !== null && ev.id <= lastId) return;
-    if (ev.id !== null) lastId = ev.id;
+    if (ev.type !== 'held') {                       // (how it is now, sent without an id: the parser gives it the one before)
+      if (ev.id !== null && lastId !== null && ev.id <= lastId) return;
+      if (ev.id !== null) lastId = ev.id;
+    }
     if (!known.has(ev.type)) return;
     onEvent(ev);
     if (terminal.has(ev.type)) end = ev;
@@ -311,6 +178,7 @@ export async function followStream({ stream, poll, onEvent, onConnection = () =>
       if (isAbort(err)) throw err;
       if (fatal(err)) throw err;
       if (useless(err)) break;
+      ended = err.silent === true;
       reach('reconnecting');                        // from now on, not only when the next try begins
     }
     if (end) break;

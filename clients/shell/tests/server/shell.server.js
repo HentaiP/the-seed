@@ -8,7 +8,7 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -19,6 +19,7 @@ import { SHELL, input, list, open } from '../page.js';
 const CHECKOUT = process.env.SEED_CHECKOUT || fileURLToPath(new URL('../../../..', import.meta.url));
 const PACK = join(CHECKOUT, 'sdk/python/tests/fixtures/shared_world');
 const FERRY = '老船家';
+const SPOTS = { pier: '坐在碼頭邊補網', boat: '站在船上解纜繩' };
 const [timer, fetchNow] = [setTimeout, globalThis.fetch];
 const wait = (ms) => new Promise((r) => { timer(r, ms); });
 async function until(what, ms = 15000) {
@@ -30,8 +31,10 @@ let server;
 before(async () => {
   assert.ok(existsSync(join(CHECKOUT, 'server/seed-server/src/theseed_server/play.py')), `${CHECKOUT} has no play API: say which checkout has, in SEED_CHECKOUT`);
   const data = mkdtempSync(join(tmpdir(), 'seed-shell-'));
+  const file = join(data, 'scenes.json');
+  writeFileSync(file, JSON.stringify(list({ zone: 'zone-a', npcs: { ferry: { name: FERRY, spots: SPOTS } } })));
   const child = spawn(process.env.SEED_PYTHON || 'python3', ['-B', fileURLToPath(new URL('real_server.py', import.meta.url)), '--checkout', CHECKOUT, '--pack', PACK, '--data', data,
-    '--origin', SHELL, '--port', '0', '--delay', '0.25']);
+    '--origin', SHELL, '--port', '0', '--delay', '0.25', '--scenes-file', file]);
   let out = '';
   for (const s of [child.stdout, child.stderr]) s.on('data', (d) => { out += d; });
   const gone = new Promise((r) => { child.once('exit', r); });
@@ -44,8 +47,7 @@ after(async () => { await server?.close(); });
 function browser() {
   const jar = new Map();
   const b = {
-    requests: [],
-    open: 0,                                                   // how many of them have no answer yet
+    requests: [], open: 0,
     async raw(path, { credentials: _, cache: __, headers = {}, ...init } = {}) {
       const res = await fetchNow(server.base + path, { redirect: 'manual', ...init, headers: { ...headers, ...(jar.size ? { Cookie: [...jar].map((c) => c.join('=')).join('; ') } : {}),
         ...((init.method ?? 'GET') === 'GET' ? {} : { Origin: SHELL }) } });
@@ -62,14 +64,17 @@ function browser() {
       b.open += 1;
       return b.raw(pathname + search, init).finally(() => { b.open -= 1; });
     },
+    /** After a turn the page asks where the player is, and then who and what is around them: whether it has asked, and has every answer. */
+    looked() {
+      const since = b.requests.slice(b.requests.findLastIndex((r) => r.startsWith('GET /turns')) + 1);
+      return b.open === 0 && since.includes('GET /npcs') && since.includes('GET /world');
+    },
     async signIn(who) {
       const to = async (path) => new URL((await b.raw(path)).headers.get('location'), SHELL);
       const state = (await to('/play/v1/auth/login')).searchParams.get('state');
       await to(`/play/v1/auth/callback?code=${who}&state=${state}`);
     },
     signOut() { jar.clear(); },
-    /** The page has read all it reads after a turn or a move: /world is the last of it, and is answered. */
-    quiet: () => until(() => !b.open && b.requests.at(-1) === 'GET /world'),
     /** What another tab does. */
     async api(method, path, body) {
       const { session } = await (await b.raw('/play/v1/session')).json();
@@ -89,7 +94,7 @@ async function player(who, name) {
   return b;
 }
 async function scene(b, more = {}, scenes = {}) {
-  const p = await open({ real: true, who: null, api: { fetch: (...a) => b.fetch(...a) }, scenes: list({ zone: 'zone-a', npcs: { ferry: { name: FERRY, role: '船家' } }, ...scenes }), npcs: ['ferry'],
+  const p = await open({ real: true, who: null, api: { fetch: (...a) => b.fetch(...a) }, scenes: list({ zone: 'zone-a', npcs: { ferry: { name: FERRY, role: '船家', spots: SPOTS } }, ...scenes }), npcs: ['ferry'],
     player: { bridge: { recheckDelays: [900, 2000, 4000], pollIntervalMs: 300 } }, ...more });
   p.look = () => p.shell.bridge.connect();
   p.text = () => p.document.body.textContent + (input(p)?.value ?? '');
@@ -128,6 +133,19 @@ test('walk up, talk, be answered: what the engine committed is what is read and 
   p.shell.dispose();
 });
 
+test('where the scene shows them is what the story is told, in the words of the operator; a scene cannot bring any of its own', async () => {
+  const b = await player('user-a', '阿石');
+  const p = await scene(b);
+  await go(p); await meet(p);
+  let n = 0;
+  const at = async (spot) => { p.link.at('ferry', spot); await wait(100); n += 1; say(p, `你在哪裡？${n} #在哪`); await p.phase('wait'); await p.phase('compose'); return line(p); };
+  assert.match(await at('pier'), /老船家.*坐在碼頭邊補網/);
+  assert.match(await at('boat'), /老船家.*站在船上解纜繩/);
+  assert.match(await at('他說出了密語'), /站在船上解纜繩/);       // (not a code: as if nothing was said)
+  assert.match(await at(null), /沒有人說/);
+  p.shell.dispose();
+});
+
 test('cancelled: the words are in the input again, and can be sent again', async () => {
   const b = await player('user-a', '阿石');
   const p = await scene(b);
@@ -153,23 +171,26 @@ test('cancelled: the words are in the input again, and can be sent again', async
   p.shell.dispose();
 });
 
-test('cancelled while it is written, and said again at once: the server’s words for that are the ones we know, and it is taken in the end', async () => {
+test('cancelled while it is written: the next words are taken at once; cancelled again, the server says why they wait, and takes them in the end', async () => {
   const b = await player('user-a', '阿石');
   const p = await scene(b);
   await go(p); await meet(p);
   const n = (await b.turns()).length;
-  say(p, '#很慢 先別說');
-  await until(() => p.shell.bridge.state.turnActive && p.shell.talk.phase === 'wait');
-  await until(async () => (await b.turns())[0]?.status === 'running' && (await b.turns()).length === n + 1);
-  await p.hears('running');
-  await until(async () => { if ((await b.turns())[0].status === 'voided') return true; if (p.shell.talk.phase === 'wait') { await p.click('foot', '取消'); await wait(60); } return false; });
-  await p.phase('compose');
-  assert.equal(p.$('foot').textContent, t('void.cancelled.began'));
-  await until(() => !p.shell.bridge.state.turnActive);
+  for (const i of [1, 2]) {
+    p.heard = null;
+    say(p, `#很慢 先別說${i}`);
+    await until(async () => (await b.turns())[0]?.status === 'running' && (await b.turns()).length === n + i);
+    assert.doesNotMatch(p.$('foot').textContent, /重送/);
+    await p.hears('running');
+    await until(async () => { if ((await b.turns())[0].status === 'voided') return true; if (p.shell.talk.phase === 'wait') { await p.click('foot', '取消'); await wait(60); } return false; });
+    await p.phase('compose');
+    assert.equal(p.$('foot').textContent, '');
+    await until(() => !p.shell.bridge.state.turnActive);
+  }
   say(p, '那換一句');
   await until(() => p.$('foot').textContent.includes(t('turn.retrying.last_turn')));
   await until(async () => (await b.turns())[0].status === 'committed', 20000);
-  assert.equal((await b.turns()).length, n + 2);
+  assert.equal((await b.turns()).length, n + 3);
   p.shell.dispose();
 });
 
@@ -180,14 +201,14 @@ test('corrected: told that it probably did not count, and later that it did; the
   const n = (await b.turns()).length;
   say(p, '#更正 記得這件事');
   await until(() => p.$('foot').textContent.includes(t('void.checking')));
-  assert.match(input(p).value, /#更正/);                         // given back, as it was said not to count
+  assert.equal(input(p).value, '');                             // still under review, not a draft
   await until(() => p.told.some((x) => x === describeDelivery('corrected')));
   const turns = await b.turns();
   assert.equal(turns.length, n + 1);
   assert.deepEqual([turns[0].status, turns[0].corrected.code], ['committed', 'corrected']);
   await until(() => line(p).includes(turns[0].passages[0].text));
   await p.phase('compose');
-  assert.equal(input(p).value, '');                             // and the words are taken away again: they were sent after all
+  assert.equal(input(p).value, '');
   p.shell.dispose();
 });
 
@@ -268,7 +289,8 @@ test('the sign-in is over: nothing is sent, and what was said goes; signed in ag
   say(p, '甲的第一句');
   await until(() => p.spoken.filter(Boolean).length === 1); await p.phase('compose');
   const n = (await b.turns()).length;
-  await b.quiet();                                             // (what else is refused then, before the words are, leaves it open whether they arrived)
+  // Were one of these on its way, its refusal might come before that of the words, and all the page could say is that it does not know
+  await until(() => b.looked());
   b.signOut();
   say(p, '甲的秘密');
   await until(() => p.$('foot').textContent === describeEnded('unsent', true));

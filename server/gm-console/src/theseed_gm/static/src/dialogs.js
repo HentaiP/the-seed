@@ -3,7 +3,7 @@
 
 import { ApiError, get, post } from './api.js';
 import { $, h, show } from './dom.js';
-import { controls, isOver, mayHaveArrived, newId, nextLook } from './format.js';
+import { controls, fitsText, isOver, mayHaveArrived, newId, nextLook } from './format.js';
 import { ACTION, errorText } from './strings.js';
 
 let openId = 0;
@@ -88,6 +88,7 @@ export const cancelAction = (id) => post(`/api/actions/${id}/cancel`, {});
 export function ask({ title, path, button, danger = false, content = [], fields = () => ({}), ready = () => true, after }) {
   const op = newId();
   let sent = null;                                   // (as `controls` takes it)
+  let finished = false;
   let body = null;                                   // what was sent, whatever the fields say later
   const result = h('div', { class: 'result', role: 'status', 'aria-live': 'polite' });
   const inputs = h('fieldset', { class: 'bare' }, ...content);
@@ -95,7 +96,11 @@ export function ask({ title, path, button, danger = false, content = [], fields 
   const close = closeButton();
   const withdraw = h('button', { type: 'button', class: 'btn', onclick: async () => {
     withdraw.disabled = true;
-    try { set(await cancelAction(op)); } catch (failure) {
+    try {
+      const cancelled = await cancelAction(op);
+      if (!finished) await follow(cancelled);
+    } catch (failure) {
+      if (finished) return;
       if (!(failure instanceof ApiError)) throw failure;
       say('warn', [errorText(failure.code)]);        // (the state itself is asked for again in a moment)
     }
@@ -141,7 +146,7 @@ export function ask({ title, path, button, danger = false, content = [], fields 
           state.target && `玩家 id：${state.target}`].filter(Boolean));
       }
       told = alive() ? null : now;
-      if (isOver(state)) { after?.(state); return; }
+      if (isOver(state)) { finished = true; after?.(state); return; }
       for (let next = null, failures = 0; next === null;) {
         const wait = nextLook(alive(), state.state, looks, failures);
         if (wait === null) {                         // nobody follows it now: pressed again, the same is asked for, and followed
@@ -150,13 +155,16 @@ export function ask({ title, path, button, danger = false, content = [], fields 
           return;
         }
         await new Promise((resolve) => { setTimeout(resolve, wait); });
+        if (finished) return;
         looks += alive() ? 0 : 1;
         try { next = await get(`/api/actions/${op}`); } catch (failure) {
           if (!(failure instanceof ApiError)) throw failure;
+          if (finished) return;
           failures += 1;
           say('warn', [`${name}的結果未知：${errorText(failure.code)}正在重試。`]);
           told = null;
         }
+        if (finished) return;
         state = next ?? state;
       }
     }
@@ -202,16 +210,20 @@ export function ask({ title, path, button, danger = false, content = [], fields 
 
 /** A question that needs a reason and shows what it was asked for. Nothing here changes the world. */
 export function askReason({ title, note: about, button, send }) {
-  const input = h('input', { type: 'text', maxlength: '200', autocomplete: 'off', id: 'reason', required: true });
+  const input = h('input', { type: 'text', autocomplete: 'off', id: 'reason', required: true });
   const result = h('div', { role: 'status', 'aria-live': 'polite' });
   const go = h('button', { type: 'submit', class: 'btn btn-primary' }, button);
   const close = closeButton();
   const form = h('form', { method: 'dialog', novalidate: true }, h('p', {}, about),
-    h('label', { for: 'reason' }, '理由（會寫進稽核紀錄；不要寫角色名）'), input, result, h('div', { class: 'row-end' }, close, go));
+    h('label', { for: 'reason' }, '理由（2～200 字，會寫進稽核紀錄；不要寫角色名）'), input, result, h('div', { class: 'row-end' }, close, go));
   const alive = frame(title, form);
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
     if (go.disabled) return;
+    if (!fitsText(input.value, 2, 200)) {
+      show(result, h('p', { class: 'alert bad' }, errorText('reason_needed')));
+      return;
+    }
     go.disabled = true;
     input.disabled = true;
     close.textContent = '關閉';                      // (it is recorded by now, whether the answer is looked at or not)

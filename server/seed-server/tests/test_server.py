@@ -61,10 +61,11 @@ def call(rid, tool, **arguments) -> dict:
 HEADER_CAP = 64 * 1024      # what a header block may hold in all: every line after the request line, its empty line too
 
 
-def header_block(size: int, *, end: bytes = b"\r\n", width: int = 1024, first: bytes = b"Host: x") -> bytes:
+def header_block(size: int, *, width: int = 1024, first: bytes = b"Host: x") -> bytes:
     """A header block of exactly `size` bytes, its empty line included: `first` (one or more header lines), then
     padding headers of `width` bytes each, the last one sized to fit."""
-    head, tail = first.replace(b"\r\n", end) + end, end
+    end = b"\r\n"
+    head, tail = first + end, end
     left, lines = size - len(head) - len(tail), []
     while left:
         take = width if left >= width + 32 else left
@@ -477,6 +478,12 @@ class BodyTests(Running):
             self.assertEqual(self.request("POST", "/mcp", b"{}", {"Accept": accept})[0], 406, accept)
         self.assertNotEqual(self.request("POST", "/mcp", b"{}", {"Accept": "*/*;q=0, application/json;q=1"})[0], 406)
 
+    def test_mcp_json_has_no_charset_parameter(self):
+        accept = "application/json; charset=utf-8;q=0, application/json"
+        status, headers, _ = self.request("POST", "/mcp", initialize(), {"Accept": accept})
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["content-type"], "application/json")
+
     def test_split_accept_matches_one_line(self):
         for first, last in (("*/*;q=0", "application/json"), ("*/*", "application/json;q=0")):
             with self.subTest(first=first):
@@ -522,6 +529,14 @@ class RawRequests(Running):
 class FramingTests(RawRequests):
     """Where a request ends is never in doubt: one Content-Length, ASCII digits only, no transfer coding, no body on a
     route that takes none; and a connection whose next bytes cannot be trusted is closed after the answer."""
+
+    def test_head_on_mcp_returns_only_the_headers_of_the_405(self):
+        reply = self.exchange(b"HEAD /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer "
+                              + self.app.token.encode() + b"\r\nConnection: close\r\n\r\n")
+        headers, body = reply.split(b"\r\n\r\n", 1)
+        self.assertIn(b" 405 ", headers.splitlines()[0])
+        self.assertIn(b"Allow: POST, DELETE", headers)
+        self.assertEqual(body, b"")
 
     def test_a_length_that_is_not_one_ascii_decimal_number_is_refused(self):
         for lengths in ([b"2", b"2"], [b"2", b"3"], [b"+2"], [b" 2x"], [b"2_0"], [b"\xd9\xa2"], [b"0x2"], [b"-0"],
@@ -622,8 +637,6 @@ class HeaderBlockTests(RawRequests):
                 "POST /mcp with the token, expecting 100-continue":
                     b"POST /mcp HTTP/1.1\r\n" + header_block(HEADER_CAP + 1, first=post + b"\r\nAuthorization: Bearer "
                                                               + token + b"\r\nExpect: 100-continue"),
-                "a line feed alone ends each line":
-                    b"GET /health HTTP/1.1\n" + header_block(HEADER_CAP + 1, end=b"\n", first=b"Host: x\r\nConnection: close"),
                 "lines of 40 KiB":
                     b"GET /health HTTP/1.1\r\n" + header_block(HEADER_CAP + 1, width=40 * 1024,
                                                              first=b"Host: x\r\nConnection: close")}.items():
@@ -785,6 +798,11 @@ class HeaderLineTests(Running):
     #: label -> (the request, the reason its 400 gives): each row is refused by the physical line that breaks a rule,
     #: as that line is read, and its answer names that rule.
     REFUSED = {
+        "line feeds alone": (b"GET /health HTTP/1.1\nHost: x\nX-A: 1\n\n", "request line"),
+        "line feed after request": (b"GET /health HTTP/1.1\nHost: x\r\n\r\n", "request line"),
+        "bare CR in request": (b"GET\r/health HTTP/1.1\r\nHost: x\r\n\r\n", "request line"),
+        "line feed after header": (b"GET /health HTTP/1.1\r\nHost: x\n\r\n", "CRLF"),
+        "line feed as empty line": (b"GET /health HTTP/1.1\r\nHost: x\r\n\n", "CRLF"),
         "a carriage return inside a header line":
             (b"GET /health HTTP/1.1\r\nHost: x\r\nX-A: 1\rX-B: 2\r\nOrigin: http://evil.example\r\n\r\n", CR),
         "a second carriage return at the end of a line":
@@ -808,7 +826,6 @@ class HeaderLineTests(Running):
 
     WELL_FORMED = {
         "a plain block": b"GET /health HTTP/1.1\r\nHost: x\r\nX-A: 1\r\nConnection: close\r\n\r\n",
-        "line feeds alone": b"GET /health HTTP/1.1\nHost: x\nX-A: 1\n\n",
         "a value with a tab, an empty value and an 8-bit one":
             b"GET /health HTTP/1.1\r\nHost: x\r\nX-A: a\tb\r\nX-Empty:\r\nX-Raw: \x80\xff\r\n\r\n",
         "every token character in a name":
@@ -832,14 +849,12 @@ class HeaderLineTests(Running):
         Expect: 100-continue is answered, and nothing past the cap is read (98 lines of 1 KiB after Host, each line and
         their number within what the parser takes, no longer make 98 KiB); a block of exactly 64 KiB still parses."""
         self.start()
-        get, lf, post = b"GET /health HTTP/1.1\r\n", b"GET /health HTTP/1.1\n", b"POST /mcp HTTP/1.1\r\n"
+        get, post = b"GET /health HTTP/1.1\r\n", b"POST /mcp HTTP/1.1\r\n"
         expect = b"Host: x\r\nContent-Length: 2\r\nExpect: 100-continue"
         cases = {
             "exactly the cap": (get + header_block(HEADER_CAP), True),
-            "exactly the cap, line feeds alone": (lf + header_block(HEADER_CAP, end=b"\n"), True),
             "exactly the cap, in lines of 40 KiB": (get + header_block(HEADER_CAP, width=40 * 1024), True),
             "one byte past the cap (its empty line)": (get + header_block(HEADER_CAP + 1), False),
-            "one byte past the cap, line feeds alone": (lf + header_block(HEADER_CAP + 1, end=b"\n"), False),
             "a header line across the cap": (get + header_block(HEADER_CAP + 1000), False),
             "98 lines of 1 KiB": (get + header_block(98 * 1024 + 11), False),
             "two lines of 40 KiB": (get + header_block(80 * 1024 + 11, width=40 * 1024), False),
@@ -1460,6 +1475,17 @@ class FailureTests(Running):
 
 
 class LogTests(Running):
+    def test_ipv6_urls_enclose_the_address_in_brackets(self):
+        if not socket.has_ipv6:
+            self.skipTest("no IPv6 support")
+        try:
+            with socket.socket(socket.AF_INET6) as probe:
+                probe.bind(("::1", 0))
+        except OSError:
+            self.skipTest("no IPv6 loopback")
+        self.start(host="::1")
+        self.assertIn(f"serving MCP at http://[::1]:{self.port}/mcp ", self.log.getvalue())
+
     def test_the_log_names_the_route_and_the_status_and_never_the_request_target(self):
         self.start()
         self.request("GET", "/health?token=s3cret-in-a-query", auth=None)

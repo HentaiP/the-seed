@@ -18,6 +18,7 @@ Words in an action steer the outcome so each path can be seen in the client:
   未知 / unknown   → commit_unknown while the world is "opened again" (new turns, travel and characters get
                      503 server_busy meanwhile), then committed; with 失敗 / fail as well, voided (internal)
   很慢 / slow      → written for 50 seconds instead of 2
+  沒確認 / unconfirmed → committed, and told that a step of it does not count yet (`play.check_flags`)
   更正 / correct   → the same commit_unknown, then voided (internal) while the world actually holds the turn;
                       a few seconds later the world is "opened again" and the turn is corrected to committed
 A support message with 失敗 / fail in it gets no reply (failed), as when the support model does not answer.
@@ -28,7 +29,7 @@ the route is a 404. `POST /__dev/world {"consent_version": n}` (with --dev-contr
 the client asks again.
 
 Shapes follow seed-server's /play (feat/play-api): the turn stream's event ids are fixed by what each event is
-(queued 1000 − position, started 1001, commit_unknown 1002, voided 1003, narration from 1003, committed after the
+(queued 1000 − position, where seed-server counts from 1; started 1001, commit_unknown 1002, voided 1003, narration from 1003, committed after the
 last segment; a turn voided and then corrected sends corrected 1004 and its narration from 1005) and a first
 connection gets the state now; `GET /turns` gives `next` (the `before` of the next page, or null); one support
 message waits for its reply at a time (409 message_in_progress).
@@ -39,7 +40,7 @@ And what RFC-0004 §2.15 to §2.17 say for scene clients: a turn says its `clien
 (X-Seed-View) is 409 view_changed, and every answer after that comparison says X-Seed-View-Checked: 1; a sign-in may end on a page given with --return-path (`auth/login?return_to=`).
 
 With --linger SECONDS the model call of a turn that was cancelled goes on for that long, as a real one does until the
-model answers: a new turn of the player is 503 server_busy meanwhile, in seed-server's words.
+model answers: with two of them a new turn of the player is 503 server_busy (`last_turn`) until one is over.
 
 Development controls, only with --dev-controls on the command line (no session, no CSRF; for a developer's local
 run of this fake, which binds to a loopback address by default):
@@ -115,6 +116,7 @@ QUEUE_IDS, STARTED_ID, UNKNOWN_ID, END_ID = 1000, 1001, 1002, 1003   # seed-serv
 CORRECTED_ID = 1004                                # `corrected`: past the voided a stream may have sent
 WORLD_REOPENING = "世界正在重新開啟，請稍後再試。"
 COMMIT_UNKNOWN = {"code": "commit_unknown", "message": "提交狀態未知：伺服器正在重新讀取世界存檔，確認後會更新這個回合。"}
+UNCONFIRMED = {"code": "step_unconfirmed", "message": "這一步還沒算數，請再做一次。"}
 CORRECTED = {"code": "corrected", "message": "這個回合先前顯示為作廢，伺服器確認世界已經寫入，現在改為已提交。"}
 UNKNOWN_WORDS = ("未知", "unknown")
 CORRECT_WORDS = ("更正", "correct")
@@ -213,6 +215,11 @@ class Stream:
         self.drop_once = False
 
 
+def waits(position: int) -> dict:
+    """What a queued turn is told (RFC-0004 §2.5): how many are before it, and about how many seconds that is."""
+    return {"position": position, **({"starts_in": 20 * position} if position else {})}
+
+
 class Turn(Stream):
     def __init__(self, tid, seq, player, client_turn_id, action):
         super().__init__()
@@ -238,13 +245,14 @@ class Turn(Stream):
 
     def result(self) -> dict:
         """What the `committed` event says."""
-        return {"narration": self.narration, "passages": self.passages(), "state": self.state, "suggestions": self.suggestions}
+        return {"narration": self.narration, "passages": self.passages(), "state": self.state, "suggestions": self.suggestions,
+                **({"unconfirmed": dict(UNCONFIRMED)} if any(w in self.action for w in ("沒確認", "unconfirmed")) else {})}
 
     def public(self, full=True):
         out = {"id": self.id, "client_turn_id": self.client_turn_id, "seq": self.seq, "status": self.status,
                "created_at": self.created_at}
         if self.status == "queued":
-            out["position"] = self.position if self.position is not None else 0
+            out.update(waits(self.position or 0))
         if self.status == "running" and self.commit_unknown:
             out["commit_unknown"] = dict(COMMIT_UNKNOWN)
         if full:
@@ -278,7 +286,7 @@ class World:
         self.speed, self.phantoms, self.support, self.rate_limits = speed, phantoms, support, rate_limits
         self.ping_seconds = ping_seconds
         self.linger = linger                          # how long the model call of a cancelled turn goes on
-        self.lingers: dict[str, float] = {}           # player_id → until when
+        self.lingers: dict[str, list[float]] = {}     # player_id → until when, each of them
         self.paused = False                           # POST /__dev/world: as `seed-server play admin pause`
         self.reopening = False                        # the world is being opened again (after commit_unknown)
         self.consent = consent                        # asks for consent to data collection (play.consent on)
@@ -331,7 +339,7 @@ class World:
                     ahead = self.position_of(turn)
                     if ahead != turn.position:
                         turn.position = ahead
-                        self.emit(turn, "queued", {"position": ahead}, QUEUE_IDS - ahead)
+                        self.emit(turn, "queued", waits(ahead), QUEUE_IDS - ahead)
                     if ahead == 0:
                         turn.status = "running"
                         self.emit(turn, "started", {}, STARTED_ID)
@@ -345,7 +353,7 @@ class World:
             self.think(turn, 50.0 if slow else 2.0)
             with self.cond:
                 if turn.cancel_requested and self.linger:
-                    self.lingers[turn.player] = time.monotonic() + self.linger * self.speed
+                    self.lingers.setdefault(turn.player, []).append(time.monotonic() + self.linger * self.speed)
             if any(w in lowered for w in CORRECT_WORDS) and not turn.cancel_requested:
                 with self.cond:                        # the save could not be judged: open the world again
                     turn.commit_unknown = True
@@ -491,8 +499,9 @@ class World:
     def here(self, player: dict) -> dict:
         """The hour and the weather of the player's zone: one clock, but each zone is some hours on; one zone has no weather."""
         n = ZONE_ORDER.index(player["zone"])
-        return {"zone": player["zone"], "period": PERIODS[(PERIODS.index(self.clock["period"]) + n) % len(PERIODS)],
-                "weather": None if n == 1 else self.weather}
+        now = (PERIODS.index(self.clock["period"]) + n) % len(PERIODS)
+        return {"zone": player["zone"], "period": PERIODS[now], "weather": None if n == 1 else self.weather,
+                "ahead": [{"period": PERIODS[(now + i) % len(PERIODS)], "minutes": 25 * i} for i in range(1, len(PERIODS))]}
 
     @staticmethod
     def view_of(player: dict, digest: str) -> str:
@@ -883,7 +892,7 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def session(self, player, sess):
-        self.json(200, {"session": {"view": self.view, "accepts": ["turn_zone", "consent_version"], "player_id": player["id"], "display_name": player["display_name"],
+        self.json(200, {"session": {"view": self.view, "accepts": ["turn_zone", "consent_version", "travel_from"], "player_id": player["id"], "display_name": player["display_name"],
                                     "csrf": sess["csrf"], "has_character": player["character"] is not None,
                                     "limits": None,
                                     "support": {"available": self.world.support, "display_name": SUPPORT_NAME}}})
@@ -923,7 +932,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.fail(503, "world_paused", "世界暫停中（維護），請稍後再試。")
                 return
             if w.reopening:
-                self.fail(503, "server_busy", WORLD_REOPENING, retry_after=5)
+                self.fail(503, "server_busy", WORLD_REOPENING, {"reason": "maintenance"}, retry_after=5)
                 return
             player["character"] = {"name": valid, "appearance": appearance, "created_at": now()}
             player["made"] = secrets.token_hex(8)
@@ -1020,10 +1029,10 @@ class Handler(BaseHTTPRequestHandler):
                 self.fail(503, "world_paused", "世界暫停中（維護），請稍後再試。")
                 return
             if w.reopening:
-                self.fail(503, "server_busy", WORLD_REOPENING, retry_after=5)
+                self.fail(503, "server_busy", WORLD_REOPENING, {"reason": "maintenance"}, retry_after=5)
                 return
-            if time.monotonic() < w.lingers.get(player["id"], 0.0):
-                self.fail(503, "server_busy", LAST_TURN, retry_after=5)
+            if sum(time.monotonic() < until for until in w.lingers.get(player["id"], [])) > 1:
+                self.fail(503, "server_busy", LAST_TURN, {"reason": "last_turn"}, retry_after=5)
                 return
             if w.rate_limits:
                 headers = self.rate_headers(player)
@@ -1041,18 +1050,18 @@ class Handler(BaseHTTPRequestHandler):
             w.turns[turn.id] = turn
             player["turn_ids"][cid] = turn.id
             player["active_turn"] = turn.id
-            w.emit(turn, "queued", {"position": turn.position}, QUEUE_IDS - turn.position)
+            w.emit(turn, "queued", waits(turn.position), QUEUE_IDS - turn.position)
             out = turn.public(full=False)
         threading.Thread(target=w.run_turn, args=(turn,), daemon=True).start()
         self.json(202, {"turn": out}, {"Location": f"/play/v1/turns/{turn.id}", **self.rate_headers(player)})
 
     def travel(self, player):
-        """POST /play/v1/travel {"zone_id"}: move by the gate. Not a turn: decided here at once, never queued."""
+        """POST /play/v1/travel {"zone_id", "from_zone"?}: move by the gate. Not a turn: decided here at once, never queued."""
         body = self.read_body()
         if body is None:
             return
         zone_id = body.get("zone_id")
-        if not isinstance(zone_id, str) or not zone_id:
+        if not isinstance(zone_id, str) or not zone_id or not isinstance(body.get("from_zone", ""), str):
             self.fail(400, "bad_request", "欄位缺漏或型別不對。")
             return
         w = self.world
@@ -1063,11 +1072,14 @@ class Handler(BaseHTTPRequestHandler):
             if w.paused:
                 self.fail(503, "world_paused", "世界暫停中（維護），請稍後再試。")
                 return
+            if body.get("from_zone", player["zone"]) != player["zone"]:
+                self.fail(409, "zone_changed", "你已經在另一個區域，這次沒有換區。")
+                return
             if player["active_turn"]:
                 self.fail(409, "turn_in_progress", "回合進行中不能移動。", {"turn_id": player["active_turn"]})
                 return
             if w.reopening:
-                self.fail(503, "server_busy", WORLD_REOPENING, retry_after=5)
+                self.fail(503, "server_busy", WORLD_REOPENING, {"reason": "maintenance"}, retry_after=5)
                 return
             dest = next((d for d in w.destinations(player) if d["zone_id"] == zone_id), None)
             if not dest:

@@ -550,6 +550,8 @@ class PackChangeTests(PlayCase):
         a = self.player("1001", "阿石")
         for action in ("#lit 我點亮燈籠", "#bell 我敲鐘"):
             self.assertEqual(self.play_turn(a, action)["status"], "committed")
+        me = a.call("GET", "/play/v1/me")[3]["me"]
+        self.assertIn({"id": "lantern_lit", "zone": "zone-a"}, me["flags"])
         self.stopper()
         quest = self.pack / "zones" / "zone-a" / "quests" / "quest-lighthouse.md"
         text = quest.read_text("utf-8")
@@ -564,7 +566,7 @@ class PackChangeTests(PlayCase):
         self.assertIn("world flag zone-a/harbor_bell_rung is no longer declared: it is dropped", log)
         self.assertIn("1 player(s) held personal flags that are no longer declared in zone-a: they are dropped", log)
         self.assertNotIn("lantern_lit", log)
-        me = a.call("GET", "/play/v1/me")[1]
+        me = a.call("GET", "/play/v1/me")[3]["me"]
         self.assertNotIn("lantern_lit", json.dumps(me))
         self.assertEqual(self.play_turn(a, "#look 再看看")["status"], "committed")
         self.accept = False
@@ -638,7 +640,7 @@ class StreamReviewTests(PlayCase):
         self.assertTrue(started.wait(10))
         turn_id = self.act(b, "#look 看看")[3]["turn"]["id"]
         _, _, first = self.events(b, f"/play/v1/turns/{turn_id}/events", stop_after=1)
-        self.assertEqual(first, [{"id": 999, "event": "queued", "data": {"position": 1}}])
+        self.assertEqual(first, [{"id": 1, "event": "queued", "data": {"position": 1}}])
         self.restart()
         _, _, rest = self.events(b, f"/play/v1/turns/{turn_id}/events", last=first[-1]["id"])
         self.assertEqual([(e["id"], e["event"], e["data"]["error"]["code"]) for e in rest],
@@ -659,7 +661,7 @@ class StreamReviewTests(PlayCase):
         self.assertEqual(c.call("DELETE", f"/play/v1/turns/{b_turn}")[0], 404)       # not C's
         self.assertEqual(b.call("DELETE", f"/play/v1/turns/{b_turn}")[0], 200)       # C moves up to 1
         _, _, events = self.events(c, f"/play/v1/turns/{c_turn}/events", stop_after=1)
-        self.assertEqual(events, [{"id": 999, "event": "queued", "data": {"position": 1}}])
+        self.assertEqual(events, [{"id": 1, "event": "queued", "data": {"position": 1}}])
 
     def test_a_stream_ends_when_its_session_does(self):
         """m2: a logout or an operator's revocation ends a stream that is open (a removal from the guild does not:
@@ -837,6 +839,17 @@ class SignInReviewTests(PlayCase):
 
 
 class HttpReviewTests(PlayCase):
+    def test_accept_matches_the_charset_of_the_stream(self):
+        self.start()
+        a = self.player("1001", "阿石")
+        turn = self.play_turn(a, "#look 看看")
+        path = f"/play/v1/turns/{turn['id']}/events"
+        status, _, events = self.events(a, path, accept="text/event-stream;charset=iso-8859-1;q=0, */*;q=1")
+        self.assertEqual(status, 200)
+        self.assertTrue(events)
+        self.assertFalse(accepts('text/event-stream; charset="UTF-8"; q=0, text/event-stream', "text/event-stream"))
+        self.assertFalse(accepts("application/json;charset=iso-8859-1", "application/json"))
+
     def test_an_accept_of_q_zero_refuses_that_type(self):
         self.assertFalse(accepts("application/json;q=0", "application/json"))
         self.assertFalse(accepts("text/event-stream; q=0, */*;q=0", "text/event-stream"))

@@ -11,6 +11,7 @@ import email.message
 import io
 import json
 import os
+import re
 import sys
 import unittest
 import urllib.error
@@ -32,7 +33,8 @@ from theseed.llm import (CAPABILITIES, MAX_DECISION_BYTES, Capability, CloneSpee
                          criteria_keys, decision_schema, is_configured, parse_config)
 from theseed.core.errors import DuplicateKeyError, MalformedResponse, UnusableResponse  # noqa: E402
 from theseed.core.numeric import INVALID_NUMBER  # noqa: E402
-from theseed.llm.client import _NoRedirect, _QuietErrors, decode_json_response  # noqa: E402
+from theseed.llm.client import _NoRedirect, _QuietErrors, decode_json_response, new_session_id  # noqa: E402
+from theseed.llm.models import TEXT_CALLS  # noqa: E402
 
 QUESTIONS = {"who": {"type": "choice", "instructions": "誰先開口？", "criteria": {"warden": "燈守", "ferry": "擺渡人"}},
              "fog": {"type": "yes_no", "instructions": "起霧了嗎？", "criteria": {}},
@@ -93,6 +95,23 @@ class ResponseTests(unittest.TestCase):
     anywhere is DuplicateKeyError (never a format failure that a retry would answer), an integer too long to read is
     INVALID_NUMBER in its own field; and what is raised carries nothing of the response or of the endpoint."""
 
+    def test_unicode_endpoint_sends_an_idna_host_header(self):
+        from http.client import HTTPConnection
+        from unittest.mock import patch
+        from theseed.llm.client import Endpoint
+
+        endpoint = Endpoint("http://模型.example:31011/v1?api=2")
+        reply = Answer(b"{}")
+        reply.status = reply.code = 200
+        reply.reason = "OK"
+        reply.info = lambda *args, **kw: reply.headers
+        with patch.object(HTTPConnection, "connect"), patch.object(HTTPConnection, "send") as send, \
+                patch.object(HTTPConnection, "getresponse", return_value=reply):
+            self.assertEqual(endpoint.post_json("chat", {}), {})
+        head = send.call_args_list[0].args[0]
+        self.assertIn(b"POST /v1/chat?api=2 HTTP/1.1", head)
+        self.assertIn(b"Host: " + "模型.example".encode("idna") + b":31011", head)
+
     def test_non_json_constants_and_excessive_nesting_in_reply_text(self):
         from unittest.mock import patch
         from theseed.llm.replies import decode_strict, parse_model_json
@@ -108,6 +127,19 @@ class ResponseTests(unittest.TestCase):
         with self.assertRaises(MalformedResponse) as caught:
             parse_model_json('{"set_flags": ["f"]} ' + deep)
         self.assertEqual(caught.exception.candidate, {"set_flags": ["f"]})
+
+    def test_endpoint_authority_and_origin_agree_before_any_request(self):
+        from theseed.llm.client import Endpoint, endpoint_origin
+        for port, expected in (("", 443), (":443", 443), (":8443", 8443)):
+            url = f"https://example.invalid{port}/v1"
+            Endpoint(url)
+            self.assertEqual(endpoint_origin(url), ("https", "example.invalid", expected))
+        for authority in ("example.invalid:0", "example.invalid:", "example.invalid\\other"):
+            url = f"https://{authority}/v1"
+            with self.subTest(authority):
+                self.assertIsNone(endpoint_origin(url))
+                with self.assertRaises(ValueError):
+                    Endpoint(url)
 
     def test_endpoint_requires_a_usable_deadline(self):
         from theseed.llm.client import Endpoint
@@ -480,6 +512,13 @@ class FakeTests(unittest.TestCase):
 
 
 class DecisionTests(unittest.TestCase):
+    def test_script_can_answer_a_question_named_status(self):
+        questions = {"status": {"type": "yes_no", "instructions": "Is the ferry running?"}}
+        model = FakeDecision(lambda *args, **kw: {"status": {"yes": True}})
+        result = model.evaluate({}, questions)
+        self.assertEqual(result["status"], "selected")
+        self.assertIs(result["answers"]["status"]["yes"], True)
+
     def test_a_request_is_checked_before_anything_is_asked(self):
         def q(**kw):
             return {"q": {"type": "choice", "instructions": "x", "criteria": {"a": "A"}, **kw}}
@@ -624,6 +663,70 @@ class ModelSetTests(unittest.TestCase):
         self.assertIsInstance(via_text.decision, TextBackedDecision)
         self.assertIs(via_text.decision.text, via_text.text)
 
+    def test_one_kind_of_call_may_carry_fields_of_its_own(self):
+        """`extra_body_by_call`: what is sent, by the name a call is asked with. Without it the bytes are those of before."""
+        schema, messages = {"type": "object"}, [{"role": "user", "content": "嗨"}]
+
+        def sent(text, name, session=None):
+            models = ModelSet.from_config({"base_url": "http://127.0.0.1:9/v1", "text": {"model": "t", **text}}, environ={})
+            model, bodies = models.for_session(session).text if session else models.text, []
+
+            def post(route, body, content_type, **options):
+                bodies.append(body)
+                return b'{"choices": [{"message": {"content": "{}"}}]}', "application/json"
+            model.endpoint.post = post
+            model.chat_json(messages, schema, name, temperature=0.3)
+            return bodies[0]
+        off, low = {"thinking": {"type": "disabled"}}, {"reasoning_effort": "low"}
+        both = {"extra_body": {"top_p": 0.9, "max_tokens": 9}, "extra_body_by_call": {"turn_plan": low, "turn": {**off, "top_p": 0.5}}}
+        plain = json.dumps({"max_tokens": 1200, "model": "t", "messages": messages, "temperature": 0.3, "response_format": {
+            "type": "json_schema", "json_schema": {"name": "turn", "strict": True, "schema": schema}}}).encode()
+        for text in ({}, {"extra_body": {}}, {"extra_body_by_call": {}}, {"extra_body_by_call": {"turn_plan": low}}, {"extra_body_by_call": {"turn": {}}}):
+            with self.subTest(text):
+                self.assertEqual(sent(text, "turn"), plain)
+        for name, more in (("turn_plan", {"top_p": 0.9, "max_tokens": 9, **low}), ("turn", {"top_p": 0.5, "max_tokens": 9, **off}),
+                           ("support_reply", {"top_p": 0.9, "max_tokens": 9}), ("decision", {"top_p": 0.9, "max_tokens": 9})):
+            for session in (None, new_session_id()):
+                with self.subTest(name, session=bool(session)):
+                    body = json.loads(sent({**both, "headers": {"X-Session": "{session}"}}, name, session))
+                    self.assertEqual({k: v for k, v in body.items() if k not in ("model", "messages", "temperature", "response_format")}, more)
+                    self.assertEqual((body["model"], body["messages"], body["temperature"]), ("t", messages, 0.3))
+        self.assertEqual(both["extra_body"], {"top_p": 0.9, "max_tokens": 9})            # nothing given is changed
+        with self.assertRaisesRegex(ValueError, "may not set model"):                      # made without a configuration, too
+            OpenAICompatible("http://127.0.0.1:9/v1", "t", extra_by_call={"turn": {"model": "x"}})
+
+    def test_an_endpoint_may_take_no_temperature_and_no_limits_in_a_schema(self):
+        """`"temperature": null` and `"schema_limits": false`: the one is not sent, the others are told in words."""
+        schema = {"type": "object", "additionalProperties": False, "required": ["on_stage", "maximum"], "properties": {
+            "on_stage": {"type": "array", "maxItems": 3, "items": {"type": "string", "enum": ["甲", "乙"]}},
+            "maximum": {"type": ["integer", "null"], "minimum": 0, "maximum": 9, "description": "幾個"},        # a name, not a limit
+            "nobody": {"type": "array", "maxItems": 0, "items": {"type": "string"}}, "type": {"type": "string", "minLength": 1}}}
+        before = json.dumps(schema)
+
+        def sent(text):
+            model = ModelSet.from_config({"base_url": "http://127.0.0.1:9/v1", "text": {"model": "t", **text}}, environ={}).text
+            bodies = []
+            model.endpoint.post = lambda route, body, content_type, **options: (bodies.append(json.loads(body)), (b'{"choices": [{"message": {"content": "{}"}}]}', "application/json"))[1]
+            model.chat_json([], schema, "turn_plan", temperature=0.3)
+            model.chat_json([], schema, "turn")
+            return [(body.get("temperature", "none"), body["response_format"]["json_schema"]["schema"]) for body in bodies]
+        self.assertEqual(sent({}), [(0.3, schema), (0.8, schema)])
+        self.assertEqual(sent({"temperature": 0.5, "schema_limits": True}), [(0.3, schema), (0.5, schema)])
+        self.assertEqual(sent({"temperature": None}), [("none", schema)] * 2)
+        told = {"type": "object", "additionalProperties": False, "required": ["on_stage", "maximum"], "properties": {
+            "on_stage": {"type": "array", "items": {"type": "string", "enum": ["甲", "乙"]}, "description": "at most 3 items"},
+            "maximum": {"type": ["integer", "null"], "description": "幾個; at least 0; at most 9"},
+            "nobody": {"type": "array", "items": {"type": "null"}, "description": "always empty: []"},
+            "type": {"type": "string", "description": "at least 1 characters"}}}
+        self.assertEqual(sent({"schema_limits": False}), [(0.3, told), (0.8, told)])
+        self.assertEqual(json.dumps(schema), before)                                     # the engine's own is not changed
+
+    def test_the_names_of_the_calls_are_those_the_engine_and_the_server_ask_with(self):
+        repo, asked = Path(__file__).resolve().parents[3], set()
+        for path in [*repo.glob("sdk/python/theseed-*/src/**/*.py"), *repo.glob("server/seed-server/src/**/*.py")]:
+            asked |= set(re.findall(r'chat_json\([^"\n]*"([a-z_]+)"', path.read_text("utf-8")))
+        self.assertEqual(asked, set(TEXT_CALLS))
+
     def test_a_configuration_breaking_a_rule_is_refused_without_quoting_values(self):
         secret = "s3cret-value"
         bad = [{"text": {"model": "t", "base_url": f"http://u:{secret}@h/v1"}},
@@ -636,7 +739,14 @@ class ModelSetTests(unittest.TestCase):
                {"base_url": "http://h/v1", "decision": {"via": "text"}},                   # no text model to ask
                {"base_url": "http://h/v1", "decision": {"via": "telepathy"}},
                {"base_url": "http://h/v1", "text": {"model": "t", "temperature": float("inf")}},
+               {"base_url": "http://h/v1", "text": {"model": "t", "schema_limits": secret}},
                {"base_url": "http://h/v1", "text": {"model": "t", "extra_body": {"model": "x"}}},
+               {"base_url": "http://h/v1", "text": {"model": "t", "extra_body_by_call": {"turn": {"model": "x"}}}},
+               {"base_url": "http://h/v1", "text": {"model": "t", "extra_body_by_call": {"turn": {"top_p": float("nan")}}}},
+               {"base_url": "http://h/v1", "text": {"model": "t", "extra_body_by_call": {"turn": secret}}},
+               {"base_url": "http://h/v1", "text": {"model": "t", "extra_body_by_call": [secret]}},
+               {"base_url": "http://h/v1", "text": {"model": "t", "extra_body_by_call": {secret: {}}}},       # a name misspelt
+               {"base_url": "http://h/v1", "extra_body_by_call": {"turn": {}}},                                 # not of the top
                {"base_url": "http://h/v1", "embedding": {"model": "e", "dimensions": 0}},
                {"base_url": "http://h/v1", "speech": {"model": "s", "voice": "a b"}},
                {"base_url": "http://h/v1", "text": {"model": "line\nbreak"}},

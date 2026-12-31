@@ -8,6 +8,12 @@ export function visible(text) {
   return String(text).replace(HIDDEN, (ch) => `\\u{${ch.codePointAt(0).toString(16)}}`);
 }
 
+// As in plain_text: count code points after normalisation, not the UTF-16 units of HTML maxlength.
+export function fitsText(value, min, max) {
+  const size = [...value.normalize('NFC').trim()].length;
+  return size >= min && size <= max;
+}
+
 let zone = 'UTC';
 export function setZone(name) {
   try {

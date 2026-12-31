@@ -32,9 +32,11 @@ sys.path.append(str(HERE.parents[1] / "sdk" / "python" / "tests"))
 from links import directory_link  # noqa: E402
 import seed_runtime as S  # noqa: E402
 import boundary_probe as B  # noqa: E402
+from theseed.core.types import Bell, Chimes, RoutineGroup, RoutineLine, Sign, Stage, WorldEvent  # noqa: E402
 from theseed.fs import PackRoot as FS_PACKROOT, _posix as FS_POSIX, _windows as FS_WINDOWS, reports as FS_REPORTS  # noqa: E402  (patch targets)
 from theseed.pack import loader as PACK_LOADER  # noqa: E402
 from theseed.probe import boundary as PROBE  # noqa: E402
+from theseed.world.state import Meanwhile, line_mark  # noqa: E402
 from test_seed_runtime import (BS, ENV, FILLER_CHARS, FORMAT_CHARS, JOINERS, LEAKS, NESTED, REFUSED_CHARS,  # noqa: E402
                                SECRET_URL, UNC, WINDOWS, WP, FakeLLM, RaisingLLM, TempPack, credential_redirect, esc,
                                hostile_failures, laughs, low_recursion_limit, npc, quest)
@@ -665,7 +667,25 @@ class PersonaPromptTests(unittest.TestCase):
         told.character = {"名字": "阿石", "外觀": "灰斗篷"}                  # a host that knows the player's character
         requests.append(told.messages_for("x"))
         told.world.elsewhere, told.departed = ("望潮集",), lambda line="": [{"名字": "小芮"}]     # another zone of the pack, and who has left
+        told.world.zone = copy.copy(zone)                                  # what the zone does by itself
+        told.world.zone.routine = (RoutineGroup("geese", "灰雁", None, (RoutineLine(0, "", "灰雁縮著脖子。"),)),)
+        told.world.zone.chimes = Chimes(60, None, (Bell("bell", "塔鐘", "", "塔鐘響了。"),))
+        told.world.minute = 60
+        seen, past = (Sign("", "水面平得像鏡子。"),), {"old": {"ended": 1, "how": "over", "through": ["on"]}}
+        stage = Stage("on", 60, seen, (), {}, frozenset(), None, (), (), None, None, False, "")
+        told.world.events = {name: WorldEvent(Path("x"), name, "x", None, 0, False, (), (stage,), seen) for name in ("now", "old")}
+        quest = copy.copy(zone.quests[0])
+        quest.afterwards = {quest.flags[0]: "他把燈芯剪齊。"}
+        told.world.zone.quests = [quest, *zone.quests[1:]]
+        told.world.finished = {"zone": told.world.zone_id, "flag": quest.flags[0], "line": line_mark("他把燈芯剪齊。")}
+        told.world.event, told.world.past = {"id": "now", "stage": "on", "since": 0, "started": 0, "counts": {}, "through": ["on"]}, past
         requests.append(told.messages_for("我要去望潮集的密室"))
+        told.world.heard, told.history = 60, [{"role": "user", "content": "a"}, {"role": "assistant", "content": "b"}]      # no bell rings, and a turn before
+        requests.append(told.messages_for("x"))
+        told.world.clock_rate = 1                                           # a host that says how fast its clock runs
+        requests.append(told.messages_for("我等到天黑"))
+        told.world.meanwhile = Meanwhile((("mw_shallows_relit", "玩家帶燈油到蘆葦淺灘"),))            # a turn played again: somebody else was first
+        requests.append(told.messages_for("x"))
         found = set()
         for msgs in requests:
             for m in msgs:

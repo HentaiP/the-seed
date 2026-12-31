@@ -66,7 +66,7 @@ REASON_MIN, REASON_MAX = 2, 200
 AUDIT_SHOWN = 200
 WARN_EVERY = 60.0
 PID = r"(?P<pid>p_[0-9a-f]{20})"
-MARK_RE = re.compile(r"\A[0-9a-f]{32}\Z")        # which character of a player's (`theseed_server.play_admin.character_mark`)
+MARK_RE = re.compile(r"\A[0-9a-f]{32}\Z")        # which character of a player's, or which event (`theseed_server.play_admin`: `character_mark`, `event_mark`)
 CSP = "; ".join(("default-src 'none'", "script-src 'self'", "style-src 'self'", "img-src 'self'", "connect-src 'self'",
                  "base-uri 'none'", "form-action 'none'", "frame-ancestors 'none'", "require-trusted-types-for 'script'",
                  "trusted-types 'none'"))
@@ -115,6 +115,7 @@ ROUTES = (
     Route("POST", "/api/world/pause", "write", "pause"),
     Route("POST", "/api/world/resume", "write", "resume"),
     Route("POST", "/api/world/notice", "write", "notice"),
+    Route("POST", "/api/world/stop-event", "write", "stop_event"),
     Route("POST", r"/api/actions/(?P<op>[0-9a-f-]{36})/cancel", "write", "cancel"),
 )
 
@@ -327,10 +328,12 @@ class Api:
         return {"discord_id": self._there(self.views.discord_id(pid))}
 
     def show_content(self, login: str, pid: str, body: dict) -> dict:
-        self._only(body, "reason")
-        reason = self._reason(body, self._player(pid)["name"])
+        self._only(body, "reason", "character")
+        reason = self._reason(body, self._shown(pid, body)["name"])
         self._record(event="view", login=login, action="view-content", target=pid, reason=reason)
-        return self.views.content(pid)
+        content = self.views.content(pid)
+        self._shown(pid, body)
+        return content
 
     # -- the commands
 
@@ -353,6 +356,15 @@ class Api:
     def resume(self, login: str, body: dict) -> dict:
         self._only(body, "op")
         return self._ask(login, body, "resume")
+
+    def stop_event(self, login: str, body: dict) -> dict:
+        """Stop the event the page showed (`event`, its mark), and no other: a second person who saw it before the first stopped it would
+        cut short what the first left to close. As urgent as a pause, and left for the server in the same way."""
+        self._only(body, "op", "event")
+        if not isinstance(body.get("event"), str) or not MARK_RE.match(body["event"]):
+            raise Problem(400, "bad_request")
+        health = self.views.health.look(fresh=True, timeout=2.0)
+        return {**self._ask(login, body, "event-stop", event=body["event"]), "health": health}
 
     def notice(self, login: str, body: dict) -> dict:
         self._only(body, "op", "text")
@@ -476,7 +488,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def parse_request(self) -> bool:
         """Read the same bounded, unfolded headers as the server, with the console's one refusal."""
-        lines = HeaderLines(self.rfile)
+        lines = HeaderLines(self.rfile, self.raw_requestline)
         self.rfile = lines
         try:
             if not super().parse_request():

@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { join, dirname } from 'node:path';
-import { STRINGS, t, has, weatherText } from '../src/strings.js';
+import { progressText, STRINGS, t, has, aheadText, weatherText } from '../src/strings.js';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const read = (p) => readFileSync(join(root, p), 'utf8');
@@ -20,6 +20,20 @@ test('t() fills placeholders and leaves unknown ones visible', () => {
   assert.equal(t('turn.queued'), STRINGS['turn.queued']);
   assert.equal(t('no.such.key'), 'no.such.key');
   assert.equal(has('login.button'), true);
+});
+
+test('a queued turn says how many are before it and about how long, as far as the server says it', () => {
+  for (const [said, is] of [[{ position: 2 }, '前面還有 2 個行動。'], [{ position: 0 }, '排隊中……'], [{ position: null, startsIn: null }, '排隊中……'],
+    [{ position: 3, startsIn: 40 }, '前面還有 3 個行動，約 40 秒。'], [{ position: 0, startsIn: 80 }, '排隊中，約 80 秒。'],
+    [{ position: 9, startsIn: 90 }, '前面還有 9 個行動，約 2 分鐘。'], [{ position: 1, startsIn: 180 }, '前面還有 1 個行動，約 3 分鐘。'],
+    [{ position: 2, startsLate: true }, '前面還有 2 個行動，比預期久。'], [{ position: 0, startsLate: true }, '排隊中，比預期久。']]) {
+    for (const connection of ['stream', 'polling']) assert.equal(progressText({ phase: 'queued', connection, ...said }), is);
+  }
+});
+
+test('a page without a stream still says that it asks while the answer is written, and that it comes back', () => {
+  assert.equal(progressText({ phase: 'running', connection: 'polling' }), STRINGS['turn.polling']);
+  assert.equal(progressText({ phase: 'queued', connection: 'reconnecting', position: 1, startsIn: 20 }), STRINGS['turn.reconnecting']);
 });
 
 test('every key used in index.html and app.js exists in strings.js', () => {
@@ -37,7 +51,7 @@ test('every login_error code, void reason and §2.9 error code has a string', ()
     'model_unavailable', 'server_restarted', 'internal']) assert.ok(has(`void.${c}`), c);
   for (const c of ['bad_request', 'unauthenticated', 'not_member', 'csrf_failed', 'not_found', 'no_character',
     'turn_not_found', 'method_not_allowed', 'not_acceptable', 'character_exists', 'name_taken', 'turn_in_progress',
-    'idempotency_conflict', 'turn_already_committed', 'turn_finished', 'length_required', 'payload_too_large',
+    'idempotency_conflict', 'turn_gone', 'turn_already_committed', 'turn_finished', 'length_required', 'payload_too_large',
     'unsupported_media_type', 'invalid_name', 'invalid_action', 'invalid_message', 'rate_limited_minute',
     'rate_limited_daily', 'rate_limited', 'rate_limited_auth', 'too_many_streams', 'internal', 'zone_busy',
     'server_busy', 'logged_out_unsaved', 'world_paused', 'world_full', 'support_unavailable', 'invalid_destination', 'commit_unknown',
@@ -100,10 +114,10 @@ test('the /play v1 additions have their strings: travel errors, opening, suggest
 });
 
 test('the support entry follows the session: generic strings and the server name', () => {
-  assert.equal(t('header.supportAria'), '開啟客服對話');
+  assert.equal(t('header.supportAria'), '客服對話');
   assert.equal(t('support.heading'), '客服');
   assert.equal(t('support.agent'), '客服');
-  assert.equal(t('header.supportUnavailable'), '客服目前沒有開放');
+  assert.equal(t('header.supportUnavailable'), '客服未開放');
   assert.match(app, /session\?\.support\?\.available === false/);
   assert.match(app, /session\?\.support\?\.display_name/);
 });
@@ -198,4 +212,18 @@ test('weather: the ids that packs use are shown in words, an unknown one stays a
   assert.equal(weatherText('clear_sky'), '晴朗');
   assert.equal(weatherText('golden_dusk'), '金色黃昏');
   assert.equal(weatherText('no_such_weather_word'), 'no_such_weather_word');
+});
+
+test('how long until dark, in the dark until light; hours with other names say the next one that has a word; not known, nothing', () => {
+  const ahead = (...list) => list.map(([period, minutes]) => ({ period, minutes }));
+  for (const [here, said] of [
+    [{ period: 'morning', ahead: ahead(['afternoon', 24], ['evening', 79], ['night', 112]) }, '約 1 小時 50 分鐘後天黑'],
+    [{ period: 'evening', ahead: ahead(['night', 1], ['morning', 111]) }, '約 1 分鐘後天黑'],
+    [{ period: 'night', ahead: ahead(['midnight', 5], ['dawn', 60], ['noon', 90]) }, '約 1 小時後天亮'],
+    [{ period: 'morning', ahead: ahead(['afternoon', 40]) }, '約 40 分鐘後午後'],
+    [{ period: 'low_tide', ahead: ahead(['slack', 9], ['noon', 59]) }, '約 59 分鐘後正午'],
+    [{ period: 'low_tide', ahead: ahead(['slack', 9]) }, ''],
+    [{ period: 'morning', ahead: [] }, ''], [{ period: 'morning' }, ''], [null, ''], [undefined, ''],
+    [{ period: 'morning', ahead: [{ period: 'night', minutes: 'soon' }, { period: 'night', minutes: 0 }, null, { period: '<b>', minutes: 3 }] }, ''],
+  ]) assert.equal(aheadText(here), said, JSON.stringify(here));
 });

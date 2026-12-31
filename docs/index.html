@@ -149,7 +149,7 @@
             "name": "AI 代理（LLM / Coding Agent）如何直接協作建立合規的世界區域？",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "透過內建的 seed-mcp（離線 JSON-RPC 2.0 stdio MCP 伺服器）與 Docker 版 seed-server，AI 代理可讀取規格與範本，並遵循「產生草稿 → 暫存驗證，通過後由代理寫入」流程：MCP 工具皆為唯讀／驗證（scaffold_zone 只回傳內容，validate_zone_files 僅在私有暫存目錄驗證後即清除），伺服器端不會寫入世界包檔案，最終寫入由代理自行負責。倉庫也內附 kernel/skills/the-seed-kernel/SKILL.md 與 10 份參考文件，確保代理遵循引擎不變量。"
+              "text": "透過內建的 seed-mcp（離線 JSON-RPC 2.0 stdio MCP 伺服器）與 Docker 版 seed-server，AI 代理可讀取規格與範本，並遵循「產生草稿 → 暫存驗證，通過後由代理寫入」流程：MCP 工具皆為唯讀／驗證（scaffold_zone 只回傳內容，validate_zone_files 僅在私有暫存目錄驗證後即清除），伺服器端不會寫入世界包檔案，最終寫入由代理自行負責。倉庫也內附 kernel/skills/the-seed-kernel/SKILL.md 與 13 份參考文件，確保代理遵循引擎不變量。"
             }
           },
           {
@@ -165,7 +165,7 @@
             "name": "需要什麼環境才能開始使用？",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "基礎驗證與 Seed Nexus CLI 只需零依賴的 Python 標準庫；Python SDK（11 個 theseed 套件）與 seed-mcp 需要 Python 3.11+、PyYAML 與 markdown-it-py；Web3D 執行時模組為標準瀏覽器 ES Modules，其中 dive-login.js 與 optical-vfx.js 更完全零依賴，開箱即用。"
+              "text": "核心驗證只需 Python 標準庫；Seed Nexus 轉換指令另需 PyYAML；Python SDK（11 個 theseed 套件）與 seed-mcp 需要 Python 3.11+、PyYAML 與 markdown-it-py；Web3D 執行時模組為標準瀏覽器 ES Modules，其中 dive-login.js 與 optical-vfx.js 更完全零依賴，開箱即用。"
             }
           }
         ]
@@ -380,7 +380,7 @@
               <p>提供零 SDK 依賴的離線 JSON-RPC 2.0 stdio 伺服器（<code>seed-mcp</code>）與 Docker HTTP 版（<code>seed-server</code>）。MCP 工具皆為唯讀／驗證，<code>scaffold_zone</code> 也只回傳內容不寫檔；依循「產生草稿 → 暫存驗證，通過後由代理寫入」流程，伺服器端不寫檔。</p>
               <ul>
                 <li><code>validate_zone_files</code> 僅於私有暫存目錄驗證後即清除，伺服器端不寫入世界包</li>
-                <li>隨附 <code>kernel/skills/the-seed-kernel/SKILL.md</code> 與 10 份參考規範</li>
+                <li>隨附 <code>kernel/skills/the-seed-kernel/SKILL.md</code> 與 13 份參考規範</li>
                 <li>內建 Linux / macOS / Windows 三平台 Docker 啟動腳本</li>
               </ul>
               <div class="card-foot"><a class="arrow-link" href="./MCP.md">docs/MCP.md</a></div>
@@ -458,8 +458,8 @@
             <div class="sim-controls">
               <label for="nexus-target-select">來源：零魔法垂直浮游城 → 選擇目標世界規則集</label>
               <select id="nexus-target-select" class="sim-select">
-                <option value="ballistic_frontier">科幻射擊邊境（Ballistic Frontier · energy_blade 85%）</option>
-                <option value="winged_fantasy">飛翔奇幻大陸（Winged Fantasy · direct 100%）</option>
+                <option value="ballistic_frontier">科幻射擊邊境（Ballistic Frontier · photon_melee_blade 85%）</option>
+                <option value="winged_fantasy">飛翔奇幻大陸（Winged Fantasy · melee_blade 95%）</option>
                 <option value="social_crafting_v1">都市奇幻聚落（Townplace · social_crafting_v1 85%）</option>
               </select>
               <div id="nexus-skill-rows" aria-live="polite"></div>
@@ -597,6 +597,7 @@ cd the-seed
 python scripts/validate_world.py
 
 # 執行 Seed Nexus 轉換自檢測試與跨題材示範
+python -m pip install pyyaml
 python scripts/nexus_convert.py --test
 python scripts/nexus_convert.py --demo</pre>
           </div>
@@ -644,7 +645,7 @@ server/run_linux.sh &lt;packs_dir&gt; &lt;config_dir&gt; &lt;data_dir&gt;</pre>
           </details>
           <details class="faq-item">
             <summary>AI 代理（LLM / Coding Agent）如何直接協作建立合規的世界區域？</summary>
-            <p>透過內建的 seed-mcp（離線 JSON-RPC 2.0 stdio MCP 伺服器）與 Docker 版 seed-server，AI 代理可讀取規格與範本，並遵循「產生草稿 → 暫存驗證，通過後由代理寫入」流程：MCP 工具皆為唯讀／驗證（scaffold_zone 只回傳內容，validate_zone_files 僅在私有暫存目錄驗證後即清除），伺服器端不會寫入世界包檔案，最終寫入由代理自行負責。倉庫也內附 kernel/skills/the-seed-kernel/SKILL.md 與 10 份參考文件，確保代理遵循引擎不變量。</p>
+            <p>透過內建的 seed-mcp（離線 JSON-RPC 2.0 stdio MCP 伺服器）與 Docker 版 seed-server，AI 代理可讀取規格與範本，並遵循「產生草稿 → 暫存驗證，通過後由代理寫入」流程：MCP 工具皆為唯讀／驗證（scaffold_zone 只回傳內容，validate_zone_files 僅在私有暫存目錄驗證後即清除），伺服器端不會寫入世界包檔案，最終寫入由代理自行負責。倉庫也內附 kernel/skills/the-seed-kernel/SKILL.md 與 13 份參考文件，確保代理遵循引擎不變量。</p>
           </details>
           <details class="faq-item">
             <summary>The Seed 的授權方式與版權防火牆如何運作？</summary>
@@ -652,7 +653,7 @@ server/run_linux.sh &lt;packs_dir&gt; &lt;config_dir&gt; &lt;data_dir&gt;</pre>
           </details>
           <details class="faq-item">
             <summary>需要什麼環境才能開始使用？</summary>
-            <p>基礎驗證與 Seed Nexus CLI 只需零依賴的 Python 標準庫；Python SDK（11 個 theseed 套件）與 seed-mcp 需要 Python 3.11+、PyYAML 與 markdown-it-py；Web3D 執行時模組為標準瀏覽器 ES Modules，其中 dive-login.js 與 optical-vfx.js 更完全零依賴，開箱即用。</p>
+            <p>核心驗證只需 Python 標準庫；Seed Nexus 轉換指令另需 PyYAML；Python SDK（11 個 theseed 套件）與 seed-mcp 需要 Python 3.11+、PyYAML 與 markdown-it-py；Web3D 執行時模組為標準瀏覽器 ES Modules，其中 dive-login.js 與 optical-vfx.js 更完全零依賴，開箱即用。</p>
           </details>
         </div>
       </div>

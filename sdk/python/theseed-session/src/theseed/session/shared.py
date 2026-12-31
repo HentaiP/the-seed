@@ -20,10 +20,12 @@ layer's `shared_flags` (every player reads `<owner>/<flag>`), a `player` one in 
 the player who established it reads it, in any zone); `<zone_id>/<flag>` is judged against the layer of its scope.
 
 A turn is a transaction (RFC-0003 §2.3): it reads the world layer and the player layer, plays the existing `Session`
-engine on its own copy of them, and commits under the world lock. In one zone turns run one after another (one queue,
-one lock per zone), zones run in parallel. A turn that waited for the world layer to change (its version differs at
-commit) is revalidated against the new state (the flags it would establish and its cast): when that does not hold it is
-discarded and the player is asked to retry; when it holds it commits on the new state. A player has at most one turn in
+engine on its own copy of them, and commits under the world lock. Zones run in parallel; in one zone turns run one after another, or, where the host says so
+(`zone_turns`), so many at a time (`_ZoneGate`): but for the turn that handles the end of a day there, which has the zone
+to itself. A turn that waited for the world layer to change (its version differs at commit) is revalidated against the
+new state (the flags it would establish and its cast): when it holds it commits on the new state; when that does not hold
+it is discarded and the player is asked to retry, or, where the host has the time (`act`'s `again`), played once more on
+the world as it is by now, its models told what somebody else had done first. A player has at most one turn in
 flight (`PlayerBusy`). A model timeout or service error discards the turn and releases the queue (the zone lock is
 always released; the world lock is taken only at commit).
 
@@ -76,22 +78,29 @@ from typing import NamedTuple
 
 from theseed.core.errors import BudgetSpent
 from theseed.core.ids import NAME_RE
-from theseed.core.text import decoded_strings, fold_name, has_unpaired_surrogate, has_visible_text, json_nesting_exceeds, legacy_name_key, safe_line
+from theseed.core.numeric import finite_number
+from theseed.core.text import decoded_strings, fold_name, has_unpaired_surrogate, has_visible_text, json_nesting_exceeds, legacy_name_key, names_of, safe_line
 from theseed.fs import Lease, LeaseEnded, LeaseHeld
 from theseed.fs.saves import TEMP_PREFIX, SaveRoot
-from theseed.memory import AUDIENCE_RE, LeasedMemory, ReturnNotKept, SqliteStore, TierPolicy, audience_visible, belongs, is_anothers
+from theseed.memory import AUDIENCE_RE, LeasedMemory, RecallBudget, ReturnNotKept, SqliteStore, TierPolicy, audience_visible, belongs, is_anothers
 from theseed.memory.leased import ANOTHERS
 from theseed.memory.consolidation import dependents
 from theseed.memory.events import LINE_BREAKS, MAX_NUMBER
 from theseed.memory.events import MemoryRuleError
 from theseed.memory.stores import (MAX_LEDGER_BYTES, MAX_MEMORY_ENTRIES, MAX_RETURN_ENTRIES, WINDOWS_DEVICE_STEMS, ZONES_DIR,
                                    _is_npc_id, _is_zone_id, listed_places)
+from theseed.world import combat
+from theseed.world.bag import caught_up, check_stock, daily_taken_over, drink_healing, drunk, has, has_drunk, inns, listed, night, pack_complete, pending_trades, settle as settle_trade, stock_taken_over, told as told_of_trade, wielded, worn_off
+from theseed.world.living import (PLAYER_KEYS as PLAYER_KEPT, ZONE_KEYS, Move, begin_event, check_leap, check_living, count_flags, living_that_fits, run_events, settle,
+                                   stop_event)
 from theseed.world.pack import main_cycle_lengths, public_npc_problems
-from theseed.world.state import (LAST_REPLY_CHARS, World, names_absent, people_of, player_layer_pairs, ref_scopes_of, speakable, world_key,
+from theseed.world.state import (LAST_REPLY_CHARS, LIVING, Meanwhile, Reader, WeatherPace, World, names_absent, names_gone, people_of, player_layer_pairs, ref_scopes_of, speakable, world_key,
                                  world_layer_pairs)
 
+from . import fighting, hunting
+from .memory import vendor_warnings
 from .engine import REASON_CLOSED, REASON_COMMIT, MemoryPace, Session, TurnResult, _takes
-from .gate import BODY_CHARS, THERE, THERE_CHARS, THERE_MOST
+from .gate import BODY_CHARS, ROUND, THERE, THERE_CHARS, THERE_MOST, without_rounds
 from .save import (INDEX_FILE, LOCK_WAIT, SAVE_LOCK, SHARED_REF_RE, PackChanged, SaveError, SaveGame, _has_memory, _there, committed_turns,
                    lock_changes)
 
@@ -152,6 +161,13 @@ DIGEST_RE = re.compile(r"\Asha256:[0-9a-f]{64}\Z")
 KIND_RE = re.compile(r"\A[a-z][a-z_]{0,31}\Z")
 WORLD_KEYS = ("schema", "world_id", "pack", "version", "turn", "minute", "seed", "shared_flags", "zones", "commits",
               "events")
+#: ... and one that a world save, or a player's, has only when there is something in it: what the world did by itself, by zone
+#: (`WorldLayer.living`), or what of it the player was told (`PlayerState.living`)
+LIVING_KEY = "living"
+#: of the latter: the minute of the last ring heard, by zone
+HEARD_KEY = "heard"
+#: ... and what the player has (`theseed.world.bag`), in a world that keeps count of it; of the former, what was sold in the zone
+BAG_KEY, STOCK_KEY = "bag", "stock"
 EVENT_KEYS = ("seq", "minute", "turn", "audience", "kind", "text")
 #: what a turn's refusal at commit says when the world layer changed while it ran and the turn no longer holds there:
 #: its cast may not appear any more, or its flags may not be established any more (RFC-0003 §2.3). A caller that must
@@ -164,6 +180,8 @@ NOT_OPEN = "世界需要重新開啟（世界已關閉，或另一筆寫入的�
 #: acted. They are for whoever runs the host to look at, and no program reads them; no view of the events (`visible_events`, `unseen_events`) gives
 #: them, and a public event has neither
 INTERNAL_EVENT_KEYS = ("zone", "actor")
+#: the kind of a world event that is a line an event of the pack publishes (`Stage.announce`), as its author wrote it
+EVENT_KIND = "event"
 #: the key of a dialogue's reply that holds the commit mark of its turn (no model reads it: `Session.messages_for`)
 REPLY_COMMIT = "commit"
 PLAYER_KEYS = ("schema", "player_id", "name", "zone", "visited", "opening", "state_version", "met_npcs", "personal_flags", "shared_flags",
@@ -184,6 +202,10 @@ OLDER_PLAYER_KEYS = ("schema", "player_id", "name", "zone", "personal_flags", "s
 
 class SharedWorldError(ValueError):
     """A shared world cannot do what was asked (an unknown player or zone, a player already playing, ...)."""
+
+
+class EventChanged(SharedWorldError):
+    """The event a host's word was for is not the one that is on (`SharedWorld.stop_event`): nothing was changed."""
 
 
 class PlayerBusy(SharedWorldError):
@@ -239,7 +261,8 @@ class WorldLayer:
     last committed turn (the mark a player save is checked against: a player save whose `commit` is not the world's
     was never committed, whatever the world's version became since); `events` is the world event log, its newest
     MAX_WORLD_EVENTS public events and its newest MAX_WORLD_EVENTS private ones in one order, each `{seq, minute, turn, audience, kind, text}` with an audience (`world` or
-    `player:<id>`), numbered on from the first event the world ever had."""
+    `player:<id>`), numbered on from the first event the world ever had; `living` maps a zone id to what the engine decided of
+    what that zone does by itself (`World.zone_living`), and holds no zone with nothing."""
 
     version: int = 0
     turn: int = 0
@@ -249,23 +272,30 @@ class WorldLayer:
     events: list[dict] = field(default_factory=list)
     commits: dict[str, str] = field(default_factory=dict)
     consolidated_days: dict[str, int] = field(default_factory=dict)
+    living: dict[str, dict] = field(default_factory=dict)
 
     def copy(self) -> "WorldLayer":
         return WorldLayer(self.version, self.turn, self.minute,
                           {zid: set(flags) for zid, flags in self.world_flags.items()},
                           set(self.shared_flags), [dict(event) for event in self.events], dict(self.commits),
-                          dict(self.consolidated_days))
+                          dict(self.consolidated_days), copy.deepcopy(self.living))
+
+    def set_living(self, zone_id: str, living: dict) -> None:
+        """What `World.zone_living` says of a zone now; one with nothing is not there."""
+        self.living.pop(zone_id, None)
+        if living:
+            self.living[zone_id] = living
 
     def last_seq(self) -> int:
         """The sequence number of the newest event (0 before the first)."""
         return self.events[-1]["seq"] if self.events else 0
 
     def add_event(self, audience: str, kind: str, text: str, *, zone: str | None = None,
-                  actor: str | None = None) -> None:
-        """Append an event (its text made one line of at most MAX_EVENT_TEXT_CHARS characters) and drop the oldest of
+                  actor: str | None = None, minute: int | None = None) -> None:
+        """Append an event of `minute` (the layer's when none is given; its text made one line of at most MAX_EVENT_TEXT_CHARS characters) and drop the oldest of
         its own kind, public or private, past MAX_WORLD_EVENTS. A private event (`player:<id>`) gets its internal fields, `zone` (the zone id) and `actor`
         (the player id); a public one has none (RFC-0003 §2.4). The text names no player (§2.3)."""
-        event = {"seq": self.last_seq() + 1, "minute": self.minute, "turn": self.turn,
+        event = {"seq": self.last_seq() + 1, "minute": self.minute if minute is None else minute, "turn": self.turn,
                  "audience": audience, "kind": kind, "text": _one_line(text)}
         if audience != "world":
             event["zone"], event["actor"] = zone, actor
@@ -316,7 +346,9 @@ class PlayerState:
     a committed turn there, each id with the display name it was shown under: they know this name, not another it may be
     given later (`SharedWorld.act`; RFC-0004 §2.16). `direct` holds those of `visited` the player was only let
     into past the way there (`SharedWorld.enter`): a host that opens zones by how far a player has come does not count
-    them. `personal_flags` maps a zone id to the `player` scope
+    them. `living` is what the player was told of what the world does by itself (`theseed.world.living.PLAYER_KEYS`): `heard`, the minute of the
+    last ring of the time a turn of theirs heard, by zone (each has bells of its own), and `finished`, the flag their last turn set when a quest has something to tell after it;
+    and `bag`, what the player has, from the first write of theirs in a world that keeps count (`SharedWorld.bag_of`). `personal_flags` maps a zone id to the `player` scope
     flags this player established there; `talks` maps a zone id to the dialogue the player's sessions there carry from
     turn to turn (`ZoneTalk`), the zone they played last in at the end: a turn is given the dialogue of its own zone
     alone, so no scene of another zone is carried into it, and a player who comes back goes on where they left off;
@@ -349,6 +381,7 @@ class PlayerState:
     state_version: int = 0
     met_npcs: dict[str, dict[str, str]] = field(default_factory=dict)
     direct: list[str] = field(default_factory=list)
+    living: dict = field(default_factory=dict)
     removing: bool = False
     host_owes: bool = False
     older: bool = field(default=False, compare=False, repr=False)
@@ -362,6 +395,11 @@ class PlayerState:
         """The dialogue in `zone_id` (the zone the player is in when None); an empty one, not kept, when there is none."""
         return self.talks.get(self.zone_id if zone_id is None else zone_id) or ZoneTalk()
 
+    def living_in(self, zone_id: str) -> dict:
+        """`living` as the zone itself has it (`World.living_state`): of the bells what was heard there."""
+        heard = self.living.get(HEARD_KEY, {}).get(zone_id)
+        return {**{key: value for key, value in self.living.items() if key != HEARD_KEY}, **({} if heard is None else {HEARD_KEY: heard})}
+
     def copy(self) -> "PlayerState":
         return copy.deepcopy(self)
 
@@ -369,6 +407,9 @@ class PlayerState:
         """The player goes to `zone_id`, whose opening is to be shown (again); `direct`: past the way there, which counts
         only for a zone they have not been to. One they come to on their way is `direct` no more."""
         self.zone_id = self.opening = zone_id
+        if self.living.pop("fight", None) is not None:       # (a fight stays where it was: whoever is moved is in none, and its last round is no turn that goes on)
+            for talk in self.talks.values():
+                talk.history, talk.planner_history = without_rounds(talk.history), without_rounds(talk.planner_history)
         if zone_id not in self.visited:
             self.visited.append(zone_id)
             if direct:
@@ -394,7 +435,7 @@ class PlayerState:
                 "commit": self.commit, "last_replies": dict(self.last_replies),
                 "zones": {zid: talk.to_json() for zid, talk in self.talks.items() if talk}, "removing": self.removing,
                 "previous": self.previous, **({DIRECT_KEY: list(self.direct)} if self.direct else {}),
-                **({HOST_OWES_KEY: True} if self.host_owes else {})}
+                **({HOST_OWES_KEY: True} if self.host_owes else {}), **({LIVING_KEY: dict(self.living)} if self.living else {})}
 
 
 # --------------------------------------------------------------------------- JSON checks
@@ -427,12 +468,14 @@ def _one_line(text: str) -> str:
 def _messages_ok(value) -> bool:
     """A dialogue history as a Session carries it: messages of a role (user, assistant) and text, and on a reply of
     the engine, how much of its text is the body (`BODY_CHARS`, a whole number up to the text's length), the commit
-    mark of the turn it is of (`REPLY_COMMIT`) and, where the pack has NPCs who leave for good, which of them had a line
+    mark of the turn it is of (`REPLY_COMMIT`), that it is a round of a fight the engine told (`ROUND`) and, where the pack has NPCs who leave for good, which of them had a line
     (`THERE`: ids, each with the name it was under; a list of ids alone, as a version before kept it, says nothing); a
     save written before one was kept has none. Nothing else."""
     def extra_ok(m) -> bool:
         extra = {k: v for k, v in m.items() if k not in ("role", "content")}
         chars, mark, there = extra.pop(BODY_CHARS, 0), extra.pop(REPLY_COMMIT, "0" * 32), extra.pop(THERE, {})
+        if extra.pop(ROUND, True) is not True:
+            return False
         words = [x for pair in there.items() for x in pair] if isinstance(there, dict) else there        # (a list: of a version before)
         return not extra and isinstance(there, (dict, list)) and len(there) <= THERE_MOST \
             and all(isinstance(x, str) and len(x) <= THERE_CHARS for x in words) and isinstance(chars, int) and not isinstance(chars, bool) and 0 <= chars <= len(m["content"]) \
@@ -469,7 +512,14 @@ def _trimmed(state: "PlayerState", keep, planner_keep, replies_kept=None) -> "Pl
     there as well), and the last reply of every zone but those `replies_kept` holds (it quotes the narration);
     `trim_history` applies it. A last reply may be older than the last message of its zone, for a look the engine told leaves
     it as it was (`engine.Session._commit`): it stays only where a message is seen to be its own, one of those that stay when
-    any do. With no message kept, an explicitly requested reply stays only if the original history vouched for it."""
+    any do. With no message kept, an explicitly requested reply stays only if the original history vouched for it. A fight also forgets
+    what the player did in each of its rounds (`log`, `combat.TOLD_KEYS`), once anything of its zone's dialogue goes, or none is
+    kept: a writer is told it (`fighting.so_far`), and no round follows from it."""
+    fight = state.living.get("fight")
+    if fight is not None and (not keep(fight["zone"]) or keep(fight["zone"]) < len(state.talk(fight["zone"]).history)):
+        if "drink_at" not in fight and (last := fighting.last_drink(fight)) is not None:
+            fight["drink_at"] = {"last": last}
+        fight["told"]["log"] = []
     own = {zid for zid, text in state.last_replies.items() if _is_of(text, state.talk(zid).history)}
     for zid, talk in list(state.talks.items()):
         kept, planner_kept = keep(zid), planner_keep(zid)
@@ -609,7 +659,7 @@ def _check_flag_list(value, where: str) -> None:
 
 
 def _validate_world(data) -> None:
-    if not isinstance(data, dict) or set(data) != set(WORLD_KEYS):
+    if not isinstance(data, dict) or set(data) - {LIVING_KEY} != set(WORLD_KEYS):
         raise SaveError("world.json is not a save of this format (the-seed/world-save/v1: schema, world_id, pack, "
                         "version, turn, minute, seed, shared_flags, zones, commits, events)")
     if data["schema"] != WORLD_SAVE_SCHEMA:
@@ -643,6 +693,9 @@ def _validate_world(data) -> None:
         _check_flag_list(entry["world_flags"], f"world.json: zones[{zid!r}].world_flags")
         if not _int_ok(entry.get("consolidated_day", 0)):
             raise SaveError(f"world.json: zones[{zid!r}].consolidated_day must be an integer that is not negative")
+    living = data.get(LIVING_KEY, {"": {}})       # (what is in it is judged by the zones: `_check_living`)
+    if not isinstance(living, dict) or not living or not all(ZONE_KEY_RE.match(zid) and isinstance(some, dict) for zid, some in living.items()):
+        raise SaveError(f"world.json: {LIVING_KEY} must map a zone id to what the zone does by itself, or not be there")
     events = data["events"]
     if not isinstance(events, list) or len(events) > 2 * MAX_WORLD_EVENTS:
         raise SaveError(f"world.json: events must be a list of at most {MAX_WORLD_EVENTS} public and {MAX_WORLD_EVENTS} "
@@ -813,7 +866,7 @@ def _validate_player(data, where: str, *, allow_previous: bool) -> None:
     # a save of before `met_npcs` has none: nobody met. An earlier version's save holds one dialogue for every zone (OLDER_PLAYER_KEYS), and one written before
     # player-scope shared flags (RFC-0003 §2.1) no `shared_flags`: none established
     older = _is_older(data)
-    if not isinstance(data, dict) or not ((set(data) - {DIRECT_KEY, HOST_OWES_KEY}) | {"met_npcs"} == set(PLAYER_KEYS)
+    if not isinstance(data, dict) or not ((set(data) - {DIRECT_KEY, HOST_OWES_KEY, LIVING_KEY}) | {"met_npcs"} == set(PLAYER_KEYS)
                                           or older and set(data) | {"shared_flags"} == set(OLDER_PLAYER_KEYS)):
         raise SaveError(f"{where} is not a save of this format (the-seed/player-save/v1)")
     if data["schema"] != PLAYER_SAVE_SCHEMA:
@@ -850,6 +903,16 @@ def _validate_player(data, where: str, *, allow_previous: bool) -> None:
             raise SaveError(f"{where}: met_npcs must map a zone id to the NPCs met there, each id with the name shown")
         if not isinstance(data["removing"], bool):
             raise SaveError(f"{where}: removing must be true or false")
+        try:
+            living = data.get(LIVING_KEY, {HEARD_KEY: 0})
+            heard = living.get(HEARD_KEY) if isinstance(living, dict) else None
+            if isinstance(heard, dict):           # (one number for all of them, as a version before wrote it, is judged as it is)
+                if not heard or not all(isinstance(zid, str) and ZONE_KEY_RE.match(zid) and _int_ok(minute) for zid, minute in heard.items()):
+                    raise ValueError("living: heard must map a zone to the minute of a ring")
+                living = {**living, HEARD_KEY: 0}
+            check_living(None, living, of=("player",))
+        except ValueError as failure:
+            raise SaveError(f"{where}: {failure}") from None
         if data.get(HOST_OWES_KEY, True) is not True or HOST_OWES_KEY in data and not data["removing"]:
             raise SaveError(f"{where}: {HOST_OWES_KEY} is true, of a player being removed, or not there")
     flags = data["personal_flags"]
@@ -909,6 +972,9 @@ def _player_from_json(data: dict) -> PlayerState:
     if previous is not None:
         older = older or _is_older(previous)
         previous = _player_from_json(previous).to_json()
+    living = copy.deepcopy(data.get(LIVING_KEY, {}))
+    if HEARD_KEY in living and not isinstance(living[HEARD_KEY], dict):      # a version before did not keep where: whatever rang by then was heard
+        living[HEARD_KEY] = dict.fromkeys(visited, living[HEARD_KEY])
     return PlayerState(data["player_id"], data["name"], data["zone"],
                        {zid: set(names) for zid, names in data["personal_flags"].items()}, talks,
                        dict(data["last_replies"]), turns=data["turns"], cursor=data["cursor"],
@@ -916,7 +982,7 @@ def _player_from_json(data: dict) -> PlayerState:
                        shared_flags=set(data.get("shared_flags", [])), visited=visited, opening=opening,
                        state_version=version, met_npcs=copy.deepcopy(data.get("met_npcs", {})),
                        direct=list(data.get(DIRECT_KEY, [])), removing=data.get("removing", False),
-                       host_owes=data.get(HOST_OWES_KEY, False), older=older)
+                       host_owes=data.get(HOST_OWES_KEY, False), living=living, older=older)
 
 
 # --------------------------------------------------------------------------- the save directory
@@ -1291,6 +1357,7 @@ class _TurnTxn:
         self.player_id = player_id
         self.base_player = base_player
         self.base_layer = base_layer
+        self.helpers = owner._bag_helpers(base_player)
         self.prior_layer: WorldLayer | None = None
         self.commit_id = secrets.token_hex(16)
         self.holding = False
@@ -1300,6 +1367,8 @@ class _TurnTxn:
         self.personal_accepted: tuple[str, ...] = ()
         self.revalidated = False
         self.cast: frozenset[str] = frozenset()
+        #: what of the turn did not hold any more, for the world had changed by its commit; None when it holds
+        self.overtaken: Meanwhile | None = None
         #: the session that plays the turn: what it wrote (`Session.writing`) is told to the commit check
         self.session: Session | None = None
         #: the change of the world this turn is from its commit on, its memory included: until it is left (`_act_in_zone`) the
@@ -1316,6 +1385,40 @@ class _TurnTxn:
             self.lock.release()
 
 
+class _ZoneGate:
+    """Who plays in a zone now: at most `most` turns at a time, or one that has the zone to itself (`alone`: the turn that
+    consolidates a day, RFC-0003 §2.3, which reads what the NPCs remember and writes it back after its save, so nothing may
+    be remembered beside it). One that waits for the zone to itself goes before those that come after it."""
+
+    def __init__(self, most: int):
+        self.most, self.inside, self.taken, self.wanted = most, 0, False, 0
+        self.cond = threading.Condition()
+
+    @contextlib.contextmanager
+    def enter(self, alone: bool):
+        with self.cond:
+            if alone:
+                self.wanted += 1
+                try:
+                    while self.inside:
+                        self.cond.wait()
+                finally:
+                    self.wanted -= 1
+                    self.cond.notify_all()
+                self.taken = True
+            else:
+                while self.taken or self.wanted or self.inside >= self.most:
+                    self.cond.wait()
+            self.inside += 1
+        try:
+            yield
+        finally:
+            with self.cond:
+                self.inside -= 1
+                self.taken = False
+                self.cond.notify_all()
+
+
 class _SharedZoneWorld(World):
     """One player's view of their zone for one turn: the zone's World (rules, NPCs, places) over the flags the player
     sees: the zone's world-scope flags (the world layer) and the player's own personal flags. `commit_flags` is the
@@ -1324,13 +1427,13 @@ class _SharedZoneWorld(World):
     state; a refusal returns the reasons (the Session discards the turn) and a pass writes the new layer (its version
     raised, its turn counted, the turn's and flags' events appended) as staged for the save."""
 
-    def __init__(self, zone, *, seed: int, layer: WorldLayer, player: PlayerState, txn: _TurnTxn,
+    def __init__(self, zone, *, seed: int, layer: WorldLayer, player: PlayerState, txn: _TurnTxn | None, living: dict,
                  world_pairs: dict | None = None, ref_scopes: dict | None = None, player_pairs: dict | None = None,
-                 absent=lambda layer: frozenset()):
+                 away=lambda layer: (frozenset(), frozenset())):
         super().__init__(zone, seed=seed, start_minute=layer.minute)
-        #: what the NPCs of the whole pack who do not appear to this player are called, by the very layers this turn reads, and
-        #: by those it is judged by at its commit (`SharedWorld._absent`)
-        self._absent_by, self._absent = absent, absent(layer)
+        #: what the NPCs of the whole pack who do not appear to this player yet are called, and those who have left, by the very layers
+        #: this turn reads, and by those it is judged by at its commit (`SharedWorld._away`)
+        self._away_by, self._away = away, away(layer)
         #: every player-layer exclusive pair of the pack (`player_layer_pairs`): judged in this player's layer
         self.player_pack_pairs = player_pairs if player_pairs is not None else {}
         #: this player's personal flags of every zone (zone id -> flags): what a player-layer pair is checked against
@@ -1353,9 +1456,13 @@ class _SharedZoneWorld(World):
         self.flags = self._view_flags(layer)
         self.shared_flags = self._view_shared(layer)
         self.last_reply = player.last_replies.get(zid, "")
+        self.hold_living(living)
 
     def absent_names(self) -> set[str]:
-        return copy.copy(self._absent)
+        return copy.copy(self._away[0])
+
+    def gone_names(self) -> set[str]:
+        return copy.copy(self._away[1])
 
     def _view_flags(self, layer: WorldLayer) -> set[str]:
         self._world_flags = set(layer.world_flags.get(self.zone_key, ()))
@@ -1399,11 +1506,17 @@ class _SharedZoneWorld(World):
     def _refresh(self, layer: WorldLayer) -> None:
         self._layer = layer
         self.minute = layer.minute
+        self._hold_layer(layer)
         self.flags = self._view_flags(layer)
         self.shared_flags = self._view_shared(layer)
-        self._absent = self._absent_by(layer)
+        self._away = self._away_by(layer)
 
-    def commit_flags(self, proposals: list[str], cast: set[str]) -> tuple[list[str], list[str]]:
+    def _hold_layer(self, layer: WorldLayer) -> None:
+        """What the zone does by itself as `layer` has it; what the player was told of it stays."""
+        own = {key: value for key, value in self.living_state().items() if key not in ZONE_KEYS}
+        self.hold_living({**own, **layer.living.get(self.zone_key, {})})
+
+    def commit_flags(self, proposals: list[str], cast: set[str], trade: str | None = None) -> tuple[list[str], list[str]]:
         txn = self.txn
         txn.acquire()
         layer = txn.owner.layer
@@ -1413,51 +1526,82 @@ class _SharedZoneWorld(World):
         except WorldNeedsReopen:                   # closed meanwhile, or another write of the world could not be judged: so says
             txn.release()                         # the turn (`SharedWorld._act_in_zone`)
             raise
+        if self.winning is not None and self.winning in proposals and layer.version != self.read_version:
+            # another player's fight, or their turn, came first: this one is won all the same, and its flag is set where it still may be
+            self._refresh(layer)
+            proposals = self.check_flags(proposals, set(cast))[0]
         if layer.version != self.read_version:
+            words = {flag: self.trigger_of(flag) or flag for flag in proposals if isinstance(flag, str)}     # (as this turn was told them)
             self._refresh(layer)
             txn.revalidated = True
-            if not set(cast) <= {n.id for n in speakable(self)}:
-                txn.release()
-                return [], [CAST_REVALIDATION_REFUSED]
+            gone = set(cast) - {n.id for n in speakable(self)}
             accepted, rejected = self.check_flags(proposals, set(cast))
-            if rejected:
+            if gone or rejected:                   # all of what does not hold any more, whichever is said first
+                txn.overtaken = Meanwhile(tuple((flag, words[flag]) for flag in proposals if flag in self.flags), tuple(sorted(gone)))
                 txn.release()
-                return [], rejected + [FLAGS_REVALIDATION_REFUSED]
+                return [], [CAST_REVALIDATION_REFUSED] if gone else rejected + [FLAGS_REVALIDATION_REFUSED]
         else:
             accepted, rejected = self.check_flags(proposals, set(cast))
             if rejected:
                 txn.release()
                 return [], rejected
+        # what is sold raises no version (it changes what one trade does, and nothing else a turn is judged on), so what is left of it is
+        # read here, whatever the version says: of two who want the last one, the second is told so
+        self.stock = copy.deepcopy(layer.living.get(self.zone_key, {}).get(STOCK_KEY, {}))
+        self.dealt, why = settle_trade(self, trade, accepted, set(cast))
+        if why is not None:
+            txn.overtaken = Meanwhile(trade=self.trades[trade].name if trade in self.trades else "")
+            txn.release()
+            return [], [why, FLAGS_REVALIDATION_REFUSED]
+        if self.beaten is not None and txn.session.writing is not None:     # (won after somebody else set its flag: what that brings is not theirs)
+            txn.session.writing = replace(txn.session.writing, trade=told_of_trade(self.dealt, self.zone))
         if layer.version >= MAX_WORLD_NUMBER or layer.turn >= MAX_WORLD_NUMBER:
             txn.release()
             return [], ["世界的回合數已達上限，不能再提交"]
+        before = self._bag, self.stock
+        self._keep_bag()
         if txn.commit_check is not None:          # the caller's last word, under the world lock: nothing is written yet
             told = {"player": self.player_to_commit(accepted)} if _takes(txn.commit_check, "player") else {}
             if _takes(txn.commit_check, "written"):
                 told["written"] = txn.session.writing
             refusal = txn.commit_check(txn.commit_id, **told)
             if refusal is not None:
+                self._bag, self.stock = before
                 txn.release()
                 return [], [str(refusal)]
+        self.finishes, self.brought = self.finished_now(accepted), {flag: self.trigger_of(flag) for flag in accepted}
         new_layer = layer.copy()
         new_layer.turn = layer.turn + 1
         new_layer.commits[txn.player_id] = txn.commit_id
         zid = self.zone_key
+        # the day whose end this turn handled is saved with it (no change of what another turn is judged on: the
+        # version stays); the consolidations it computed are written after the save (`commit_memory`)
+        # (that turn had the zone to itself, so none beside it handled a day: every other leaves it as it is)
+        if not txn.session.aside:                  # (one beside them looked at no day, and somebody may have handled one since)
+            new_layer.consolidated_days[txn.base_player.zone_id] = txn.session.consolidated_day
         world_accepted = tuple(f for f in accepted if self.rule_scope(f) == "world")
         personal_accepted = tuple(f for f in accepted if self.rule_scope(f) == "player")
         # RFC-0003 §2.2: the version counts what changes another player's judgement: a world flag (and the world event
         # it writes). A turn that changes the player layer alone is counted (`turn`, `commits`) but leaves the version,
         # so no turn in flight elsewhere revalidates for it.
         new_layer.version = layer.version + (1 if world_accepted else 0)
+        if self.stock:
+            new_layer.set_living(zid, {**new_layer.living.get(zid, {}), STOCK_KEY: self.stock})
         for flag in world_accepted:
             new_layer.world_flags.setdefault(zid, set()).add(flag)
             if self.shared_owner.get(flag) == zid:
                 new_layer.shared_flags.add(f"{zid}/{flag}")
+        counted = self.counted
+        if accepted:
+            moved, counted = txn.owner._run_events(new_layer, layer.minute, zid, accepted, counted)
+            if moved:                              # (another stage: what other turns are judged on, as a world flag is)
+                new_layer.version = layer.version + 1
         # RFC-0003 §2.3, §2.4: no event's text names a player; a private event keeps who acted and where in its
         # internal fields (for whoever runs the host), a public one says "a player"
         zone_name = self.zone.name
         mine = {"zone": zid, "actor": txn.player_id}
-        new_layer.add_event(self.audience, "turn", f"{PLAYER_WORD}在 {zone_name} 行動", **mine)
+        if not self.unlogged:
+            new_layer.add_event(self.audience, "turn", f"{PLAYER_WORD}在 {zone_name} 行動", **mine)
         for flag in accepted:
             if self.rule_scope(flag) == "world":
                 new_layer.add_event("world", "flag", f"{SOME_PLAYER_WORD}在 {zone_name} 使世界旗標 {flag} 成立")
@@ -1472,6 +1616,8 @@ class _SharedZoneWorld(World):
         txn.owner.layer = new_layer            # staged: rolled back if the save fails
         self.flags.update(accepted)
         self._layer = new_layer
+        self._hold_layer(new_layer)
+        self.counted = counted
         self._personal_shared |= {f"{zid}/{f}" for f in personal_accepted if self.shared_owner.get(f) == zid}
         self.shared_flags = self._view_shared(new_layer)
         return accepted, []
@@ -1490,6 +1636,8 @@ class _SharedZoneWorld(World):
                 new.personal_flags.setdefault(zid, set()).add(flag)
                 if self.shared_owner.get(flag) == zid:
                     new.shared_flags.add(f"{zid}/{flag}")
+        if self.zone.items is not None:
+            new.living = {**new.living, BAG_KEY: self.bag}
         new.turn_counted(txn.commit_id)
         return new
 
@@ -1548,6 +1696,8 @@ def _legacy_event(event: dict, worlds: dict) -> dict:
     version of this reading cut in the middle of a name (what is left of the name stands before the zone's), though the
     length an event may have cut off its end since (`_cut_whole`). An event already in the new shape is returned as it is."""
     out = dict(event)
+    if out.get("kind") == EVENT_KIND:                      # (an author's line: no older version wrote one)
+        return out
     audience, text = out.get("audience", ""), out.get("text", "")
     private = audience != "world"
     word = PLAYER_WORD if private else SOME_PLAYER_WORD
@@ -1745,6 +1895,18 @@ class CommittedView(NamedTuple):
     player: PlayerState | None
 
 
+def _checked_count(name: str, value, what: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise SharedWorldError(f"{name} is {what}: a whole number from 1")
+    return value
+
+
+def _checked_rate(rate) -> float | None:
+    if rate is not None and (not finite_number(rate) or rate < 0):
+        raise SharedWorldError("clock_rate is how many minutes of the world go by in one of the players', or None")
+    return rate
+
+
 class SharedWorld:
     """A shared world over one world pack (`zones`: zone id -> validated Zone, as `theseed.world.zones_of_pack`
     gives). With `save` (a SharedSave) every commit and clock move is written to the save; without one the
@@ -1758,7 +1920,8 @@ class SharedWorld:
     def __init__(self, zones: dict, *, seed: int = 0, layer: WorldLayer | None = None,
                  players: dict[str, PlayerState] | None = None, memory=None, save: SharedSave | None = None,
                  world_id: str | None = None, pack_lock: dict | None = None,
-                 npc_tiers: dict[str, str] | None = None, memory_pace: MemoryPace = MemoryPace()):
+                 npc_tiers: dict[str, str] | None = None, memory_pace: MemoryPace = MemoryPace(),
+                 weather_pace: WeatherPace = WeatherPace(), clock_rate: float | None = None, clock_step: int = 1, zone_turns: int = 1):
         if not isinstance(zones, dict) or not zones:
             raise SharedWorldError("a shared world needs at least one zone")
         for zid in zones:
@@ -1766,9 +1929,18 @@ class SharedWorld:
                 raise SharedWorldError("a zone of a shared world is named by a non-empty zone id")
         _check_zones(zones)
         self.zones = dict(zones)
+        #: every night at an inn there is in the pack (`theseed.world.bag.inns`)
+        self._inns = inns(self.zones)
         self.seed, self.world_id = seed, world_id
         #: how many of the world's days a memory takes to fade by half, and lie between two consolidations (`MemoryPace`)
         self.memory_pace = memory_pace
+        #: how often the weather may change (`WeatherPace`), and how many minutes of the world go by in one of the players'
+        #: (`World.clock_rate`; None: not said). Both are the host's, who moves the clock
+        self.weather_pace, self.clock_rate = weather_pace, _checked_rate(clock_rate)
+        #: how many of its minutes the clock moves at a time (`World.clock_step`)
+        self.clock_step = _checked_count("clock_step", clock_step, "how many of its minutes the clock moves at a time")
+        #: how many turns may be played in one zone at a time (`_ZoneGate`): the host's too
+        self.zone_turns = _checked_count("zone_turns", zone_turns, "how many turns may be played in one zone at a time")
         self.pack_lock = pack_lock if pack_lock is not None else {"files": {}}
         self.layer = layer.copy() if layer is not None else WorldLayer()
         for zid, zone in self.zones.items():
@@ -1778,19 +1950,30 @@ class SharedWorld:
         self.players: dict[str, PlayerState] = dict(players or {})
         _check_store(memory)
         #: every world-layer exclusive pair of the pack (`_world_pairs`), for each turn's commit
-        self._worlds = worlds = {zid: World(zone) for zid, zone in self.zones.items()}
+        self._worlds = worlds = {zid: self._world_of(zone) for zid, zone in self.zones.items()}
         self._world_pairs = _world_pairs(worlds)
         #: the scope of every shared flag of the pack (`ref_scopes_of`), for each turn's view
         self._ref_scopes = ref_scopes_of(worlds)
         self._people = people_of(self.zones.values())
+        #: what the NPCs are called who wait for a flag somewhere, and those whom a flag of one player ends: nothing that everybody reads
+        #: holds a name of theirs (`everybody`)
+        self._waiting = frozenset(names_absent((zone.npcs, lambda flag: False, False) for zone in self.zones.values()))
+        self._one_by_one = frozenset(name for world in worlds.values() for npc in world.npcs
+                                     if any(self._scope_in(world, flag) == "player" for flag in npc.until_flags) for name in names_of(npc))
         #: every player-layer exclusive pair of the pack (`player_layer_pairs`), judged in each player's own layer
         self._player_pairs = player_layer_pairs(worlds)
         self._state_lock = threading.RLock()
         #: zone id -> a World of the zone with no flags, for `_zone_as_seen` alone; as old as this object, as its zones are
         self._bare_zones: dict[str, World] = {}
         #: the zones with an NPC who waits for a flag
-        self._gated = tuple(zid for zid, zone in self.zones.items() if any(npc.requires_flags for npc in zone.npcs))
-        self._zone_locks = {zid: threading.Lock() for zid in self.zones}
+        leavers = {name for zone in self.zones.values() for npc in zone.npcs if npc.until_flags for name in names_of(npc)}
+        self._gated = tuple(zid for zid, zone in self.zones.items()        # (and where somebody who leaves one zone has a card of another)
+                            if any(npc.waits_for or npc.until_flags or leavers.intersection(names_of(npc)) for npc in zone.npcs))
+        self._zone_gates = {zid: _ZoneGate(self.zone_turns) for zid in self.zones}
+        #: which turns of a fight a writer is asked to tell (`Session.fight_written`): the host's to say
+        self.fight_written = "turns"
+        #: whether anything of the pack heals: a line that drinks it is the engine's to answer in every zone (`fighting.unhurt`)
+        self._heals = any(item.heals for zone in self.zones.values() for item in (zone.items or {}).values())
         self._player_locks = {pid: threading.Lock() for pid in self.players}
         self._removed_locks = weakref.WeakValueDictionary()
         #: who each id is, one who is being removed too: a new object for each `add_player`, so somebody who has the id of one who
@@ -1803,9 +1986,13 @@ class SharedWorld:
         self.notes: list[str] = []
         #: the players whose file may not hold what this world says (`PlayerFileUnknown`)
         self._unsettled: set[str] = set()
+        #: ... and of a write that asked to be told: what it meant to write, and whom to tell (`_write_player`)
+        self.unsure: dict[str, tuple] = {}
         #: the players whose file may still hold a turn that was never committed: it could not be written back. An open
         #: passes over that turn, but its words are there until the file is written again (`trim_history`)
         self._uncommitted: set[str] = set()
+        #: of each player, the engine's sentences that their last fights used (`Session.told_lately`): in no save, and gone with the player
+        self._told_lately: dict[str, list[str]] = {}
         #: the players being removed whose host part (`remove_player`'s `records`) was begun and did not finish: until it
         #: is done their id is nobody's. As this world saw it begin, or an open found it: a file read back may say it too
         #: (`_host_part_owed`)
@@ -1823,6 +2010,8 @@ class SharedWorld:
         self.removing: set[str] = set()
         # last, for nothing after it may fail: a save that is taken is given back by `close` alone
         store = _attach_memory(memory if memory is not False else None, self.zones, npc_tiers)
+        if store is not None:
+            self.notes.extend(vendor_warnings(store.policy, self.zones.values()))
         #: the save as this world has it (`SharedSave.claim`): one writable world of a save, for as long as it is open
         self.save = save.claim(self) if save is not None else None
         #: what this world changes anything under, until `close` ends it: its hold on the save, or, without one, a lease of its own
@@ -1846,15 +2035,25 @@ class SharedWorld:
         #: the memory the world plays with, or None; and the save's own when that is another one: nothing of it is recalled or
         #: recorded, and what is owed to it is done all the same (a deletion, a period that ends, a return to an older
         #: world). Both are changed only while this world is open (`_writing`), whoever has the store by then
+        self._gone_kept: tuple = (None, frozenset())                  # (`_gone_for_all`)
+        #: whether what the layer was made with, or read with, had events that were due: they are where they are due now, and the next write has it
+        self.caught_up = False
         self.memory, self._idle_memory = [LeasedMemory.of(kept, self._writing, self._looked_at) if kept is not None else None
                                           for kept in (store, idle)]
+        worlds = self._worlds_with_events(self.layer)
+        moves = settle(list(worlds.values()), self.layer.minute)     # a world just made, or read (a flag of an older pack, a stage that is
+        if moves:                                                     # shorter now): before anybody is told of it, or sets a flag
+            self._note_events(self.layer, worlds, moves)
+            self.layer.version += 1
+            self.caught_up = True
 
     # -- construction ------------------------------------------------------------------
 
     @classmethod
     def create(cls, zones: dict, save_dir=None, *, seed: int = 0, start_minute: int = 0, memory=None,
                pack_lock: dict | None = None, world_id: str | None = None,
-               npc_tiers: dict[str, str] | None = None, memory_pace: MemoryPace = MemoryPace()) -> "SharedWorld":
+               npc_tiers: dict[str, str] | None = None, memory_pace: MemoryPace = MemoryPace(),
+               weather_pace: WeatherPace = WeatherPace(), clock_rate: float | None = None, clock_step: int = 1, zone_turns: int = 1) -> "SharedWorld":
         """A new shared world over the zones of the pack. With `save_dir` the save is made there (it must hold no
         world.json yet, no single-player save, and no player save or memory either: `open` would take them for this
         world's) and its `world.json` written at once. The directory's exclusive lock is held from here to `close`
@@ -1864,6 +2063,10 @@ class SharedWorld:
         for a host that decides it, over what the pack says (`TierPolicy`: given explicitly); an NPC it does not name has
         its persona's, AMBIENT without one. It is no part of the save: a memory kept under a tier an NPC no longer has
         stays where it is, unread, and a deletion or a return to an older save still reaches it.
+        `weather_pace` (how often the weather may change) and `clock_rate` (how many minutes of the world go by in one of the
+        players': what a request says of how long it is until an hour of the day is in theirs) and `clock_step` (how many of
+        its minutes the host moves the clock at a time: an hour it passes over is not promised), which `open` and `import_save`
+        take too, are the host's: no part of the save, and they may be others at every open.
         `memory_pace` (`open` and `import_save` take it too) is the host's as well: no part of the save, and it may be
         another at every open."""
         if isinstance(start_minute, bool) or not isinstance(start_minute, int) or not 0 <= start_minute \
@@ -1891,7 +2094,7 @@ class SharedWorld:
             store, owned = _own_store(memory, save, zones, npc_tiers)
             layer = WorldLayer(minute=start_minute)
             world = cls(zones, seed=seed, layer=layer, memory=store, save=save, world_id=world_id, pack_lock=pack_lock,
-                        npc_tiers=npc_tiers, memory_pace=memory_pace)
+                        npc_tiers=npc_tiers, memory_pace=memory_pace, weather_pace=weather_pace, clock_rate=clock_rate, clock_step=clock_step, zone_turns=zone_turns)
             world._closes_memory = owned
             if save is not None:
                 save.write_world(world._world_json())
@@ -1907,7 +2110,8 @@ class SharedWorld:
     def open(cls, zones: dict, save_dir, *, memory=None, pack_lock: dict | None = None,
              accept_pack_change: bool = False,
              npc_tiers: dict[str, str] | None = None, verify=None, finish_removal=None,
-             memory_pace: MemoryPace = MemoryPace()) -> "SharedWorld":
+             memory_pace: MemoryPace = MemoryPace(), weather_pace: WeatherPace = WeatherPace(),
+             clock_rate: float | None = None, clock_step: int = 1, zone_turns: int = 1) -> "SharedWorld":
         """Load an existing shared world save (`world.json` and every `players/<id>.json`), its lock held from before it is
         read until the world is closed (`SharedSave.hold`: SaveError while another world has it open, in this process or
         another; the one it replaces is closed first), each checked against the pack: world flags are world-scope flags their zone declares, a shared flag one the manifest shares and its owner
@@ -1980,8 +2184,10 @@ class SharedWorld:
             if changes:                           # RFC-0002 §2.6: accepted, so what no zone declares any more goes
                 layer.world_flags, gone = _still_declared(worlds, layer.world_flags)
                 notes[:0] = [f"world flag {ref} is no longer declared: it is dropped" for ref in gone]
+                notes += _living_as_declared(worlds, layer)
             notes += _share_as_declared(worlds, layer)
             _check_layer(worlds, layer)
+            _check_living(worlds, layer)
             players: dict[str, PlayerState] = {}
             index = _Names(key=legacy_name_key)
             rolled, saves, removing, reshared, undone, owed = [], [], set(), 0, set(), set()
@@ -2042,9 +2248,10 @@ class SharedWorld:
             _days_as_the_clock_is(layer, zones)
             store, owned = _own_store(memory, save, zones, npc_tiers)
             world = cls(zones, seed=data["seed"], layer=layer, players=players, memory=store, save=save,
-                        npc_tiers=npc_tiers, memory_pace=memory_pace,
+                        npc_tiers=npc_tiers, memory_pace=memory_pace, weather_pace=weather_pace, clock_rate=clock_rate, clock_step=clock_step, zone_turns=zone_turns,
                         world_id=data["world_id"], pack_lock=pack_lock if pack_lock is not None else data["pack"])
-            world.notes += notes
+            world.notes[:0] = notes
+            older |= world.caught_up
             world.removing, world._owed = removing, owed
             world._whose.update((pid, object()) for pid in removing)
             if verify is not None:                # RFC-0003 §2.7: everything checked in memory before any write
@@ -2110,7 +2317,8 @@ class SharedWorld:
     @classmethod
     def import_save(cls, zones: dict, legacy_dir, save_dir, *, player_id: str, name: str | None = None,
                     memory=None, seed: int | None = None, pack_lock: dict | None = None,
-                    memory_pace: MemoryPace = MemoryPace()) -> "SharedWorld":
+                    memory_pace: MemoryPace = MemoryPace(), weather_pace: WeatherPace = WeatherPace(),
+                    clock_rate: float | None = None, clock_step: int = 1, zone_turns: int = 1) -> "SharedWorld":
         """Import a single-player save (`the-seed/save/v2`, or v1 wrapped as v2 by `SaveGame.read`) as a shared world
         of one player (RFC-0003 §2.4). The player's zone is the save's `current_zone`; the world clock is that zone's
         snapshot minute and the world's seed is its seed (or `seed` when given); the world's turn count is the save's
@@ -2163,7 +2371,13 @@ class SharedWorld:
                                     f"({failure.strerror or type(failure).__name__}): it is not imported") from None
                 data = SaveGame(legacy).read()
                 layer, personal, current, world_seed, turns, last_replies, minute, personal_shared, notes, \
-                    elapsed = _import_v2(zones, data, seed)
+                    elapsed, imported = _import_v2(zones, data, seed)
+                # Only at import do we know who set a world flag.
+                if any(layer.world_flags.get(zid) and not zone.trades_known for zid, zone in zones.items()):
+                    raise SaveError("the pack is incomplete: restore trades in zones with world flags before importing")
+                if pending_trades(zones, layer.world_flags, set(imported["once"]) if imported else set()) and not pack_complete(zones):
+                    raise SaveError("the pack is incomplete: restore all zones before importing a pending world reward")
+                bag = cls._bag_now(imported, zones, *cls._flags_of(personal, layer, all_theirs=True))
                 layer.version = 1
                 # what `open` refuses is never written: a single-player save holds two flags of one layer (its zones'
                 # own pairs, the world layer or this player's layer across zones) that exclude each other when each
@@ -2174,7 +2388,7 @@ class SharedWorld:
                                      cursor=0, shared_flags=personal_shared,
                                      visited=sorted(set(data["zones"]) - {current}) + [current],
                                      opening=None if data["zones"][current]["turn"] else current,
-                                     last_replies=last_replies)
+                                     last_replies=last_replies, living={} if bag is None else {BAG_KEY: bag})
                 _check_player(packed, layer, player, "the imported player")
                 sources = _memory_places(legacy) if _has_memory(legacy) else []
                 target = place.hold()                    # only now: a save that is refused leaves nothing there, not even
@@ -2200,9 +2414,9 @@ class SharedWorld:
             store, owned = _own_store(memory, target, zones)
             world = cls(zones, seed=world_seed, layer=layer, players={player_id: player}, memory=store, save=target,
                         world_id=_world_id_of(zones), pack_lock=pack_lock if pack_lock is not None else {"files": {}},
-                        memory_pace=memory_pace)
+                        memory_pace=memory_pace, weather_pace=weather_pace, clock_rate=clock_rate, clock_step=clock_step, zone_turns=zone_turns)
             world._closes_memory = owned
-            world.notes += notes
+            world.notes[:0] = notes
             target.write_player(player.to_json())
             target.write_world(world._world_json())      # last: a world.json is an import that finished
             with contextlib.suppress(OSError):           # (the next open takes away a mark that stayed)
@@ -2397,6 +2611,9 @@ class SharedWorld:
             state = self._read_player_back(player_id)
             if state is None:
                 return False
+            meant, known = self.unsure.pop(player_id, (None, None))
+            if known is not None:
+                known(state.to_json() == meant)
             # a file still of an earlier version was not written: what `open` made of it holds, with what the host gave
             # (`adopt_player`), which that file does not have
             if player_id in self.players and not (state.older and self.players[player_id].older):
@@ -2458,21 +2675,161 @@ class SharedWorld:
             layer = self.committed_view().layer
         return speakable(self._zone_as_seen(state.zone_id, state, layer))
 
+    def _world_of(self, zone, minute: int = 0) -> World:
+        """A zone at a minute of this world's clock."""
+        return self._paced(World(zone, seed=self.seed, start_minute=minute))
+
+    def _paced(self, world: World) -> World:
+        """`world` with what this one was given of the host's: every zone that is asked or played goes through here, so what a
+        turn is told and what a host shows are of one pace."""
+        world.weather_pace, world.clock_rate, world.clock_step = self.weather_pace, self.clock_rate, self.clock_step
+        world.inns = self._inns
+        return world
+
+    def hour(self, zone_id: str, layer: WorldLayer | None = None) -> World:
+        """A zone at the world layer's minute, as a turn there has it: its phase, its weather, and how long until the next
+        phases. For a host that shows them: what it shows is then what a request says. (`zone_now`: a weather that was given to the
+        day, or that an event brings, goes over the one drawn.)"""
+        return self.zone_now(zone_id, layer)
+
     def _zone_as_seen(self, zone_id: str, state: PlayerState, layer: WorldLayer) -> World:
         """A zone with the flags that hold in it for one player: to be asked, never played."""
         bare = self._bare_zones.get(zone_id)
         if bare is None:                          # (two at once make it twice, alike)
-            bare = self._bare_zones[zone_id] = World(self.zones[zone_id])
+            bare = self._bare_zones[zone_id] = self._world_of(self.zones[zone_id])
         zone = copy.copy(bare)                    # its flags are this call's; the rest is only read
         zone.flags = set(layer.world_flags.get(zone_id, ())) | set(state.personal_flags.get(zone_id, ()))
         zone.shared_flags = set(layer.shared_flags) | set(state.shared_flags)
+        zone.minute = layer.minute
+        zone.hold_living(self._living_of(state, layer, zone_id))
         return zone
 
-    def _absent(self, state: PlayerState, layer: WorldLayer) -> set[str]:
-        """What the NPCs of any zone who do not appear to the player, by these two layers, are called (RFC-0004 §2.4: whom the
-        opening card keeps back too)."""
-        zones = [(self._zone_as_seen(zid, state, layer), zid == state.zone_id) for zid in dict.fromkeys((*self._gated, state.zone_id))]
-        return names_absent((zone.zone.npcs, zone.ref_is_set, here) for zone, here in zones)
+    def fight_of(self, state: PlayerState, layer: WorldLayer | None = None) -> dict | None:
+        """The fight a player is in, as a page may show it (`theseed.session.fighting.view`), or None; `state` and `layer` as the caller read them."""
+        if "fight" not in state.living:
+            return None
+        return fighting.view(self._zone_as_seen(state.zone_id, state, layer or self.layer))
+
+    def hunts_of(self, state: PlayerState, layer: WorldLayer | None = None) -> list[dict] | None:
+        """Whom a player may fight in a scene now, as a page may show it (`theseed.session.hunting.shown`); None in a zone where nobody can be fought."""
+        return hunting.shown(self._zone_for(state, layer or self.layer, None)) if self.zones[state.zone_id].foes else None
+
+    def quarry(self, state: PlayerState, name: str, layer: WorldLayer | None = None) -> "hunting.Quarry | None":
+        """The one of them who is called `name`, for a host that is to say later that they were beaten (`hunted`)."""
+        return hunting.quarry(self._zone_for(state, layer or self.layer, None)).get(name)
+
+    def hunted(self, player_id: str, zone_id: str, foe_id: str, seed: int, known=None) -> dict | None:
+        """The player has beaten a foe of that zone in a scene: they are given what it leaves (`hunting.left_by`), and what that was is told as of a
+        turn (`gave`, `got`, `left`); None, and nothing written, when it leaves them nothing today. Whether they did is the host's to
+        judge, and so is `seed`: one drawn for this fight, told to nobody, and the same when it is asked again (how many a foe leaves goes by it). One write of their file, as of a move (`enter`): no turn, no event, no flag, and the commit mark and the rollback copy stay as they are.
+        PlayerFileUnknown with the player in `unsure`: whether they were given it is not known yet; `known(told)` is called once it is, with what
+        this would have given back, or None when nothing was written."""
+        self._require_zone(zone_id)
+
+        def left(world: World) -> tuple[dict, dict] | None:
+            dealt = hunting.left_by(world, foe_id, seed)
+            return None if dealt is None else (dealt.bag, told_of_trade(dealt, world.zone))
+        return self._bag_changed(player_id, left, known, zone_id)
+
+    def _bag_changed(self, player_id: str, change, known=None, zone_id: str | None = None) -> dict | None:
+        """One write of a player's file, as of a move (`enter`), for what changes in their bag outside of any turn: `change(world)` gives the bag after it and what is
+        told of it, or None, and nothing is written. What `hunted` says of a write that fails holds of every one."""
+        lock = self._hold_to_play(player_id)
+        try:
+            with self._changing():
+                new = self.players[player_id].copy()
+                changed = change(self._zone_as_seen(zone_id or new.zone_id, new, self.layer))
+                if changed is None:
+                    return None
+                new.living = {**new.living, BAG_KEY: changed[0]}
+                new.state_version += 1
+                self._write_player(new, known and (lambda written: known(changed[1] if written else None)))
+                return changed[1]
+        finally:
+            lock.release()
+
+    def drank(self, player_id: str, drink: str, at: int, kept: int) -> bool:
+        """The player has drunk something that heals in a scene: one is gone from their bag, the first of the pack that they have, and in the same write it is kept that `drink` took it
+        (`theseed.world.bag.drunk`; `at`: the host's seconds). False, and nothing written, when they have none. Whoever is to ask again asks `has_drunk` first. (Whether it did them good is the scene's: nobody
+        is hurt in the world but in a fight of the text.)"""
+        def gone(world: World) -> tuple[dict, dict] | None:
+            key = next((key for key, item in (world.zone.items or {}).items() if item.heals and has(world.bag, key)), None)
+            return None if key is None else (drunk(world.bag, key, drink, at, kept, heals=world.zone.items[key].heals), {})
+        return self._bag_changed(player_id, gone) is not None
+
+    @staticmethod
+    def has_drunk(state: PlayerState, drink: str) -> bool:
+        """Whether this drink is in the player's file already."""
+        return BAG_KEY in state.living and has_drunk(state.living[BAG_KEY], drink)
+
+    @staticmethod
+    def drink_healing(state: PlayerState, drink: str) -> int | None:
+        return drink_healing(state.living[BAG_KEY], drink) if BAG_KEY in state.living else None
+
+    def went_down(self, player_id: str) -> bool:
+        """The player went down in a scene: the good of a night at an inn is over (`theseed.world.bag.worn_off`). False: there was none, and nothing is written."""
+        def over(world: World) -> tuple[dict, dict] | None:
+            had = world.bag
+            bag = worn_off(self._inns, had, world.minute)
+            return None if bag is had else (bag, {})
+        return self._bag_changed(player_id, over) is not None
+
+    def on_the_road(self, state: PlayerState, layer: WorldLayer | None = None) -> dict | None:
+        """What a scene may know of what a player has with them, by names and numbers: `potion`, the first thing of the pack that heals of those they have (else the first
+        there is, with none `left`; None: nothing heals); `hand`, what they hold ("": nothing; None: the pack has no weapons); `rest`, with whom they slept last ("": the pack names nobody) and
+        for how many minutes of theirs more it does them good (0: no more; None: nowhere yet), and a mark of that `night`. None in a world that keeps no count."""
+        world = self._zone_as_seen(state.zone_id, state, layer or self.layer)
+        items, bag = world.zone.items, world.bag
+        if items is None:
+            return None
+        heals = sorted((item for item in items.values() if item.heals), key=lambda item: not has(bag, item.id))
+        held, rest = wielded(world), night(self._inns, bag, world.minute)
+        if rest is not None:
+            zone_id, npc, _ = self._inns[rest[0]]
+            rest = {"npc": next((one.name for one in self.zones[zone_id].npcs if one.id == npc), ""), "zone": zone_id,
+                    "left": (world.real_minutes(rest[1]) or rest[1]) if rest[1] else 0, "night": rest[2]}
+        return {"potion": {"name": heals[0].name, "left": has(bag, heals[0].id), "heals": heals[0].heals} if heals else None,
+                "hand": held.name if held is not None else "" if any(item.weapon is not None for item in items.values()) else None, "rest": rest}
+
+    def fight_choices(self, state: PlayerState) -> list[str]:
+        return fighting.alternatives(self._zone_for(state, self.layer, None))
+
+    def fight_turn(self, state: PlayerState, line: str) -> str | None:
+        """Whether a line of a player is a turn that needs no place among those who wait for a model: a turn of a fight ("model" when a writer is to tell
+        it, "engine" when the engine does), or a drink nobody needs ("engine"). For an unclear combat order, why not (`fighting.NO_ROUND`); None for any other. Nothing is played."""
+        if not self._heals and not self.zones[state.zone_id].foes:
+            return None
+        world = self._zone_for(state, self.layer, None)
+        on = world.fighting()
+        if on is None:
+            if world.foes and fighting.begins(world, line) is not None:
+                return "model" if self.fight_written != "none" else "engine"
+            if fighting.unclear(world, line):
+                return "fight_move"
+            return "engine" if fighting.unhurt(world, line) is not None else None
+        did, drunk, why = fighting.in_fight(world, line)
+        if did is None:
+            return why
+        hero = fighting.fighter(world, line)
+        done = combat.play(*on, hero, did, drunk)
+        wants = self.fight_written != "none" and (done.end is not None or self.fight_written == "turns" and fighting.turning(on[0], done, on[1], hero))
+        return "model" if wants else "engine"
+
+    def _zone_for(self, state: PlayerState, layer: WorldLayer, txn: "_TurnTxn | None") -> "_SharedZoneWorld":
+        """A player's zone as a turn of theirs has it, by these two layers."""
+        world = _SharedZoneWorld(self.zones[state.zone_id], seed=self.seed, layer=layer, player=state, txn=txn,
+                                 world_pairs=self._world_pairs, ref_scopes=self._ref_scopes,
+                                 player_pairs=self._player_pairs, away=functools.partial(self._away, state),
+                                 living=self._living_of(state, layer, state.zone_id, txn.helpers if txn else ...))
+        self._paced(world)
+        return world
+
+    def _away(self, state: PlayerState, layer: WorldLayer) -> tuple[set[str], set[str]]:
+        """What the NPCs of any zone are called who do not appear to the player yet, by these two layers (RFC-0004 §2.4: whom the
+        opening card keeps back too), and those who have left."""
+        zones = [(zone.zone.npcs, zone.ref_is_set, zid == state.zone_id) for zid in dict.fromkeys((*self._gated, state.zone_id))
+                 for zone in [self._zone_as_seen(zid, state, layer)]]
+        return names_absent(zones), names_gone(zones)
 
     def _write_accepted(self, players: list[PlayerState], before: dict) -> None:
         """(an open that accepted a pack change) Write the players who lost a flag the pack no longer declares, then
@@ -2503,12 +2860,13 @@ class SharedWorld:
         if left is not None:
             self.notes.append(f"{left}; a player's deletion is not done until they are")
 
-    def _write_player(self, new: PlayerState) -> None:
+    def _write_player(self, new: PlayerState, known=None) -> None:
         """(the player's lock and the world lock held) Write and install a player state that is no turn's (RFC-0003 §2.7:
         one file, neither the commit mark nor `previous` touched by it). A write that fails is judged by the file, read
         back: it holds the new state (replaced before the error came), and the change is done; it holds the one before,
         and the failure is raised; it cannot be read, and the player is held still (PlayerFileUnknown). An interrupt is
-        raised as it was, the world's state set by the file all the same."""
+        raised as it was, the world's state set by the file all the same. `known(written)` is called once, when it was not known
+        and the file can be read again: before anything else of the player's is changed (`settle_player`), under the world lock."""
         if self.save is not None:
             self.save.check_player(new.to_json())        # one that could never be written fails before the file is touched
             self._write_world_first(self.layer)
@@ -2521,6 +2879,8 @@ class SharedWorld:
                 if not isinstance(failure, Exception):
                     raise
                 if not settled:
+                    if known is not None:
+                        self.unsure[new.player_id] = new.to_json(), known
                     raise PlayerFileUnknown(f"whether the file of player {new.player_id!r} was written is not known "
                                             f"({type(failure).__name__}, and it could not be read back)") from None
                 if new.player_id in self._uncommitted or self.players[new.player_id].to_json() != new.to_json():
@@ -2573,8 +2933,9 @@ class SharedWorld:
             clash = _clash(self.players.values(), player_id, name)
             if clash is not None:
                 raise SharedWorldError(clash)
+            bag = self._bag_now(None, self.zones, {}, {})
             state = PlayerState(player_id, name, zone_id, world_version=self.layer.version,
-                                cursor=self.layer.last_seq(), visited=[zone_id], opening=zone_id)
+                                cursor=self.layer.last_seq(), visited=[zone_id], opening=zone_id, living={} if bag is None else {BAG_KEY: bag})
             if self.save is None:
                 self._came_in(state, left)
                 return state
@@ -2700,6 +3061,52 @@ class SharedWorld:
             self.needs_reopen = was
             return there
         return None
+
+    @staticmethod
+    def _bag_now(bag: dict | None, zones: dict, theirs: dict, held: dict, *, fights=(), helpers=()) -> dict | None:
+        """The bag of a player (None: nobody kept count of it yet) as the pack is now (`theseed.world.bag.caught_up`, by the flags they set and
+        those that hold); as it was in a world that keeps no count. (The items, and what somebody new has, are the pack's: the same in every
+        zone.)"""
+        return bag if next(iter(zones.values())).items is None else caught_up(bag, zones, theirs, held, multiplayer=True, fights=fights, helpers=helpers)
+
+    @staticmethod
+    def _flags_of(personal: dict, layer: WorldLayer, *, all_theirs: bool = False) -> tuple[dict, dict]:
+        """(the flags a player set, every flag that holds for them), by zone. Who set a flag of the world nobody wrote down, so it is not
+        theirs; in a game of one it was nobody else (`all_theirs`)."""
+        held = {zid: set(personal.get(zid, ())) | set(layer.world_flags.get(zid, ())) for zid in {*personal, *layer.world_flags}}
+        return held if all_theirs else personal, held
+
+    def _bag_helpers(self, state: PlayerState):
+        """Capture immutable player references with the layer, only for pending rewards."""
+        bag = state.living.get(BAG_KEY)
+        if not state.personal_flags or not pending_trades(self.zones, state.personal_flags, set(bag["once"]) if bag else set()):
+            return None
+        with self._state_lock:
+            return tuple((p.personal_flags, p.zone_id, p.living.get("fight"))
+                         for p in self.players.values() if p.player_id != state.player_id)
+
+    def _living_of(self, state: PlayerState, layer: WorldLayer, zone_id: str, helpers=...) -> dict:
+        """What a zone does by itself and what the player keeps of it, as their turn there begins: with their bag as the pack is now."""
+        living = {**layer.living.get(zone_id, {}), **state.living_in(zone_id)}
+        if helpers is ...:
+            helpers = self._bag_helpers(state)
+        if helpers is None and BAG_KEY in living:
+            return living
+        if (bag := self._bag_now(living.get(BAG_KEY), self.zones, *self._flags_of(state.personal_flags, layer),
+                                 fights={state.zone_id: living.get("fight")}, helpers=helpers or ())) is not None:
+            living[BAG_KEY] = bag
+        return living
+
+    def bag_of(self, state: PlayerState) -> dict | None:
+        """What a player has, as they are shown it (`theseed.world.bag.listed`); None in a world that keeps no count. One whose file was
+        written before anybody counted, or before the pack had a trade for a quest they are in, has what is made up for them
+        (`_bag_now`): their next turn writes it."""
+        zone = self.zones[state.zone_id]
+        if zone.items is None:
+            return None
+        with self._state_lock:
+            layer, helpers = self.layer, self._bag_helpers(state)
+        return listed(zone, self._living_of(state, layer, state.zone_id, helpers)[BAG_KEY])
 
     def enter(self, player_id: str, zone_id: str, *, direct: bool = False) -> PlayerState:
         """Move a player to another zone of the world. One write of their file (RFC-0004 §2.4) changes where they are, the
@@ -2833,9 +3240,11 @@ class SharedWorld:
             self._removed_locks[player_id] = lock       # reused only while somebody still holds it
         self._uncommitted.discard(player_id)
         self.players.pop(player_id, None)
+        self._told_lately.pop(player_id, None)
         self._whose.pop(player_id, None)
         self.removing.discard(player_id)
         self._unsettled.discard(player_id)
+        self.unsure.pop(player_id, None)
         self.unmigrated.discard(player_id)
         self._owed.discard(player_id)
         self._host_done.discard(player_id)
@@ -3025,17 +3434,168 @@ class SharedWorld:
             if old.minute + minutes > MAX_WORLD_NUMBER or old.version >= MAX_WORLD_NUMBER:
                 raise SharedWorldError("the world clock cannot move that far")
             new = old.copy()
-            new.version = old.version + 1
             new.minute = old.minute + minutes
+            try:
+                self._run_events(new, old.minute)
+            except ValueError as failure:
+                raise SharedWorldError(str(failure)) from None
+            self._install(new, "the clock move")
+
+    # -- events ------------------------------------------------------------------------
+
+    def _worlds_with_events(self, layer: WorldLayer) -> dict[str, World]:
+        """The zones that have events, and those of which something is kept: one event is on at a time in all of them, and the next one rests
+        after the last, whether or not the pack still has that; and what is kept of a day that is over goes (`World.living_state`)."""
+        return {zid: self.zone_now(zid, layer) for zid, zone in self.zones.items() if zone.events or layer.living.get(zid)}
+
+    def _run_events(self, layer: WorldLayer, before: int, zone_id: str = "", flags=(), counted: dict | None = None) -> tuple[bool, dict | None]:
+        """(of a layer that is about to be written) Bring the events of the world from the minute `before` to the layer's
+        (`theseed.world.living.run_events`), with the flags the layer holds; `flags` are those a player set in the zone `zone_id` in the
+        commit it is of, and `counted` the counts that player is in (`World.counted`). What a stage announces goes into the world's log,
+        for everybody. (Whether an event took a step, `counted` as it is then.)"""
+        worlds = self._worlds_with_events(layer)
+        if not worlds:
+            return False, counted
+        check_leap(worlds.values(), layer.minute - before)
+        if zone_id in worlds:
+            counted = count_flags(worlds[zone_id], flags, counted)
+        moves = run_events(list(worlds.values()), before, layer.minute)
+        self._note_events(layer, worlds, moves)
+        return bool(moves), counted
+
+    def _note_events(self, layer: WorldLayer, worlds: dict[str, World], moves) -> None:
+        for zid, world in worlds.items():
+            layer.set_living(zid, world.zone_living())
+        for move in moves:                        # each at its own minute, and naming nobody who does not appear to everybody yet
+            if move.stage is not None and move.stage.announce:
+                line = move.stage.announce
+                if not self.everybody(move.world.zone_id, layer).line(line):
+                    line = f"{move.world.zone.name}發生了變化"
+                layer.add_event("world", EVENT_KIND, line, minute=move.at)
+
+    def _scope_in(self, world: World, flag: str) -> str:
+        return self._ref_scopes.get(flag, "player") if "/" in flag else world.rule_scope(flag)
+
+    def everybody(self, zone_id: str, layer: WorldLayer) -> Reader:
+        """Who reads what is published (an announcement, the world's log, a summary), by the world layer given: everybody, those too who
+        were never in the zone it is of. No flag counts for them as set, so nobody is told of a quest that waits for one; they know nobody who
+        waits for a flag anywhere, nor whom a flag of one player ends, for to some they are there and to some not, nor who has left for
+        everybody and is nowhere else. Of an event they know what it came to already."""
+        gone = self._gone_for_all(layer)
+        living = layer.living.get(zone_id, {})
+
+        def came(refs) -> bool:
+            on, past = living.get("event"), living.get("past", {})
+            through = {event_id: some["through"] for event_id, some in past.items()}
+            if on is not None:
+                through[on["id"]] = [*through.get(on["id"], ()), *on["through"]]
+            return any(ref.partition("/")[0] in through and ref.partition("/")[2] in ("", *through[ref.partition("/")[0]]) for ref in refs)
+        world = self._worlds[zone_id]
+        declared = {flag for quest in world.zone.quests for flag in quest.flags} | set(world.shared_declared)
+        return Reader(self._waiting, gone, lambda flag: False, declared, came)
+
+    def _gone_for_all(self, layer: WorldLayer) -> frozenset[str]:
+        """What those are called of whom nothing is published for they have left, or may have (`everybody`); looked up once for a layer, which
+        is replaced whole and never changed once anybody may ask."""
+        kept, gone = self._gone_kept
+        if kept is not layer:
+            gone, there = set(), set()
+            for zid, world in self._worlds.items():
+                held = layer.world_flags.get(zid, ())
+                for npc in world.npcs:
+                    left = any(flag in (layer.shared_flags if "/" in flag else held) for flag in npc.until_flags)
+                    (gone if left else there).update(names_of(npc))
+            gone = frozenset(self._one_by_one | (gone - there))
+            self._gone_kept = (layer, gone)
+        return gone
+
+    def _change_event(self, change) -> None:
+        """(a host's) Write what `change(the worlds of the zones with events, by id)` makes of the event of the world: it gives the move."""
+        with self._changing():
+            new = self.layer.copy()
+            worlds = self._worlds_with_events(new)
+            try:
+                move = change(worlds)
+            except SharedWorldError:
+                raise
+            except ValueError as failure:
+                raise SharedWorldError(str(failure)) from None
+            moves = [move, *run_events(list(worlds.values()), new.minute, new.minute, begin=False)]
+            self._note_events(new, worlds, moves)
+            self._install(new, "the event")
+
+    def start_event(self, zone_id: str, event_id: str) -> None:
+        """The host begins an event of a zone now, whatever it waits for by itself (`starts`, `rest_minutes`), for everybody.
+        SharedWorldError when an event is on in any zone, the zone has none of that id, or it was here and does not come again."""
+        self._require_zone(zone_id)
+
+        def begin(worlds: dict[str, World]) -> Move:
+            if any(world.event is not None for world in worlds.values()):
+                raise ValueError("an event is on already: one at a time")
+            world = worlds.get(zone_id)
+            event = world.events.get(event_id) if world is not None else None
+            if event is None:
+                raise ValueError("this zone has no such event")
+            if event_id in world.past and not event.repeatable:
+                raise ValueError("that event was here already, and it is not one that comes again")
+            return begin_event(world, event, world.minute)
+        self._change_event(begin)
+
+    def stop_event(self, meant=None) -> None:
+        """The host stops the event that is on, wherever and at whatever stage it is (`theseed.world.living.stop_event`): it goes to
+        its next stage that closes, or is over. SharedWorldError when none is on. `meant(zone id, the event as the world keeps it)`, when
+        given, says whether the one that is on is the one the host saw: it is asked in the very change that stops it, the world lock held
+        (so it takes no lock and only compares), and any other, or none, is EventChanged and is left as it is."""
+        def stop(worlds: dict[str, World]) -> Move:
+            on = next((world for world in worlds.values() if world.event is not None), None)
+            if meant is not None and (on is None or not meant(on.zone_id or "", dict(on.event))):
+                raise EventChanged("the event the command was given for is not on any more, or was stopped already")
+            if on is None:
+                raise ValueError("no event is on")
+            return stop_event(on, on.minute)
+        self._change_event(stop)
+
+    def _install(self, new: WorldLayer, what: str) -> None:
+        """(the world lock held) The host's change of the world layer: `new`, its version raised, is written and is the layer from
+        then on, or the one before stays (`advance_clock` says how a write that fails is judged)."""
+        old = self.layer
+        if old.version >= MAX_WORLD_NUMBER:
+            raise SharedWorldError("the world has counted as many changes as it can")
+        new.version = old.version + 1
+        try:
+            if self.save is not None:             # (whoever reads `layer` meanwhile, without the lock, reads what is on the disk)
+                self.save.write_world(self._world_json(new))
             self.layer = new
-            if self.save is not None:
-                try:
-                    self.save.write_world(self._world_json(new))
-                except BaseException as failure:
-                    if self._settle_world_write(failure, new, old, "the clock move") \
-                            and isinstance(failure, Exception):
-                        return                    # world.json holds the new clock: the move is done
-                    raise
+        except BaseException as failure:
+            if not self._settle_world_write(failure, new, old, what):
+                raise
+            self.layer = new                      # world.json holds the new layer: the change is done
+            if not isinstance(failure, Exception):
+                raise
+
+    def zone_now(self, zone_id: str, layer: WorldLayer | None = None) -> World:
+        """A zone as the world layer has it (the one given, else the one committed), with no player's part: to be asked for its
+        clock, its weather and what it does by itself, never played."""
+        self._require_zone(zone_id)
+        layer = self.committed_view().layer if layer is None else layer
+        world = self._world_of(self.zones[zone_id], layer.minute)
+        world.flags, world.shared_flags = set(layer.world_flags.get(zone_id, ())), set(layer.shared_flags)
+        world.hold_living(layer.living.get(zone_id, {}))
+        return world
+
+    def set_weather(self, zone_id: str, day: int, weather: str | None) -> None:
+        """The host gives a day, counted from 1 as a request counts them, a weather of a zone, or takes it back with None: this day
+        or one to come. It goes over what the pack gives that day, for everybody, and is written as a move of the clock is
+        (`advance_clock`). SharedWorldError when the zone has no such weather or the day is over."""
+        with self._changing():
+            world = self.zone_now(zone_id, self.layer)
+            try:
+                world.set_weather(day - 1 if isinstance(day, int) and not isinstance(day, bool) else day, weather)
+            except ValueError as failure:
+                raise SharedWorldError(str(failure)) from None
+            new = self.layer.copy()
+            new.set_living(zone_id, world.zone_living())
+            self._install(new, "the weather")
 
     def wait(self, player_id: str, minutes: int) -> list[str]:
         """A player's wait: the world clock is the server's, an individual player's wait does not fast-forward it
@@ -3053,15 +3613,24 @@ class SharedWorld:
         audience = f"player:{player_id}"
         with self._state_lock:
             self._require_player(player_id)
-            return [_public_event(e) for e in self.layer.events if audience_visible(e["audience"], audience)]
+            return self._read_now(e for e in self.layer.events if audience_visible(e["audience"], audience))
 
     def unseen_events(self, player_id: str) -> list[dict]:
         """The world events the player has not read yet: the visible events past their cursor."""
         audience = f"player:{player_id}"
         with self._state_lock:
             cursor = self._require_player(player_id).cursor
-            return [_public_event(e) for e in self.layer.events
-                    if e["seq"] > cursor and audience_visible(e["audience"], audience)]
+            return self._read_now(e for e in self.layer.events if e["seq"] > cursor and audience_visible(e["audience"], audience))
+
+    def _read_now(self, events) -> list[dict]:
+        """World events as a view gives them (`_public_event`), a line an event announced as everybody may read it now (`announced`)."""
+        return [{**_public_event(e), "text": self.announced(e["text"], self.layer)} if e["kind"] == EVENT_KIND else _public_event(e)
+                for e in events]
+
+    def announced(self, line: str, layer: WorldLayer) -> str:
+        """A line an event of the pack announced some time (`Stage.announce`), as everybody may read it by the world layer given: the pack,
+        or the world, may have changed since, and then one that names somebody not everybody knows says no more than that something did."""
+        return line if self.everybody(next(iter(self.zones)), layer).line(line) else "世界發生了變化"
 
     def flags_for(self, player_id: str) -> set[str]:
         """The flags one player currently sees in their zone: its world-scope flags and their own personal flags."""
@@ -3074,20 +3643,22 @@ class SharedWorld:
 
     def _snapshot_after(self, player: PlayerState, layer: WorldLayer) -> dict:
         zone = self.zones[player.zone_id]
-        world = World(zone, seed=self.seed, start_minute=layer.minute)
+        world = self._world_of(zone, layer.minute)
         zid = world.zone_identity()[1] or ""
         world.flags = set(layer.world_flags.get(zid, ())) | set(player.personal_flags.get(zid, ()))
         world.shared_flags = set(layer.shared_flags) | set(player.shared_flags)
         world.last_reply = player.last_replies.get(zid, "")
+        world.hold_living(self._living_of(player, layer, zid))
         return world.snapshot()
 
     # -- a turn ------------------------------------------------------------------------
 
     def act(self, player_id: str, player_input: str, models=None, *, plan: bool = True, attempts: int = 2,
             history_turns: int = 6, minutes_per_turn: int = 5, commit_check=None,
-            character: dict | None = None, withheld=(), elsewhere=None) -> TurnResult:
+            character: dict | None = None, withheld=(), elsewhere=None, again=None, staged=None, check_flags: bool = False,
+            aside: str | None = None, may_ask=None) -> TurnResult:
         """Play one turn for `player_id` on `player_input` with the text `models` (as `Session` takes them). At most one
-        turn per player at a time (`PlayerBusy`); turns in one zone run one after another (that zone's queue), zones in
+        turn per player at a time (`PlayerBusy`); in one zone `zone_turns` run at a time (1: one after another), zones in
         parallel. Returns the `TurnResult` (`Session.act`'s, its notes carrying the revalidation and the rollback when
         they happened). The world clock does not move: `advance` is never passed. An input longer than
         MAX_PLAYER_INPUT_CHARS, or `history_turns` past MAX_HISTORY_TURNS (what a player save keeps), is refused
@@ -3116,7 +3687,25 @@ class SharedWorld:
 
         `elsewhere` are the ids of the zones a request may say are there, though not here, when the player names one
         (None: every zone of the world): a host that keeps a zone closed leaves it out, and its name is then as any other
-        that is written nowhere."""
+        that is written nowhere.
+
+        `again` is asked when the turn did not hold any more at its commit, for the world had changed meanwhile (another
+        turn established the flag it was to establish, say): True, and it is played once more on the world as it is by
+        now, its models told so (`SEC_MEANWHILE`), and that ends it. The host says whether there is time. None: it is
+        discarded, as it always was.
+
+        `aside` is what `fight_turn` said of the line ("model" or "engine", which asks no model whatever the round): the turn is then played beside those of the
+        zone, however many are, for it asks at most one model once and touches nothing of theirs: no NPC, no memory, not the end of a day. A line that
+        is no such turn is not played.
+
+        `may_ask` is asked right before a writer is, for a turn of a fight: False, and the engine tells it. The host counts by it what all fights ask for,
+        whatever a line had been taken for when it was sent (somebody else may have brought the foe there since).
+
+        `staged` says where NPCs of the zone stand in a picture the host shows, and what they do there: their name -> one line
+        of the host's own words (never a player's), told to the models as background (`Session.staged`).
+
+        `check_flags`: whether a flag is asked of once more before it is established (`Session.check_flags`), of the Decision model
+        of `models`."""
         if not isinstance(player_input, str):
             raise SharedWorldError("player_input must be text")
         if len(player_input) > MAX_PLAYER_INPUT_CHARS:
@@ -3126,35 +3715,65 @@ class SharedWorld:
                 or not 0 <= history_turns <= MAX_HISTORY_TURNS:
             raise SharedWorldError(f"history_turns is a whole number from 0 to {MAX_HISTORY_TURNS} (what a player save "
                                    "keeps)")
+        withheld, elsewhere = frozenset(withheld), None if elsewhere is None else frozenset(elsewhere)    # (read once: the turn may be played twice)
         lock = self._hold_to_play(player_id)
         try:
             with self._state_lock:
                 self._require_open()
                 zone_id = self.players[player_id].zone_id
-            with self._zone_locks[zone_id]:
-                return self._act_in_zone(player_id, player_input, models, plan, attempts, history_turns,
-                                         minutes_per_turn, commit_check, character, frozenset(withheld),
-                                         None if elsewhere is None else frozenset(elsewhere))
+            meanwhile, staged, budget, undone = None, dict(staged or {}), RecallBudget(), set()       # (of the turn, however often it is played)
+            while True:
+                alone = aside is None and self.day_owed(zone_id)
+                with self._zone_gates[zone_id].enter(alone) if aside is None else contextlib.nullcontext():
+                    played = self._act_in_zone(
+                        player_id, player_input, models, plan, attempts, history_turns, minutes_per_turn, commit_check, character,
+                        withheld, elsewhere, alone, meanwhile, staged, budget, check_flags, undone, aside, may_ask)
+                if played is None:                # a day ended there, or was handled, while the turn waited for its place
+                    continue
+                result, overtaken = played
+                if overtaken is None or meanwhile is not None or again is None or not again():
+                    return result
+                meanwhile = overtaken
         finally:
             lock.release()
 
+    def day_owed(self, zone_id: str, layer: WorldLayer | None = None) -> bool:
+        """Whether the next turn in a zone handles the end of a day there, for which it has the zone to itself. (Read without
+        a lock: a layer is replaced whole, never changed.)"""
+        layer = layer or self.layer
+        today = layer.minute // max(1, _zone_cycle_minutes(self.zones[zone_id]))
+        return self.memory_pace.due(today, min(layer.consolidated_days[zone_id], today))
+
     def _act_in_zone(self, player_id: str, player_input: str, models, plan: bool, attempts: int, history_turns: int,
                      minutes_per_turn: int, commit_check=None, character: dict | None = None,
-                     withheld: frozenset[str] = frozenset(), elsewhere: frozenset[str] | None = None) -> TurnResult:
+                     withheld: frozenset[str] = frozenset(), elsewhere: frozenset[str] | None = None,
+                     alone: bool = True, meanwhile: Meanwhile | None = None,
+                     staged: dict[str, str] | None = None, budget: RecallBudget | None = None,
+                     check_flags: bool = False, undone: set[str] | None = None,
+                     aside: str | None = None, may_ask=None) -> tuple[TurnResult, Meanwhile | None] | None:
+        """(the turn, None or, for one the world had overtaken by its commit, what of it did not hold any more); None for a
+        turn that has the zone to itself (`alone`) without need, or needs it and has not: nothing was done. `meanwhile`:
+        that of the turn before, when this is it played again, and `undone` the flags it was found not to do (`Session.undone`)."""
         with self._state_lock:
             self._require_open()
             layer = self.layer
             base = self.players[player_id].copy()
-        txn = _TurnTxn(self, player_id, base, layer, commit_check)
-        world = _SharedZoneWorld(self.zones[base.zone_id], seed=self.seed, layer=layer, player=base, txn=txn,
-                                 world_pairs=self._world_pairs, ref_scopes=self._ref_scopes,
-                                 player_pairs=self._player_pairs, absent=functools.partial(self._absent, base))
+            txn = _TurnTxn(self, player_id, base, layer, commit_check)
+        if aside is None and self.zone_turns > 1 and alone != self.day_owed(base.zone_id, layer):
+            return None
+        world = self._zone_for(base, layer, txn)
         world.elsewhere = tuple(zone.name for zid, zone in self.zones.items()
                                 if zid != world.zone_key and (elsewhere is None or zid in elsewhere))
         world.people = self._people
+        world.meanwhile = meanwhile
         session = self._session_for(world, base, layer, models, plan, attempts, history_turns, minutes_per_turn)
         session.opening_due = base.opening == base.zone_id
         session.character = character      # the host's account of the player's character (the writer is told it)
+        session.staged = staged or {}
+        session.recall_budget = budget
+        session.check_flags, session.undone = check_flags, undone
+        session.fight_written, session.aside = "none" if aside == "engine" else self.fight_written, aside is not None
+        session.told_lately, session.may_ask = list(self._told_lately.get(player_id, ())), may_ask
         session.met = dict(base.met_npcs.get(base.zone_id, {}))
         txn.session = session
         if withheld:
@@ -3168,16 +3787,19 @@ class SharedWorld:
                 result = session.act(player_input, advance=False)
             except WorldNeedsReopen:              # closed, or in doubt, while its model was answering: nothing more was sent
                 txn.release()
-                return TurnResult("discarded", "", (), (f"（{NOT_OPEN}）",), world.snapshot(), "closed", reason=REASON_CLOSED)
+                return TurnResult("discarded", "", (), (f"（{NOT_OPEN}）",), world.snapshot(), "closed", reason=REASON_CLOSED), None
             except BaseException:
                 if txn.new_layer is not None and self.layer is txn.new_layer:
                     self.layer = txn.prior_layer
                 txn.release()
                 raise
             if result.committed:
-                return self._finish_commit(txn, session, result)
+                result = self._finish_commit(txn, session, result)
+                if result.fight is not None and result.fight["mark"] is not None:
+                    self._told_lately[player_id] = session.told_lately
+                return result, None
             txn.release()
-            return result
+            return result, txn.overtaken
 
     def _session_for(self, world: "World", base: PlayerState, layer: WorldLayer, models, plan: bool, attempts: int,
                      history_turns: int, minutes_per_turn: int) -> Session:
@@ -3185,6 +3807,7 @@ class SharedWorld:
                           history_turns=history_turns, minutes_per_turn=minutes_per_turn,
                           audience=f"player:{base.player_id}",
                           defer_memory=True, memory_pace=self.memory_pace)
+        session._after_save = []
         session._lend_memory(self.memory, self._require_open)
         session.turn = layer.turn
         talk = base.talk().copy()                 # of this zone alone (RFC-0003 §2.1)
@@ -3220,6 +3843,10 @@ class SharedWorld:
         if session.writing is not None and session.writing.planner_added and new.talks[zid].planner_history:
             new.talks[zid].planner_history[-1][REPLY_COMMIT] = txn.commit_id
         new.last_replies[zid] = session.world.last_reply
+        new.living = {key: value for key, value in session.world.living_state().items() if key in PLAYER_KEPT}
+        heard = {**base.living.get(HEARD_KEY, {}), **({zid: new.living[HEARD_KEY]} if HEARD_KEY in new.living else {})}
+        if heard:                                        # (what was heard elsewhere stays)
+            new.living[HEARD_KEY] = heard
         older = [z for z, text in new.last_replies.items() if new.talk(z).history and not _is_of(text, new.talk(z).history[-1:])]
         _fit_talks(new.talks, zid)
         for z in older:                                  # of a turn before the zone's last one: nothing tells its age once
@@ -3260,7 +3887,7 @@ class SharedWorld:
 
     def _settle_world_write(self, failure: BaseException, new: WorldLayer, old: WorldLayer, what: str) -> bool:
         """After a world write of the clock that did not return (the state lock held, `self.layer` the
-        new layer): keep the new layer when world.json holds it and return True (the write is done: the caller reports
+        new layer, or not yet): the new layer stays when world.json holds it and return True (the write is done: the caller reports
         it done, never the failure, which a retry would act on again); put `old` back when it does not and return
         False (the caller raises the failure). When world.json cannot be read back, put `old` back for the reads this
         world still answers, mark the world as one that must be opened again and raise CommitUnknown; an interrupt,
@@ -3301,10 +3928,6 @@ class SharedWorld:
         new_player = None
         try:
             new_player = self._player_after(txn, session, result.speakers)
-            # the day whose end this turn handled is saved with it (no change of what another turn is judged on: the
-            # version stays); the consolidations it computed are written after the save (`commit_memory`)
-            # (the turns of one zone run one after another, so none handled a later day meanwhile)
-            txn.new_layer.consolidated_days[txn.base_player.zone_id] = session.consolidated_day
             failure = None
             try:
                 if self.save is not None:
@@ -3342,7 +3965,7 @@ class SharedWorld:
             self._install_written_player(new_player)
             installed = True
             txn.release()
-            notes = list(result.notes)
+            notes = [*result.notes, *session._after_save]
             if failure is not None:
                 notes.append(f"（存檔：寫入時出錯（{type(failure).__name__}），但世界檔已寫入：本回合已提交）")
             if txn.revalidated:
@@ -3362,7 +3985,9 @@ class SharedWorld:
                               memory_failed=tuple(session.memory_failed),
                               short_choices=result.short_choices, retries=result.retries,
                               passages=result.passages, body_chars=result.body_chars, speakers=result.speakers,
-                              rewrite_failed=result.rewrite_failed, told_by_engine=result.told_by_engine)
+                              rewrite_failed=result.rewrite_failed, told_by_engine=result.told_by_engine,
+                              mended_chars=result.mended_chars, unconfirmed=result.unconfirmed,
+                              flag_doubt=result.flag_doubt, told_done=result.told_done, fight=result.fight, trade=result.trade, no_trade=result.no_trade, made_up=result.made_up)
         except CommitUnknown:
             raise
         except BaseException:
@@ -3395,7 +4020,8 @@ class SharedWorld:
                 "zones": {zid: {"world_flags": sorted(layer.world_flags.get(zid, ())),
                                 "consolidated_day": layer.consolidated_days[zid]} for zid in sorted(self.zones)},
                 "commits": dict(sorted(layer.commits.items())),
-                "events": [dict(event) for event in layer.events]}
+                "events": [dict(event) for event in layer.events],
+                **({LIVING_KEY: {zid: layer.living[zid] for zid in sorted(layer.living)}} if layer.living else {})}
 
     def close(self) -> None:
         """End this world, whether it has a save or not, and close the save it opened (`SharedWorld.create` / `open` /
@@ -3753,7 +4379,31 @@ def _layer_from_json(data: dict) -> WorldLayer:
     layer.shared_flags = set(data["shared_flags"])
     layer.events = [dict(event) for event in data["events"]]
     layer.commits = dict(data["commits"])
+    layer.living = copy.deepcopy(data.get(LIVING_KEY, {}))
     return layer
+
+
+def _check_living(worlds: dict, layer: WorldLayer) -> None:
+    """SaveError unless what the world layer keeps of what each zone does by itself may be that zone's, at the layer's clock."""
+    for zid, living in layer.living.items():
+        if zid not in worlds:
+            raise SaveError(f"world.json: {LIVING_KEY}: zone {zid!r} is not a zone of this pack")
+        try:
+            check_living(worlds[zid], living, of=("zone",), minute=layer.minute)
+        except ValueError as failure:
+            raise SaveError(f"world.json: zone {zid!r}: {failure}") from None
+    if sum("event" in living for living in layer.living.values()) > 1:
+        raise SaveError("world.json: an event is on in two zones, and one is at a time")
+
+
+def _living_as_declared(worlds: dict, layer: WorldLayer) -> list[str]:
+    """(a pack change that was accepted) Drop from the world layer what the zones do not have any more; a note of each thing."""
+    notes = []
+    for zid in [zid for zid in layer.living if zid in worlds]:
+        living, gone = living_that_fits(worlds[zid], layer.living[zid], layer.minute)
+        layer.set_living(zid, living)
+        notes += [f"zone {zid!r}: {note}" for note in gone]
+    return notes
 
 
 def _days_of_older_saves(layer: WorldLayer, zones: dict, saves: list[dict]) -> bool:
@@ -3791,7 +4441,7 @@ def _import_v2(zones: dict, data: dict, seed: int | None):
     `shared_flags` list is not trusted: a flag it lists the pack does not share, or its owner zone does not hold, is
     dropped, and one the list leaves out but the pack shares and its owner holds is added. The player's shared flags
     and the notes (a zone's snapshot flag the zone no longer declares is dropped, one note each) come before the
-    save's elapsed minutes. The turn count is the save's commit point (the turns of all its zones, `committed_turns`).
+    save's elapsed minutes and the bag on the shared clock. The turn count is the save's commit point (the turns of all its zones, `committed_turns`).
     The day handled in every zone is the one the shared clock is in (RFC-0003 §2.8: the save's own were counted by each
     zone's own minute): the world the layer is given to says it."""
     if "" in data["zones"]:                      # a zone that states no zone_id (RFC-0002 §2.6): refused before any file
@@ -3819,7 +4469,18 @@ def _import_v2(zones: dict, data: dict, seed: int | None):
         snapshot = zone_entry.get("world")
         if not isinstance(snapshot, dict):
             raise SaveError(f"the save holds no snapshot for zone {zid!r}")
-        world = World(zones[zid], seed=world_seed, start_minute=0)
+        world, sold = World(zones[zid], seed=world_seed, start_minute=0), {}
+        if LIVING in snapshot:                      # each zone's own clock counted it, and here there is one clock
+            living = snapshot[LIVING]
+            snapshot = {key: value for key, value in snapshot.items() if key != LIVING}
+            sold = living.get(STOCK_KEY, {}) if isinstance(living, dict) else {}
+            if sold != {}:                          # (what the player bought comes along: so does that it is sold)
+                try:
+                    check_stock(sold)
+                except ValueError as failure:
+                    raise SaveError(f"the save does not fit zone {zid!r}: {failure}") from None
+            if sold == {} or set(living) != {STOCK_KEY}:
+                notes.append(f"zone {zid!r}: what the world was doing by itself is not taken over")
         held = snapshot.get("flags")
         if isinstance(held, list):                  # RFC-0002 §2.6: a flag the zone no longer declares is dropped
             gone = [f for f in held if isinstance(f, str) and f not in world.allowed_flags]
@@ -3831,6 +4492,9 @@ def _import_v2(zones: dict, data: dict, seed: int | None):
         except ValueError as failure:
             raise SaveError(f"the save does not fit zone {zid!r}: {failure}") from None
         worlds[zid] = world
+        world.stock = sold
+        if taken := stock_taken_over(world, minute):
+            layer.set_living(zid, {STOCK_KEY: taken})
         layer.world_flags[zid] = set()
         for flag in snapshot["flags"]:
             if world.rule_scope(flag) == "world":
@@ -3862,4 +4526,5 @@ def _import_v2(zones: dict, data: dict, seed: int | None):
     last_replies = {zid: reply for zid, zone_entry in data["zones"].items()       # RFC-0003 §2.1: each zone's own
                     if isinstance(reply := zone_entry["world"].get("last_reply"), str) and reply}
     elapsed = data["elapsed_minutes"]
-    return layer, personal, current, world_seed, turns, last_replies, minute, personal_shared, notes, elapsed
+    bag = daily_taken_over(data[BAG_KEY], minute, worlds) if BAG_KEY in data else None
+    return layer, personal, current, world_seed, turns, last_replies, minute, personal_shared, notes, elapsed, bag

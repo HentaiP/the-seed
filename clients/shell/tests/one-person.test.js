@@ -152,12 +152,12 @@ test('somebody else signs in while the scene loads: the wish to come in was the 
   for (const early of [true, false]) {
     const p = await open({ supports: { progress: true }, scenes: HERE });
     p.link.progress(0.4); await pass(); await p.press('door', '進場');
-    assert.ok(main(p).disabled);
+    assert.equal(main(p).textContent, '載入後自動進場');
     p.api.signOut(); await look(p); p.api.signIn('p_b'); await look(p);
     p.load(); await pass(120);
     if (early) await p.press('door', '進場');
     p.link.progress(1); await pass();
-    if (!early) { assert.equal(state(p), 'door'); assert.ok(!main(p).disabled); await p.press('door', '進場'); }
+    if (!early) { assert.equal(state(p), 'door'); assert.equal(main(p).textContent, '進場'); await p.press('door', '進場'); }
     assert.equal(state(p), 'walk');
     p.shell.dispose();
   }
@@ -170,6 +170,7 @@ test('a name is filled in while the scene loads: whatever becomes of the loading
   p.link.progress(0.2); await pass();
   await p.press('door', '先逛逛'); await p.press('door', '繼續');   // first one, then the other
   const filled = () => { assert.equal(p.shell.door.view, 'name'); assert.deepEqual([p.$('name').value, p.$('looks').value], ['旅人甲', '紅髮']); };
+  assert.match(text(p, 'looks-hint'), /不改變 3D 外觀/); assert.equal(p.$('looks').getAttribute('aria-describedby'), 'looks-hint looks-error');
   p.$('name').write('旅人甲'); p.$('looks').write('紅髮');
   await stall(); filled(); assert.ok(p.document.activeElement === p.$('looks'));
   p.link.failed(); await pass(); filled();
@@ -182,6 +183,20 @@ test('a name is filled in while the scene loads: whatever becomes of the loading
   main(q).click(); await pass(); q.$('name').write('旅人丙'); q.shell.door.show({ view: 'front', need: 'name' }); q.shell.door.show({ view: 'name', over: true });
   assert.equal(q.$('name').value, '旅人丙');
   q.$('looks').focus(); q.shell.door.show({ view: 'name', over: false }); assert.ok(q.document.activeElement === q.$('looks'));
+});
+
+test('a scene that says nothing of its progress cannot be built: there is a way on, whenever it says so, and one back into it', async () => {
+  for (const when of ['before the shell has answered', 'at the door', 'inside']) {
+    const p = await open({ kit: false });
+    p.load(); if (when.startsWith('before')) p.link.failed(); await pass(120);
+    if (when === 'inside') { await p.door(); assert.equal(state(p), 'walk'); }
+    if (!when.startsWith('before')) p.link.failed(); await pass();
+    assert.deepEqual([p.$('door').hidden, p.$('door').dataset.code], [false, 'failed'], when);
+    assert.deepEqual([...p.$('door').querySelectorAll('button'), ...p.$('door').querySelectorAll('a')].map((b) => b.textContent), ['重試', '文字版'], when);
+    await p.press('door', '重試'); p.load(); await pass(120);
+    if (when !== 'inside') await p.door();
+    assert.equal(state(p), 'walk', when);
+  }
 });
 
 test('said to have failed, and it gets further all the same: that is taken back', async () => {
@@ -213,7 +228,7 @@ test('they leave the talk without having signed in: nothing waits for that any m
   await say(p, '在嗎'); main(p, 'reply').click(); await pass(); await p.press('talk', '離開');
   version = 'two'; p.looked(); await pass(160);
   assert.equal(p.$('door').dataset.code, 'newer');
-  await p.press('door', '稍後再說');
+  await p.press('door', '稍後');
   Object.assign(p.api.signIn('p_a'), { character: false }); await look(p);
   assert.equal(state(p), 'walk');                                // no form over what they look at
 });
@@ -234,7 +249,7 @@ test('the player is back, and the server says what became of the first words: th
     await p.press('talk', '回看');
     const log = text(p, 'log');
     assert.equal(log.split('甲句').length - 1 - (known ? 1 : 0), 1, log);
-    if (known) { assert.match(log, /甲句的回答/); assert.doesNotMatch(log, /不確定|重送/); }
+    if (known) { assert.match(log, /甲句的回答/); assert.doesNotMatch(log, /不確定|送達未確認|重送/); }
     else {
       assert.ok(log.includes(t('turn.uncertain')), log);          // its id is still there: said again it is the same
       await p.press('log', '回到對話'); p.shell.bridge.holds = () => false; await p.press('talk', '回看');
@@ -322,7 +337,7 @@ test('words from a turn that came to nothing, written on since: they are words o
   p.api.commit('t_1', '回答。', { passages: [line('原句的回答')] }); await look(p); await pass(200);
   await p.press('talk', '回看');
   assert.match(text(p, 'log'), /甲改過的句子/); assert.match(text(p, 'log'), /原句的回答/);
-  assert.doesNotMatch(text(p, 'log'), /不確定/);                 // nobody has sent them
+  assert.doesNotMatch(text(p, 'log'), /不確定|送達未確認/);                 // nobody has sent them
   p.window.dispatchEvent(event('pagehide'));
   assert.match(p.window.sessionStorage.getItem(KEY), /甲改過的句子/);
 });
@@ -342,7 +357,7 @@ test('the record is open when the server says what became of a turn: it says so 
   late.release(); await look(p); p.api.streams.at(-1)?.now(); await pass(200);
   assert.ok(before.includes('甲句'), before);
   assert.match(text(p, 'log'), /甲句的回答/);
-  assert.doesNotMatch(text(p, 'log'), /重送|不確定/);
+  assert.doesNotMatch(text(p, 'log'), /重送|不確定|送達未確認/);
   assert.equal(p.$('log').querySelector('.all').scrollTop, 7);
   assert.equal(p.api.turnsOf('p_a').length, 1);
 });
@@ -399,7 +414,7 @@ test('all of it in a row, by one and the same player: nothing is lost, nothing i
   await p.wake(); p.slow = true; assert.equal(state(p), 'walk');
   // one sentence came to nothing, and is written on; another one is answered, and half read
   await meet(p, 'smith'); await say(p, '給鐵匠的原句'); p.api.void('t_1', 'internal'); p.api.streams.at(-1).now(); await pass(120);
-  assert.equal(input(p).value, '給鐵匠的原句'); input(p).write('給鐵匠改過的'); await p.press('talk', '離開');
+  assert.equal(input(p).value, ''); input(p).write('給鐵匠改過的'); await p.press('talk', '離開');
   await meet(p); await say(p, '問守門人的'); await answer(p, [line('第一頁'), line('第二頁')]);
   assert.equal(phase(p), 'read'); assert.equal(text(p, 'line').includes('第二頁'), false);
   // out; somebody writes; the same one is back, and the first sentence turns out to have counted
@@ -420,7 +435,7 @@ test('a suggestion, and then the other kind: what they wrote themselves can stil
   const [p] = await FILLED['寫到一半，點過建議，上一段回答還在，另一位有草稿']();
   assert.equal(p.shell.book.draft('守門人').mode, 'act');
   p.$('reply').querySelector('.kind').click(); assert.equal(p.shell.book.draft('守門人').mode, 'talk');
-  assert.equal(text(p, 'foot'), '還原');
+  assert.match(text(p, 'foot'), /還原$/);
   p.$('foot').querySelector('button').click();
   assert.deepEqual([input(p).value, p.shell.book.draft('守門人').mode], ['甲寫到一半的', 'talk']);
 });
@@ -430,9 +445,9 @@ test('the record is open, with nothing in it, when the same player is back: what
   input(p).write('甲的草稿'); p.api.signOut(); await look(p);
   input(p).write('訪客句'); await p.press('talk', '離開');
   await menu(p); p.$('menu').querySelectorAll('.item').find((b) => b.textContent.startsWith('對話紀錄')).click(); await pass();
-  assert.match(text(p, 'log'), /暫無紀錄/);
+  assert.match(text(p, 'log'), /只記打字對話/);
   p.api.signIn('p_a'); await look(p);
-  assert.match(text(p, 'log'), /甲的草稿/); assert.doesNotMatch(text(p, 'log'), /暫無紀錄/);
+  assert.match(text(p, 'log'), /甲的草稿/); assert.doesNotMatch(text(p, 'log'), /只記打字對話/);
 });
 
 test('one answer is half read, and another of the same person has come meanwhile: both are there for the same player again', async () => {

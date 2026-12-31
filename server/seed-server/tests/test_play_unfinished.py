@@ -987,6 +987,27 @@ class ToldTests(StepCase):
             self.service.world.remove_player(a.player_id, records=lambda pid: None)
         self.assertEqual([(one["player_id"], one["kind"]) for one in self.service.unfinished_work()["unfinished"]], [(a.player_id, "reset")])
 
+    def test_players_on_a_redirected_code_page(self):
+        self.start()
+        self.player("1001", "阿石")
+        for encoding in ("cp1252", "utf-8"):
+            with self.subTest(encoding=encoding), io.TextIOWrapper(io.BytesIO(), encoding=encoding) as out:
+                self.done = False
+                thread = threading.Thread(target=lambda: wait_for(lambda: self.service.inbox.run(self.service) or self.answered()), daemon=True)
+                thread.start()
+                err = io.StringIO()
+                try:
+                    code = play_admin.main(["--data", str(self.data), "--wait", "20", "players"], out, err)
+                finally:
+                    self.done = True
+                    thread.join(10)
+                self.assertEqual(code, 0, err.getvalue())
+                out.seek(0)
+                text = out.read()
+                self.assertEqual(json.loads(text)["players"][0]["character"], "阿石")
+                if encoding == "utf-8":
+                    self.assertIn("阿石", text)
+
     def test_the_command_line_asks_the_server_that_runs(self):
         self.start()
         self.talked()

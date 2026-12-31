@@ -16,6 +16,9 @@ test('messages: only the known ones, with only their fields', () => {
   assert.deepEqual(read({ type: 'out', more: 1 }), { type: 'out' });
   for (const [done, read_] of [[0.4, 0.4], [-3, 0], [9, 1]]) assert.deepEqual(read({ type: 'progress', done }), { type: 'progress', done: read_ });
   for (const done of [NaN, Infinity, '0.5', {}, undefined, null]) assert.equal(read({ type: 'progress', done }), null);
+  assert.deepEqual(read({ type: 'at', npc: 'guard', spot: 'gate', text: 'x' }), { type: 'at', npc: 'guard', spot: 'gate' });
+  assert.deepEqual(read({ type: 'at', npc: 'guard', spot: null }), { type: 'at', npc: 'guard', spot: null });
+  for (const at of [{ npc: 'guard' }, { npc: 'guard', spot: '站著' }, { npc: 'guard', spot: { text: 'x' } }, { npc: 'nobody', spot: 'gate' }, { npc: null, spot: 'gate' }, { spot: 'gate' }]) assert.equal(read({ type: 'at', ...at }), null);
   for (const m of [null, undefined, 1, 'meet', [], [{ type: 'meet', npc: 'guard' }], {}, { type: 'meet' }, { type: 'meet', npc: 'nobody' }, { type: 'meet', npc: '__proto__' },
     { type: 'meet', npc: ['guard'] }, { type: 'meet', npc: { toString: () => 'guard' } }, { type: 'busy', on: 1 }, { type: 'say', text: 'x' }, { type: 'x'.repeat(1e6) },
     { type: 'talk', open: true }, { type: 'near' }, { type: 'near', npc: 'nobody' }, { type: 'near', npc: undefined }, { type: 'leave' }]) assert.equal(read(m), null);
@@ -43,6 +46,7 @@ test('a scene of the list: another origin, told who asks; codes and names of our
   assert.equal(s.src, `https://scenes.example/one/${V}/index.html?h=12&shell=https%3A%2F%2Fplay.example`);
   assert.deepEqual([s.title, s.zone, s.signInHere, s.npcs.get('guard').name], ['北港', 'z-1', false, '守門人']);
   assert.deepEqual([s.talkKey, readScene(list({ talkKey: ' F ' }), 'one', PAGE).talkKey], ['E', 'F']);
+  assert.deepEqual([undefined, ['Z', 'C'], ['Z'], 'ZC', ['Z', 5], ['Z', '']].map((lookKeys) => readScene(list({ lookKeys }), 'one', PAGE).lookKeys), [[], ['Z', 'C'], [], [], [], []]);
   assert.ok(readScene(list({ url: 'http://localhost:8792/x', reviewed: true }), 'one', 'http://127.0.0.1:8790/clients/shell/'));
 });
 
@@ -192,3 +196,36 @@ test('scene URLs reject ambiguous path separators but keep encoded names and que
   }
   assert.ok(at('north%20gate/入口.html?to=%2Fhelp'));
 });
+
+test('stopping a line also stops its playing and scheduled fallback tones', () => {
+  const original = globalThis.AudioContext;
+  const stops = [];
+  globalThis.AudioContext = class {
+    currentTime = 1;
+    resume() {}
+    createGain() { return { gain: { setValueAtTime() {}, exponentialRampToValueAtTime() {} }, connect() {} }; }
+    createOscillator() {
+      const i = stops.length;
+      stops.push(null);
+      return { frequency: { setValueAtTime() {} }, connect: (node) => node, start() {}, stop(at = 0) { stops[i] = at; } };
+    }
+  };
+  try {
+    const speech = createSpeech({ synth: null });
+    assert.equal(speech.say('這是一句還沒說完的話。'), 'tones');
+    assert.ok(stops.length > 1 && stops.every((at) => at > 1));
+    speech.stop();
+    assert.ok(stops.every((at) => at <= 1));
+  } finally {
+    if (original) globalThis.AudioContext = original; else delete globalThis.AudioContext;
+  }
+});
+
+for (const at of [39, 40, 41]) {
+  test(`scene names and wield keys count whole characters with a supplementary Han character at ${at}`, () => {
+    const name = '山'.repeat(at - 1) + '𠮷';
+    const expected = at > 40 ? '山'.repeat(40) : name;
+    const scene = readScene(list({ npcs: { guard: { name } }, wields: { sword: name } }), 'one', PAGE);
+    assert.deepEqual([scene.npcs.get('guard').name, scene.wields.get(expected)], [expected, 'sword']);
+  });
+}

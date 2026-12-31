@@ -245,6 +245,14 @@ class SeparateGroupTests(GroupCase):
             self.assertRegex((root / group / "version").read_text(), rf"\A[0-9a-f]{{32}} {len(held)}\n\Z")
         self.assertTrue((self.memory_dir / "zones" / "zone-a" / TRADER / "players" / "alice" / "events.jsonl").is_file())
 
+    def test_an_event_without_an_audience_follows_the_ids_imported_for_a_player(self):
+        store = self.sqlite()
+        first = ev("先來的客人。", A, id="e-000001")
+        store.import_memory(NPC, A, [first])
+        second = store.record(ev("又來了一位。", None))
+        self.assertEqual(second.id, "e-000002")
+        self.assertEqual(store.events(NPC), [first, second])
+
     def test_a_lost_counter_is_made_again_past_the_ids_of_every_group(self):
         store = self.sqlite()
         for audience in (WORLD, B, A):

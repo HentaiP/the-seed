@@ -155,6 +155,24 @@ class UnconfiguredTranscription:
         raise NotConfigured("no transcription model is configured")
 
 
+def needed(model):
+    """`model` for a call that what is being made cannot do without. A host that leaves a call out where there is no room for it now (a
+    turn's recall goes on without its second lane) gives another here, that waits (`for_need` of its class); any other model is itself."""
+    make = getattr(type(model), "for_need", None)
+    return make(model) if callable(make) else model
+
+
+class NoRoom(TimeoutError):
+    """A host left this call out: there was no room for it now, and what is being made can do without it."""
+
+
+def spared(model):
+    """`model` for a call there is something else for already, which is not worth a wait: a host whose calls wait for their room gives
+    another here (`for_spare` of its class), whose call is NoRoom where it would have to; any other model is itself."""
+    make = getattr(type(model), "for_spare", None)
+    return make(model) if callable(make) else model
+
+
 def is_configured(model) -> bool:
     """Whether `model` serves calls: not None and, when it states its capabilities, configured. An object with
     `chat_json` and no `capabilities()` (a scripted stand-in) counts as configured."""

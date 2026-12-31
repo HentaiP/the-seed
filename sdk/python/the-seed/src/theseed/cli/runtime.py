@@ -36,8 +36,10 @@ from theseed.pack.analysis import warnings_note
 from theseed.pack.auditing import find_zone_dirs, run_audit
 from theseed.pack.loader import ValidationSession, load_zone_at
 from theseed.session.engine import Session
+from theseed.session.memory import vendor_warnings
 from theseed.session.prompts import flags_withheld, quests_told
-from theseed.session.save import PackChanged, SaveCommitUnknown, SaveError, SaveGame, pack_lock
+from theseed.session.save import NOT_KEPT, PackChanged, SaveCommitUnknown, SaveError, SaveGame, pack_lock
+from theseed.world.bag import listed
 from theseed.world.pack import pack_of_zone
 from theseed.world.state import World, routine_now, speakable
 
@@ -87,20 +89,49 @@ def handle_command(s: Session, line: str) -> str | None:
             return "用法：/wait 分鐘（正整數）"
         if minutes <= 0:
             return "用法：/wait 分鐘（正整數）"
-        notes = s.advance(minutes)
+        if w.fighting() is not None:
+            return "戰鬥中不能等。先打完，或寫「逃跑」。"
+        try:
+            notes = s.advance(minutes)
+        except ValueError as e:         # further than the events of the world can be gone through (`living.check_leap`)
+            return f"（{safe_line(e)}）"
         return f"……時間流逝。{w.clock_text()}｜天氣 {w.weather() or '—'}" + "".join("\n" + note for note in notes)
     if cmd == "/flags":
         return ("已成立：" + (", ".join(sorted(w.flags)) or "（無）")
                 + "\n目前可成立：" + (", ".join(sorted(set(w.settable_flags()) - flags_withheld(w))) or "（無）"))
     if cmd == "/npcs":
-        ph = w.active_phases()
-        return "\n".join(f"- {safe_line(n.name)}（{safe_line(n.role)}）：{safe_line(routine_now(n, ph) or '—')}"
+        ph, doing = w.active_phases(), w.npc_doing()
+        return "\n".join(f"- {safe_line(n.name)}（{safe_line(n.role)}）：{safe_line(doing.get(n.id) or routine_now(n, ph) or '—')}"
                          for n in speakable(w)) or "（無 NPC）"
     if cmd == "/quests":
         return "\n".join(f"- {safe_line(q['任務'])}" for q in quests_told(w, ())[0]) or "（無任務）"
+    if cmd == "/bag" and w.zone.items is not None:         # (likewise)
+        bag = listed(w.zone, w.bag)
+        return "\n".join([f"{bag['money']} {safe_line(bag['currency'])}".strip(), *(f"- {safe_line(i['name'])} {i['count']} {safe_line(i['unit'])}"
+                                                                                for i in bag["items"])])
+    if cmd == "/event" and w.events:              # (no command in a zone that has none: the line is an action there)
+        return event_command(s, arg.strip())
     if cmd == "/help":
-        return HELP.format(m=s.minutes_per_turn)
+        return HELP.format(m=s.minutes_per_turn) + ("" if w.zone.items is None else "/bag 看背包。")
     return None
+
+
+def event_command(s: Session, arg: str) -> str:
+    """`/event`, `/event start ID`, `/event stop`: whoever plays from the command line is the host of the world too."""
+    w = s.world
+    what, _, event_id = arg.partition(" ")
+    try:
+        if what in ("start", "stop") and (what == "stop") == (not event_id):
+            notes = s.start_event(event_id.strip()) if what == "start" else s.stop_event()
+        elif arg:
+            return "用法：/event、/event start 事件 id、/event stop"
+        else:
+            notes = []
+    except ValueError as e:
+        return f"（{safe_line(e)}）"
+    now = "現在沒有事件。" if w.event is None else f"正在發生：{w.event['id']}（{w.event['stage']}）"
+    known = "、".join(f"{event.id}（{safe_line(w.title_of(event)) or '—'}{'，已經過去' if event.id in w.past else ''}）" for event in w.events.values())
+    return "\n".join([now, *([f"這一區的事件：{known}"] if not arg else []), *map(safe_line, notes)])
 
 
 # --------------------------------------------------------------------------- options
@@ -364,6 +395,7 @@ def _put_together(args: argparse.Namespace, ap: argparse.ArgumentParser, top: di
             text["temperature"] = args.temperature
         if extra is not None:
             text["extra_body"] = extra
+            text.pop("extra_body_by_call", None)        # (an option is for every request: the file's own go with its extra_body)
     for capability in SIDE_CAPABILITIES:
         section = sections.get(capability)
         if capability in routes or section is None:
@@ -613,19 +645,21 @@ def run(args: argparse.Namespace, ap: argparse.ArgumentParser) -> int:
     save_dir = memory_dir if memory_dir is not None else save_dir
     if not args.zone:
         if save_dir is None:
+            if getattr(args, "parser", None) is not None:
+                ap.error("give a zone (seed play ZONE) or resume with --save or --memory")
             ap.error("--zone or --audit is required")
         # `seed play --save DIR` without a zone continues from the zone the save was last in (`current_zone`)
         # the candidates are the zones of the pack the save was played with (the manifest its lock holds)
         place = saved_place(save_dir)
         if place is None:
-            print(f"seed play: --zone was not given and {safe_line(save_dir)} holds no saved current zone",
-                  file=sys.stderr)
+            print(f"seed play: --zone was not given and {safe_line(save_dir)} holds no saved current zone; "
+                  "give the zone as a positional argument (seed play ZONE)", file=sys.stderr)
             return 2
         current, manifest = place
         try:
             candidates = zone_dirs_by_id(args.pack_root, current, manifest)
         except BudgetSpent as failure:
-            print(f"seed play: {failure}: give --zone explicitly", file=sys.stderr)
+            print(f"seed play: {failure}: give the zone explicitly (seed play ZONE)", file=sys.stderr)
             return 2
         if len(candidates) != 1:
             what = ("no zone of the pack states" if not candidates else
@@ -710,6 +744,9 @@ def run(args: argparse.Namespace, ap: argparse.ArgumentParser) -> int:
             return 2
         try:
             session = Session(world, models, memory=store, plan=not args.no_plan, minutes_per_turn=args.minutes_per_turn)
+            if store is not None:
+                for warning in vendor_warnings(store.policy, [world.zone]):
+                    print(f"warning: {warning}", file=sys.stderr)
             game = SaveGame(root)
             resumed = False
             try:                        # held before it is asked whether there is a save: another play may end just now
@@ -767,6 +804,9 @@ def preview_save(args: argparse.Namespace, world: World, models, save_dir: Path,
             policy = TierPolicy(tiers)
             store = SqliteStore(root, policy=policy, read_only=True) if root is not None else InMemoryStore(policy=policy)
         session = Session(world, models, memory=store, plan=not args.no_plan, minutes_per_turn=args.minutes_per_turn)
+        if store is not None:
+            for warning in vendor_warnings(store.policy, [world.zone]):
+                print(f"warning: {warning}", file=sys.stderr)
         if root is not None:
             game = SaveGame(root, lock_save=False)     # a preview reads the save and makes no lock file
             if game.exists():
@@ -802,11 +842,13 @@ def save_now(game: SaveGame | None, session: Session, lock: dict | None, *, acce
     except SaveError as e:          # a save that could not be read back: its own words, which quote no content
         print(f"（存檔失敗：{safe_line(e)}）", file=sys.stderr)
         for note in getattr(e, "__notes__", ()):
-            print(safe_line(note), file=sys.stderr)
+            if note != NOT_KEPT:
+                print(safe_line(note), file=sys.stderr)
     except OSError as e:
         print(f"（存檔失敗：{error_category(e)}）", file=sys.stderr)
         for note in getattr(e, "__notes__", ()):
-            print(safe_line(note), file=sys.stderr)
+            if note != NOT_KEPT:              # (`play` says it where the turn would stand)
+                print(safe_line(note), file=sys.stderr)
     if session.standing() != "over":
         return True
     try:
@@ -835,7 +877,7 @@ def ready_to_play(args: argparse.Namespace, models) -> tuple[int | None, list[st
     if not args.script:
         return None, None
     try:
-        return None, read_named(args.script, limit=MAX_SCRIPT_BYTES).decode("utf-8").splitlines()
+        return None, read_named(args.script, limit=MAX_SCRIPT_BYTES).decode("utf-8-sig").splitlines()
     except (OSError, UnicodeDecodeError) as e:
         if isinstance(e, UnicodeDecodeError):
             what = "it is not UTF-8 text"
@@ -860,6 +902,19 @@ def play(args: argparse.Namespace, session: Session, zone, *, game: SaveGame | N
     if resumed:
         print(f"（讀取存檔：已進行 {session.turn} 回合｜{session.world.clock_text()}）\n")
     pending = [] if resumed else [first]
+
+    def shown(text: str) -> bool:
+        """Print what a line came to and save it; False when play has to end. Where what a player has is counted it is saved first: nobody
+        is shown a sale that is in no save."""
+        accept = getattr(args, "accept_pack_change", False)
+        if game is None or session.world.zone.items is None:
+            print(text)
+            return save_now(game, session, lock, accept_pack_change=accept)
+        came_to = session.turn, session.world.snapshot()
+        if not save_now(game, session, lock, accept_pack_change=accept):
+            return False
+        print(text if (session.turn, session.world.snapshot()) == came_to else NOT_KEPT)
+        return True
     while True:
         if pending:
             line = pending.pop(0)
@@ -882,13 +937,11 @@ def play(args: argparse.Namespace, session: Session, zone, *, game: SaveGame | N
         if line in ("/quit", "/exit"):
             break
         if line == "/look":
-            print("\n" + display_text(session.act("我停下來，仔細觀察周圍的環境。", advance=False).render()))
-            if not save_now(game, session, lock, accept_pack_change=getattr(args, "accept_pack_change", False)):
+            if not shown("\n" + display_text(session.act("我停下來，仔細觀察周圍的環境。", advance=False).render())):
                 return 2
             continue
         out = handle_command(session, line) if line.startswith("/") else None
-        print(display_text(out) if out is not None else "\n" + display_text(session.act(line).render()))
-        if not save_now(game, session, lock, accept_pack_change=getattr(args, "accept_pack_change", False)):
+        if not shown(display_text(out) if out is not None else "\n" + display_text(session.act(line).render())):
             return 2
     return 0
 

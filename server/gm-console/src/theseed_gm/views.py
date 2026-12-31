@@ -15,12 +15,13 @@ import time
 import zoneinfo
 
 from theseed.core.text import display_text, safe_line
+from theseed_server.play_admin import event_mark
 from theseed_server.settings import PlaySettings, read_config
 
 from . import sources
 from .costs import Costs
 from .settings import Settings
-from .store import MISSING, OK, Read, Store
+from .store import MISSING, OK, Read, Store, whole
 from .world import Pack
 
 ONLINE = (300, 900)
@@ -169,7 +170,7 @@ class Views:
         if world.ok:
             start = min(world.value["zones"], default=None)
             self.pack.matches(world.value["pack"])
-            clock = self.pack.clock(start, world.value["seed"], world.value["minute"]) if start else None
+            clock = self.pack.clock(start, world.value["seed"], world.value["minute"], world.value["living"].get(start), self.server.read()) if start else None
         log = sources.read_log(self.settings.logs)
         return {**self.status(), "today": today, "world": clock, "world_state": world.state,
                 "version": sources.read_version(self.settings.version_file), "started": log.get("started"),
@@ -295,7 +296,7 @@ class Views:
         world, players, sessions = self.store.world(), self.store.players(), self.store.sessions()
         notices = self.store.announcements()
         out = {**self.status(), "state": world.state, "zones": [], "shared_flags": [], "pack": self.pack.state,
-               "pack_warnings": {"count": 0, "shown": []}, "players_state": players.state, "unread": 0, "clock": None,
+               "pack_warnings": {"count": 0, "shown": []}, "players_state": players.state, "unread": 0, "clock": None, "event": None,
                "announcements_state": notices.state,
                "announcements": [{"id": a["id"], "at": a["at"], "kind": a["kind"], "text": sources.one_line(a["text"])}
                                  for a in reversed(notices.value[-ANNOUNCEMENTS_LISTED:])] if notices.ok else []}
@@ -318,13 +319,26 @@ class Views:
         value = world.value
         out["pack"], out["pack_warnings"] = self.pack.matches(value["pack"]), self.pack.warnings()
         for zid in sorted({*value["zones"], *there}):
-            clock = self.pack.clock(zid, value["seed"], value["minute"])
+            clock = self.pack.clock(zid, value["seed"], value["minute"], value["living"].get(zid), self.server.read())
             out["clock"] = out["clock"] or clock
             out["zones"].append({"id": safe_line(zid)[:120], "name": self.pack.name(zid), "clock": clock,
                                  "flags": [safe_line(f)[:120] for f in value["zones"].get(zid, [])],
                                  "players": sorted(there.get(zid, []), key=lambda p: -(p["last"] or 0))})
         out["shared_flags"] = [safe_line(f)[:200] for f in value["shared_flags"]]
+        out["event"] = self._event(value, out["pack"] == OK)
         return out
+
+    def _event(self, value: dict, sure: bool) -> dict | None:
+        """The event that is on in the world (one at a time), and which it is for a stop (`mark`); what only the pack knows of it (how long
+        it lasts, where a stop leads) is there when the pack is the one the world is played with (`sure`), for another may say otherwise."""
+        for zid, living in sorted(value["living"].items()):
+            event = living.get("event") if isinstance(living, dict) else None
+            if isinstance(event, dict) and isinstance(event.get("id"), str) and isinstance(event.get("stage"), str) \
+                    and whole(event.get("since")) is not None and whole(event.get("run")) is not None:
+                return {"zone": safe_line(zid)[:120], "zone_name": self.pack.name(zid), "id": safe_line(event["id"])[:120],
+                        "stage": safe_line(event["stage"])[:120], "stopped": event.get("stopped") is True, "mark": event_mark(zid, event),
+                        "pack": self.pack.event(zid, event, value["minute"]) if sure else None}
+        return None
 
     # -- the model usage
 

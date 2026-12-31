@@ -30,21 +30,21 @@
 // send without an answer otherwise stays uncertain, with its id: the same words again are the same request, and the
 // server answers with the turn it has. Who speaks in a turn, and who may be known here, is only what the server says.
 //
-// A connection is also of one view. When the server says the view is another one, whose it is is not known yet: the
-// connection ends and `identity` says view_changed (what the server said goes, words not sent stay). The session is read
-// again; is it another player, `identity` says player_changed, and their words go too. So they do for another character of
-// the same sign-in (character_remade): the words, the turns and the scene were the first one's.
+// A new sign-in for the same character keeps the connection. Without a generation, a changed view ends it
+// (view_changed). Another player or a remade character also clears the player's words.
 
-import { ApiError, LOGIN_PATH, createApi, within } from '../../web/src/api.js';
-import { mustAsk, readConsent } from '../../web/src/consent.js';
+import { ApiError, LOGIN_PATH, createApi } from '../../web/src/api.js';
+import { mustAsk, readConsent, consentWriter } from '../../web/src/consent.js';
 import { cleanSuggestions, flagLabels, readOpening, readTravel,
-  withTurnState } from '../../web/src/guidance.js';
+  readBag, readHunts, readLoop, readTrade, withTurnState } from '../../web/src/guidance.js';
 import { Phase, initialTurnState, isActive, isTerminal, isWriting, turnReducer } from '../../web/src/turn-state.js';
-import { isSamePlayer, isSameSession, isSameView, provenRead, readSession as sessionIn } from '../../web/src/session.js';
-import { SLOW_MS, createSlowWatch, createTurnSubmitter, followStream, leavesItOpen, readPatiently, sseStream, turnPoller, whyAgain } from '../../web/src/turns.js';
+import { t as words } from '../../web/src/strings.js';
+import { isSamePlayer, isSameSession, isSameView, provenRead, sameCharacter, readSession as sessionIn } from '../../web/src/session.js';
+import { CORRECTABLE_VOID, createSends } from '../../web/src/sends.js';
+import { IDLE_MS, SLOW_MS, TURN_TERMINAL, createSlowWatch, followStream, readPatiently, sseStream, turnPoller, whyAgain } from '../../web/src/turns.js';
 import { oneMore, sleep as realSleep, uuid4 } from '../../web/src/util.js';
 import { validateAction } from '../../web/src/validate.js';
-import { NAME_MAX_CHARS, oneLine, readTalkAction, talkAction, turnParts } from './turn-text.js';
+import { NAME_MAX_CHARS, NARRATION, oneLine, readTalkAction, talkAction, turnParts } from './turn-text.js';
 
 export const Status = Object.freeze({
   IDLE: 'idle',                 // connect() was not called yet
@@ -61,11 +61,10 @@ export const Status = Object.freeze({
 export const EVENTS = Object.freeze(['state', 'auth', 'identity', 'connection', 'turn-start', 'turn-progress', 'turn-part',
   'turn-done', 'turn-void', 'turn-failed', 'turn-known', 'turn-interrupted', 'announcements']);
 
-/** Voids the server may still take back (§2.5): it did not know better when it said them. */
-export const CORRECTABLE_VOID = new Set(['internal', 'server_restarted']);
-const RECENT_TURNS = 20;
+export { CORRECTABLE_VOID };
+export const RECENT_TURNS = 20;
 /** What another page of the same player needs to know of a submission that is not settled. */
-const KEPT = ['clientTurnId', 'sentAt', 'refused', 'turnId', 'kind', 'npc', 'near', 'words', 'action', 'zone', 'voided', 'began'];
+const KEPT = ['clientTurnId', 'turnId', 'kind', 'npc', 'near', 'words', 'action', 'zone', 'beside', 'voided', 'began', 'cancelled', 'repeats', 'since', 'refused'];
 
 /** A request the bridge refused or gave up by itself (`code`): nothing more is sent for it. */
 export class BridgeError extends Error {
@@ -83,6 +82,7 @@ export function createBridge({
   npcNames = [],
   fetchImpl = (...a) => globalThis.fetch(...a),
   sleep = realSleep,
+  onSending = () => {},                          // update a hidden tab before a pending request can leave
   newId = uuid4,
   now = () => Date.now(),
   recall = null,                                  // remember() of the page before this one, and `until` when it may be used
@@ -90,13 +90,14 @@ export function createBridge({
   visible = () => true,                           // whether the page is looked at: nothing is asked again and again while not
   announcementsMs = 60000,                        // between two readings of the announcements, and of what is around the player
   retryDelays = [3000, 6000, 12000, 30000],       // between attempts to reach a server that went away
+  lookDelays = [1000, 3000, 8000],                // between tries to read what is around the player, when one is lost on the way
   characterDelays = [5000, 10000, 20000, 30000],  // between looks whether there is a character now
   recheckDelays = [5000, 20000, 60000],           // a voided turn the server may still correct (RFC-0004 §2.5)
   offlineAfter = 2,                               // failed requests in a row before saying "offline"
   pollIntervalMs = 2500,
   slowMs = SLOW_MS,                               // a turn that is written this long is said to take long
-  streamIdleMs = 45000,
-  lookMs = 10000,                                 // for a look before words are sent again: at the player, or at a voided turn
+  streamIdleMs = IDLE_MS,
+  lookMs = 10000,                                 // for a look at who is here, or before words are sent again: at the player, or at a voided turn
   sendMs = 20000,                                 // for each try of a send: then as without an answer, so the same id again
   logError = (err) => console.error('[bridge]', err),
 } = {}) {
@@ -128,7 +129,7 @@ export function createBridge({
   const slowWatch = createSlowWatch({ sleep, at: slowMs, say: (stage) => { if (conn?.current) step(conn, conn.current, { type: 'slow', stage }); } });
 
   /** An API client whose every request ends with `signal` (a stream brings its own, which ends with it too). */
-  const client = (signal, heard = {}) => createApi({ signal, fetchImpl, ...heard });
+  const client = (signal, heard = {}) => createApi({ signal, fetchImpl, readMs: lookMs, writeMs: sendMs, ...heard });
   const door = { api: client(life.signal), signal: life.signal };                  // asks who is signed in
 
   // ───────────────────────────────── state
@@ -136,6 +137,8 @@ export function createBridge({
   function snapshot() {
     const me = conn?.me ?? null;
     const loc = me?.location;
+    const { hp, hp_max: max } = me?.fight ?? {};
+    const hasLife = Number.isSafeInteger(hp) && Number.isSafeInteger(max) && max > 0 && hp >= 0 && hp <= max;
     return {
       status,
       loginUrl: returnTo ? `${LOGIN_PATH}?return_to=${encodeURIComponent(returnTo)}` : LOGIN_PATH,
@@ -146,10 +149,17 @@ export function createBridge({
       // zone's quests, not the player's.
       quests: (Array.isArray(me?.quests) ? me.quests : []).map((q) => oneLine(typeof q === 'string' ? q : q?.title)).filter(Boolean),
       flags: flagLabels(me?.flags),
+      flagsIn: (Array.isArray(me?.flags) ? me.flags : []).filter((f) => typeof f?.id === 'string').map(({ id, zone }) => ({ id, zone })),        // the same as the server says them: two zones may have one of the same name
       stateVersion: Number.isInteger(me?.state_version) ? me.state_version : null,
       opening: readOpening(me?.opening),
       travel: readTravel(me?.travel),
+      dealt: conn?.dealt ?? null,                            // what changed hands in the newest turn, when that ended with no page of theirs to say it (readTrade)
+      bag: readBag(me?.bag),                                 // what the player has; null in a world that keeps no count
+      hunts: (me && conn.hunts) ?? null,                          // whom they may fight in the scene for what they leave (another Map with each `/me`); null: nobody here
+      loop: (me && conn.loop) ?? null,                       // what a scene may be told of what they have with them (another object with each `/me`); null: this server says nothing of it
       suggestions: conn?.suggestions.slice() ?? [],
+      // what one may do in the fight the player is in, a word each; null: they are in none
+      fight: me?.fight && typeof me.fight === 'object' ? { moves: cleanSuggestions(me.fight.moves), ...(hasLife && { life: 100 * hp / max }) } : null,
       consent: readConsent(me?.consent),
       turnActive: Boolean(conn?.current),
       ...around(),
@@ -160,15 +170,18 @@ export function createBridge({
    * What the server says is around the player, for the zone `/me` says they are in; null: not known (an older server too).
    *  - npcs: the names of those who are part of this player's story here. One who is not on it is only not met yet: they
    *    can be talked to all the same, and the engine decides who answers.
-   *  - here: { period, weather }, the ids of the zone's own hour and weather (weather null: the zone has none).
+   *  - here: { period, weather, ahead }, the ids of the zone's own hour and weather (weather null: the zone has none), `part`: which third of the hour it is (0, 1, 2), and the
+   *    hours to come, each `{ period, minutes }` of the player's time (left out: the server does not say).
    */
   function around() {
     const zone = conn?.me?.location?.zone;
     const at = (x) => (typeof zone === 'string' && x?.zone === zone ? x : null);
     const list = at(conn?.npcs);
     const here = at(conn?.here);
+    const ahead = (Array.isArray(here?.ahead) ? here.ahead : []).map((x) => ({ period: oneLine(x?.period), minutes: x?.minutes }))
+      .filter((x) => x.period && Number.isSafeInteger(x.minutes) && x.minutes > 0);
     return { npcs: list && list.npcs.map((n) => oneLine(n?.name)).filter(Boolean),
-      here: here && { period: oneLine(here.period), weather: oneLine(here.weather) || null } };
+      here: here && { period: oneLine(here.period), weather: oneLine(here.weather) || null, ...([0, 1, 2].includes(here.part) ? { part: here.part } : {}), ...(ahead.length ? { ahead } : {}) } };
   }
 
   function setStatus(next, extra = null) {
@@ -177,13 +190,14 @@ export function createBridge({
     status = next;
     if (next === Status.LOGIN || next === Status.NOT_MEMBER) emit('auth', { status: next, before, ...extra });
     emit('state', snapshot());
+    if (before === Status.OFFLINE) emit('connection', { online: true });
   }
 
   const zoneOf = (me) => oneLine(me?.location?.zone) || null;
 
   /** Take a `/me`. False when it is of another view: then this connection is over and a new one is being made. */
   function takeMe(c, me, revision) {
-    if (!isSameView(c.session, me)) { if (isSamePlayer(c.session, me)) changedView(); else changedPlayer(); return false; }
+    if (!isSameView(c.session, me, c.api)) { if (isSamePlayer(c.session, me)) changedView(); else changedPlayer(); return false; }
     // An answer that left before a newer turn or move is older: the newer state stays (state_version, §2.4). Without a
     // view a lower number may be another character's (as in the text client).
     const older = typeof c.session?.view === 'string' && me.state_version < c.me?.state_version;
@@ -192,6 +206,8 @@ export function createBridge({
     if (revision !== null && revision !== c.consentRevision) me = { ...me, consent: c.me?.consent };
     const moved = c.me?.location?.zone !== me.location?.zone;
     c.me = me;
+    c.hunts = readHunts(me.hunts);
+    c.loop = readLoop(me.loop);
     c.memory.character = true;
     const opening = readOpening(me.opening);
     if (opening) c.suggestions = opening.suggestions;
@@ -205,56 +221,68 @@ export function createBridge({
 
   // ───────────────────────────────── connections
 
-  /** The session the server just gave: the same view's goes on with the new CSRF value, another's starts anew. */
+  /** The session the server just gave: the same character goes on with the new credentials, another's starts anew. */
   function takeSession(session) {
-    if (typeof memory?.until === 'number' && memory.until < now()) { memory = null; emit('identity', { reason: 'expired' }); }   // kept too long while the page was left
+    // Who it is comes first: another player is one, however long the page was left. Of the same one, what was kept too long is gone
     if (memory && !isSamePlayer(memory.session, session)) changedPlayer();
-    else if (memory?.character && isRemade(memory.session, session)) changedPlayer('character_remade');
-    else if (conn && !isSameSession(conn.session, session)) changedView();
+    else if (memory && (memory.character !== false || memory.session.has_character) && isRemade(memory.session, session)) changedPlayer('character_remade');
+    else {
+      if (typeof memory?.until === 'number' && memory.until < now()) { memory = null; emit('identity', { reason: 'expired' }); }
+      if (conn && !isSameSession(conn.session, session)) changedView();
+    }
     if (conn) {
-      conn.session = session;
+      conn.session = memory.session = session;
       conn.api.setCsrf(session.csrf);
+      conn.api.setView(session.view, session.character_generation);
       conn.api.setAccepts(session.accepts);
       return conn;
     }
     if (memory) { memory.session = session; delete memory.until; }
     memory ??= { session,                                      // whose: the last session of them
       character: false,                                        // whether there was a character
-      unsettled: new Map(),                                    // action → submission that was not accepted, as far as known
+      sends: sentences(),                                      // what was sent, or was to be, and what became of it (sends.js); `of`: its submission
       open: new Map(),                                         // turn id → submission whose end is not known, or not final
       told: new Map() };                                       // turn id → the submission its end was said for
     const controller = new AbortController();
-    const c = conn = { session, memory, signal: controller.signal, end: (code, notAccepted) => controller.abort(new BridgeError(code, { notAccepted })),
+    const c = conn = { session, memory, consentRevision: 0, writeConsent: consentWriter(controller.signal), signal: controller.signal, end: (code) => controller.abort(new BridgeError(code)),
       api: client(controller.signal, { guard, sameSession: () => stillTheirs(c),
-        viewChanged: (method, path, status) => { if (conn === c) changedView(method === 'POST' && path === '/turns' && status === 409); } }), me: null, suggestions: [], suggestedAt: -1,
-      current: null, moving: false, consentRevision: 0, answering: Promise.resolve(), npcs: null, here: null, asked: 0, noNpcs: false };
+        viewChanged: (method, path, status) => {
+          if (conn !== c) return;
+          if (method === 'POST' && path === '/turns' && status === 409) {
+            // Record the refusal before aborting this request along with its view.
+            c.current?.heard?.(new ApiError({ status, code: 'view_changed' }));
+          }
+          changedView();
+        } }), me: null, suggestions: [], suggestedAt: -1,
+      current: null, moving: false, dealt: null, committedSeq: -1, npcs: null, here: null, asked: { npcs: 0, here: 0, turns: 0 }, noNpcs: false };
     c.api.setCsrf(session.csrf);
-    c.api.setView(session.view);
+    c.api.setView(session.view, session.character_generation);
     c.api.setAccepts(session.accepts);
     return c;
   }
 
   /**
    * The connection is over: stop everything it began, then say that whatever belongs to its player has to go. A
-   * submission that was not accepted before that was not sent (`refused`: the server just said so), or nobody knows: it
+   * submission that was not accepted before that was not sent, or nobody knows: it
    * failed, and keeps its id for the same player. One that was accepted is interrupted: its end is still to come for them.
    */
-  function leave(code, refused = false) {
+  function leave(code) {
     const c = conn;
     conn = null;
     const e = c?.current;
-    if (c) { c.current = null; c.memory.told.clear(); c.end(code, refused || !e?.asking); }   // what was said goes with the scene's records
+    if (c) { c.current = null; c.memory.told.clear(); c.end(code); }   // what was said goes with the scene's records
     if (e?.started && !e.turnId && ['view_changed', 'signed_out', 'not_member'].includes(code)) {
-      c.memory.unsettled.set(e.action, e);                     // now, not when its request has ended: it may be found first
-      emit('turn-failed', { ...about(e), error: new BridgeError(code), uncertain: (e.asking && !refused) || Boolean(e.sender.pending?.uncertain) });
+      emit('turn-failed', { ...about(e), error: new BridgeError(code), uncertain: c.memory.sends.uncertain(e.action) });
     } else if (e?.started) {
       emit('turn-interrupted', { ...about(e), reason: { player_changed: 'player', view_changed: 'view', no_character: 'character', character_remade: 'character' }[code] ?? 'auth' });
     }
     emit('identity', { reason: code });
   }
 
-  /** One sign-in (its CSRF value is the same) has another view: another character was made in the place of the first. */
-  const isRemade = (last, next) => typeof last.csrf === 'string' && last.csrf === next.csrf && typeof last.view === 'string' && typeof next.view === 'string' && last.view !== next.view;
+  // Only older servers need the same-sign-in heuristic. A missing mark on just one side proves nothing.
+  const isRemade = (last, next) => !sameCharacter(last, next)
+    || (last.character_generation === undefined && typeof last.csrf === 'string' && last.csrf === next.csrf
+      && typeof last.view === 'string' && typeof next.view === 'string' && last.view !== next.view);
 
   function changedPlayer(code = 'player_changed') {
     leave(code);
@@ -263,8 +291,8 @@ export function createBridge({
   }
 
   /** Another view, and whose it is not known yet: what is not settled is kept until the session says who it is. */
-  function changedView(refused) {
-    leave('view_changed', refused);
+  function changedView() {
+    leave('view_changed');
     startAgain();
   }
 
@@ -305,9 +333,9 @@ export function createBridge({
 
   /**
    * Run one API call of `c` (a connection, or the door). Not started, and its answer not given, once `c` is over: then
-   * it throws the reason. Keeps count of whether the server answers.
+   * it throws the reason. Keeps count of whether the server answers (`lost()`: it did not).
    */
-  async function call(c, ask) {
+  async function call(c, ask, lost = unanswered) {
     stillOurs(c);
     let res;
     try {
@@ -315,8 +343,8 @@ export function createBridge({
     } catch (err) {
       stillOurs(c);
       if (err instanceof ApiError) {
-        if (err.network) unanswered();
-        else if (!endedBy(err) && !lostCharacter(c, err)) answered();
+        if (err.network) lost();
+        else if (err.status && !endedBy(err) && !lostCharacter(c, err)) answered();        // (without one it never left this page)
       }
       stillOurs(c);
       throw err;
@@ -336,7 +364,7 @@ export function createBridge({
     try {
       return await call(c, ask);
     } catch (err) {
-      if (!(err instanceof ApiError) || err.code !== 'csrf_failed') throw err;
+      if (!(err instanceof ApiError) || err.writeReceived || err.code !== 'csrf_failed') throw err;
       await readSession().catch((failure) => {
         stillOurs(c);                                            // it was read: nobody is signed in, or not a member any more
         throw failure instanceof ApiError ? new ApiError({ network: true, retryAfter: failure.retryAfter }) : failure;
@@ -434,7 +462,6 @@ export function createBridge({
   }
 
   async function doConnect() {
-    const wasOffline = status === Status.OFFLINE;           // a quiet retry stays "offline" until it works
     if (![Status.OFFLINE, Status.READY, Status.NO_CHARACTER].includes(status)) setStatus(Status.CONNECTING);
     for (let i = 0; i < 3; i += 1) {                         // again when the player changed between the two answers
       let c = null;
@@ -444,6 +471,7 @@ export function createBridge({
         const { data } = await call(c, (api) => api.getMe());
         if (!data?.me) throw new ApiError({ network: true });
         if (!takeMe(c, data.me, revision)) continue;
+        c.memory.sends.resume(c.signal);
       } catch (err) {
         if (!alive() || [Status.LOGIN, Status.NOT_MEMBER].includes(status)) return;
         if (c?.signal.aborted) { if (status === Status.NO_CHARACTER) return; continue; }
@@ -454,7 +482,6 @@ export function createBridge({
       }
       if (mustAsk(readConsent(c.me.consent))) { setStatus(Status.CONSENT); return; }
       setStatus(Status.READY);
-      if (wasOffline) emit('connection', { online: true });
       catchUp(c);
       lookAround(c);
       watch();
@@ -471,18 +498,17 @@ export function createBridge({
     const m = c.memory;
     if (c.me.active_turn) takeUp(c, c.me.active_turn);
     try {
-      const { data } = await readPatiently(() => ours(c, (api) => api.listTurns({ limit: RECENT_TURNS })), (ms) => sleep(ms, c.signal));
-      const items = (Array.isArray(data?.items) ? data.items : []).filter((t) => typeof t?.id === 'string');
-      for (const t of items.slice().reverse()) {
-        const e = ended(t) && t.id !== c.current?.turnId ? recorded(m, t) : null;
-        if (e && !(e.voided && t.status === 'voided')) deliver(c, e, t);
-      }
+      const items = await readPatiently(() => recent(c), (ms) => sleep(ms, c.signal));
       for (const e of [...m.open.values()]) {
-        if (e === c.current || items.some((t) => t.id === e.turnId)) continue;
-        if (e.voided) continue;                                  // (kept: the same words again ask about it first)
+        if (e === c.current || e.voided || items.some((t) => t.id === e.turnId)) continue;             // (voided: the same words again ask about it first)
         await patiently(c, (api) => api.getTurn(e.turnId)).then(
-          ({ data: d }) => { if (ended(d?.turn) && e !== c.current && m.open.has(e.turnId) && d.turn.id === e.turnId) deliver(c, recorded(m, d.turn, false), d.turn); },
-          (err) => { if (err?.status !== 404 || err.code !== 'turn_not_found') throw err; m.open.delete(e.turnId); });
+          ({ data: d }) => {
+            if (d?.turn?.id !== e.turnId) return;
+            // Outside recent history a legacy id without a time is not proof of a match.
+            const legacy = m.sends.all().some((s) => s.id === d.turn.client_turn_id && !Number.isFinite(s.since));
+            end(c, m.sends.learn(legacy ? { ...d.turn, client_turn_id: null } : d.turn));
+          },
+          (err) => { if (err?.status !== 404 || err.code !== 'turn_not_found') throw err; m.open.delete(e.turnId); m.sends.forget(e.turnId); });
       }
       if (c.current || readOpening(c.me?.opening)) return;
       const newest = items.find((t) => t.status === 'committed' && t.state?.location?.zone === c.me?.location?.zone);        // only those of a turn in this zone
@@ -509,30 +535,48 @@ export function createBridge({
   }
 
   /**
-   * Read who is part of the player's story here, and the zone's hour and weather. Only what was asked for last counts:
-   * an answer to an earlier look is not taken, also when the last one fails. A server without `/npcs` is asked once.
+   * Read who is part of the player's story here, and the zone's hour and weather: two requests, and neither waits for the
+   * other. A server without `/npcs` is asked once. One that says nothing of where the player is, though `/me` did, cannot
+   * for a moment: as good as lost (what is known of the zone stays).
    */
   async function lookAround(c) {
-    const asked = c.asked += 1;
-    const take = async (key, ask, read) => {
-      const { data } = await call(c, ask);
-      if (asked !== c.asked) return false;
-      const before = JSON.stringify(around());
-      c[key] = read(data);
-      if (JSON.stringify(around()) !== before) emit('state', snapshot());
-      return true;
-    };
-    try {
-      if (!c.noNpcs) {
-        try {
-          if (!await take('npcs', (api) => api.getNpcs(), (d) => (Array.isArray(d?.npcs) ? d : null))) return;
-        } catch (err) {
-          if (!(err instanceof ApiError) || err.code !== 'not_found') throw err;
-          c.noNpcs = true;
+    await Promise.all([
+      c.noNpcs ? null : look(c, 'npcs', (api) => api.getNpcs(), (d) => (Array.isArray(d?.npcs) ? d : null)),
+      look(c, 'here', (api) => api.getWorld(), (d) => (d?.here === undefined && zoneOf(c.me) ? undefined : d?.here ?? null)),
+    ]);
+  }
+
+  /**
+   * One of the two. Only what was asked for last counts: an answer to an earlier look is not taken, also when the last one
+   * fails. One that is lost, or that the server had no time for (`read` gives undefined: or could not say), is asked again
+   * soon: nothing else would for a minute, and a scene that has just begun would have an hour of its own till then.
+   */
+  async function look(c, key, ask, read) {
+    const asked = c.asked[key] += 1;
+    const over = () => asked !== c.asked[key] || conn !== c;
+    for (const delay of [...lookDelays, null]) {
+      const was = failures;                                    // both lost together are one sign that the server is away
+      let pause = 0;
+      try {
+        const { data } = await call(c, ask, () => { if (failures === was) unanswered(); });
+        if (over()) return;
+        const said = read(data);
+        if (said !== undefined) {
+          const before = JSON.stringify(around());
+          c[key] = said;
+          if (JSON.stringify(around()) !== before) emit('state', snapshot());
+          return;
         }
+      } catch (err) {
+        if (key === 'npcs' && err instanceof ApiError && err.code === 'not_found') { c.noNpcs = true; return; }
+        quiet(c, err);
+        if (!(err instanceof ApiError) || !(err.network || err.status === 429 || err.status === 503)) return;
+        pause = (err.retryAfter ?? 0) * 1000;
       }
-      if (asked === c.asked) await take('here', (api) => api.getWorld(), (d) => d?.here ?? null);
-    } catch (err) { quiet(c, err); }
+      if (delay === null || over()) return;
+      try { await sleep(Math.max(delay, pause), c.signal); } catch { return; }
+      if (over()) return;
+    }
   }
 
   /** After a turn, a move, or a while: where the player is, then what is around them there. */
@@ -571,7 +615,7 @@ export function createBridge({
     made += 1;
     return { submissionId: `n${made}`, clientTurnId: null, turnId: null, kind: 'act', npc: null, near: null, words: '', action: '',
       zone: null, placed: false,                               // placed: the server said the zone, it is not just believed
-      resumed: false, started: false, asking: false, voided: false, parts: [], times: {}, machine: initialTurnState(), sender: null, ...what };
+      resumed: false, started: false, voided: false, ended: null, follow: null, parts: [], times: {}, machine: initialTurnState(), ...what };
   }
 
   /**
@@ -581,26 +625,40 @@ export function createBridge({
   function remember(until = null) {
     if (!memory) return null;
     if (until !== null && !conn) memory.until = until;           // (signed in, nothing of it grows old)
-    // A send that nobody has answered yet counts as one without an answer: the next page may find its turn by the id
-    const e = conn?.current;
-    const asked = e?.started && !e.turnId && e.clientTurnId && !memory.unsettled.has(e.action) ? [e] : [];
-    const plain = (list) => [...list].map((e) => ({ id: e.submissionId, ...Object.fromEntries(KEPT.map((k) => [k, e[k]])),
-      refused: e.sender?.refused ?? e.refused }));
-    return { player: memory.session.player_id, character: memory.character, unsettled: plain([...memory.unsettled.values(), ...asked]), open: plain(memory.open.values()) };
+    const plain = (list) => [...list].map((e) => Object.fromEntries([['id', e.submissionId], ...KEPT.map((k) => [k, e[k]])]));
+    const { sends, open } = memory;
+    return { player: memory.session.player_id, character: memory.character || memory.session.has_character === true,
+      character_generation: memory.session.character_generation,
+      unsettled: plain(sends.all().map((s) => ({ ...s.of, clientTurnId: s.id, cancelled: !s.wanted, repeats: s.repeats,
+        since: s.since ?? now(), refused: !s.spare && !sends.pending(s.action) }))),
+      open: plain([...open.values()].map((e) => { const r = sends.turn(e.turnId); return { ...e, cancelled: r?.wanted === false, repeats: r?.repeats ?? [] }; })) };
+  }
+  function sentences() {
+    const sends = createSends({ newId, now, sleep, lookMs, sendMs, pollMs: pollIntervalMs, changed: (r) => { if (conn?.memory.sends === sends) changed(conn, r); },
+      cancel: async (id) => { const c = conn; return (await write(c, (api) => { if (sends.turn(id).over) throw new BridgeError('turn_finished'); return api.cancelTurn(id); })).data?.turn ?? null; },
+      read: async (id) => (await call(conn, (api) => api.getTurn(id))).data?.turn ?? null });
+    return sends;
   }
   /** Whether the same words again would be one of these submissions, not another turn: its id is still there, or it is asked about first. */
-  const holds = (ids) => Boolean(memory) && [...memory.unsettled.values(), ...[...memory.open.values()].filter((e) => e.voided)].some((e) => ids.includes(e.submissionId));
-  function recalled({ player, character, unsettled, open, until }) {
-    // Older tabs kept no flag. A turn proves there was a character; a draft alone does not.
+  const holds = (ids) => Boolean(memory) && [...memory.sends.all().map((s) => s.of), ...[...memory.open.values()].filter((e) => e.voided)].some((e) => ids.includes(e.submissionId));
+  function recalled({ player, character, character_generation, unsettled, open, until }) {
     if (character === undefined && (unsettled.length || open.length)) character = true;
-    const again = ({ id, ...what }) => submission({ ...Object.fromEntries(KEPT.map((k) => [k, what[k]])), submissionId: `k${id}` });     // (an id of its own on this page)
-    return { session: { player_id: player }, character, told: new Map(), until,
-      unsettled: new Map(unsettled.map(again).map((e) => [e.action, e])), open: new Map(open.map(again).map((e) => [e.turnId, e])) };
+    const repeats = (x) => (Array.isArray(x.repeats) ? x.repeats : []);
+    const again = ({ id, ...what }) => submission({ ...Object.fromEntries(KEPT.map((k) => [k, what[k]])), voided: what.voided === true, ended: what.voided === true ? 'voided' : null, submissionId: `k${id}` });     // (an id of its own on this page)
+    const sends = sentences();
+    for (const x of unsettled) {
+      const e = again(x);
+      sends.adopt({ action: e.action, id: e.clientTurnId, wanted: x.cancelled !== true, of: e,
+        repeats: repeats(x), since: x.since ?? x.sentAt, refused: x.refused === true });
+    }
+    const known = new Map();
+    for (const x of open) { const e = again(x); known.set(e.turnId, e); sends.adoptTurn({ id: e.turnId, action: e.action || null, wanted: x.cancelled !== true, voided: e.voided, repeats: repeats(x) }); }
+    return { session: { player_id: player, character_generation }, character, told: new Map(), until, sends, open: known };
   }
 
   function about(e) {
     const { submissionId, turnId, kind, npc, near, words, action, zone, resumed } = e;
-    return { submissionId, turnId, kind, npc, near, words, action, zone, resumed };
+    return { submissionId, turnId, kind, npc, near, words, action, zone, resumed, ...(e.beside === true && { beside: true }), ...(e.seq != null && { seq: e.seq }) };
   }
 
   /** What a turn read from the server is about, when this page did not write it. */
@@ -610,31 +668,64 @@ export function createBridge({
     Object.assign(e, { action, kind: talk ? 'talk' : 'act', npc: talk?.npc ?? null, words: talk?.words ?? action });
   }
 
-  // A reload during takeUp may leave both a placeholder and the original send. Outside recent history
-  // keep the lookup-only guard on legacy ids with no timestamp.
-  function recorded(m, turn, recent = true) {
-    const entry = m.open.get(turn.id);
-    if (entry?.action) return entry;
-    return claim(m, turn, recent) ?? entry;
+  /**
+   * The submission a turn is of: the one it was sent with, whatever was made for the turn before that was known; null when it
+   * is nobody's here (one of a list, that this page never followed).
+   */
+  function submissionOf(c, r) {
+    const { open } = c.memory;
+    const was = open.get(r.id) ?? null;
+    const mine = r.said?.of;
+    if (!mine || was === mine || was?.started) return was;
+    // Its end was told: nothing of it is open any more. (One that was voided may stand after all: that is another end, still to come.)
+    if (!was && (mine.ended === 'committed' || (mine.ended === r.turn?.status && !mine.voided))) return mine;
+    mine.turnId = r.id;
+    if (was) Object.assign(mine, { zone: was.zone, placed: was.placed, started: false });           // (that it had begun ended with the send)
+    if (was && c.current === was) c.current = mine;
+    open.set(r.id, mine);
+    return mine;
   }
 
-  /** The submission without an answer that `t` is, when the server gives its client_turn_id. The same words are a new turn then. */
-  function claim(m, t, recent = true) {
-    if (typeof t.client_turn_id !== 'string') return null;
-    for (const [action, e] of m.unsettled) {
-      if (e.clientTurnId !== t.client_turn_id || (!recent && !Number.isFinite(e.sentAt))) continue;
-      m.unsettled.delete(action);
-      e.turnId = t.id;
-      m.open.set(t.id, e);
-      return e;
-    }
-    return null;
+  /** Of a turn there is news (sends.js): it is over, or stands after all, or is one of this page's, or is not wanted any more. */
+  function changed(c, r) {
+    const e = submissionOf(c, r);
+    if (r.gone) { c.memory.open.delete(r.id); return; }
+    if (r.over) { end(c, r); return; }
+    if (!e || c.memory.told.has(r.id)) return;
+    if (r.wanted) { takeUp(c, r.id); return; }
+    if (c.current !== e || (e.started && !r.spare)) return;    // (cancelled while it is awaited: its end is awaited still)
+    // One that is dropped is not awaited. What it only repeats was told, or will be
+    c.current = null;
+    if (e.started) emit('turn-known', { ...about(e), known: firstOf(c, r), uncertain: true });
+    emit('state', snapshot());
+  }
+  /** The submission of the turn that stands, which these words only repeat. */
+  function firstOf(c, r) {
+    const id = r.repeats.find((x) => c.memory.sends.turn(x)?.turn?.status === 'committed');
+    return c.memory.open.get(id)?.submissionId ?? c.memory.told.get(id);
+  }
+  /** The one place where a turn ends, whichever answer said so. Once; and once more when it stands after all. */
+  function end(c, r) {
+    const m = c.memory;
+    if (!r?.over) return;
+    const e = submissionOf(c, r);
+    if (!e) return;
+    if (e.ended === 'committed' || e.ended === r.turn.status) return;
+    e.seq = r.turn.seq ?? e.seq;
+    e.ended = r.turn.status;
+    if (r.spare && r.turn.status === 'voided') {               // it only repeated what stands: there is nothing to say of it
+      m.open.delete(r.id);
+      m.told.set(r.id, e.submissionId);
+      e.follow?.abort();
+      if (c.current === e) { c.current = null; emit('state', snapshot()); }
+      refresh(c);
+    } else if (c.current === e && e.started) { step(c, e, { type: 'snapshot', turn: r.turn }); settle(c, e); } else deliver(c, e, r.turn);
   }
 
   /** Before a submission is sent again: the words were for the zone the player was in. Moved elsewhere, it ends there. */
-  async function stillThere(c, e) {
+  async function stillThere(c, e, signal) {
     const revision = c.consentRevision;
-    const { data } = await within(lookMs, (signal) => call(c, (api) => api.getMe({ signal })), c.signal);        // (no answer: as if none came to the send itself)
+    const { data } = await call(c, (api) => api.getMe({ signal }));                          // (no answer: as if none came to the send itself)
     if (data?.me) takeMe(c, data.me, revision);
     if (!c.signal.aborted && zoneOf(c.me) !== e.zone) throw new BridgeError('zone_changed');
   }
@@ -656,16 +747,20 @@ export function createBridge({
 
   function start(e, settled = false) {
     Object.assign(e, { started: true, parts: [], times: { sent: now() } });
-    emit('turn-start', { ...about(e), settled });
+    // Only the scene knows whether this press used the input. Keep its answer with the submission.
+    const event = { ...about(e), settled, beside: e.resumed && e.beside === true };
+    emit('turn-start', event);
+    if (!e.resumed) e.beside = event.beside === true;
   }
 
   function step(c, e, ev) {
+    if (ev.turn?.seq != null) e.seq = ev.turn.seq;
     const before = e.machine;
     e.machine = turnReducer(before, ev);
     if (e.machine === before) return;
     const t = e.machine;
-    if (c.current === e) slowWatch(isWriting(t));
     if ([Phase.RUNNING, Phase.NARRATING].includes(t.phase)) e.began = true;
+    if (c.current === e) slowWatch(isWriting(t));
     if (t.phase === Phase.COMMITTED) {
       const zone = oneLine(t.state?.location?.zone);
       if (zone) e.zone = zone;
@@ -675,23 +770,28 @@ export function createBridge({
       if (e.parts.length) emit('turn-part', { ...about(e), parts: e.parts.slice() });
     }
     if (isActive(t.phase)) {
-      emit('turn-progress', { ...about(e), phase: t.phase, position: t.position, attempt: t.attempt, retryCode: t.retryCode,
-        connection: t.connection, commitUnknown: t.commitUnknown, slow: t.slow });
+      emit('turn-progress', { ...about(e), phase: t.phase, position: t.position, startsIn: t.startsIn, startsLate: t.startsLate, attempt: t.attempt, retryCode: t.retryCode,
+        connection: t.connection, commitUnknown: t.commitUnknown, held: t.held, slow: t.slow });
     }
   }
 
+  /**
+   * `staging` of talk() and act(): where the characters of the scene stand, `{ scene, npcs: { code: spot } }`, all codes of the
+   * operator's scenes.json; or a function that gives that, or null, asked before each send. Sent only to a server that asks for it;
+   * the words for them are its own (RFC-0004 §2.19).
+   */
   /** Say something to a character. Resolves once the server accepted the turn; what follows comes as events. */
-  function talk(npcName, text) {
+  function talk(npcName, text, { staging = null } = {}) {
     const npc = oneLine(npcName);
     if (!npc || [...npc].length > NAME_MAX_CHARS) return Promise.reject(new BridgeError('invalid_npc'));
     if (!oneLine(text)) return Promise.reject(new BridgeError('invalid_action', { reason: 'empty' }));
     names.add(npc);
-    return submit({ kind: 'talk', npc, near: npc, words: oneLine(text), action: talkAction(npc, text) });
+    return submit({ kind: 'talk', npc, near: npc, words: oneLine(text), action: talkAction(npc, text), staging });
   }
 
   /** Do something, in the player's own words. `near`: the character they stand with, given back in the events. */
-  function act(text, { near = null } = {}) {
-    return submit({ kind: 'act', npc: null, near, words: typeof text === 'string' ? text.trim() : '', action: text });
+  function act(text, { near = null, staging = null } = {}) {
+    return submit({ kind: 'act', npc: null, near, words: typeof text === 'string' ? text.trim() : '', action: text, staging });
   }
 
   async function submit(what) {
@@ -701,29 +801,12 @@ export function createBridge({
     const v = validateAction(what.action);
     if (!v.ok) throw new BridgeError('invalid_action', { reason: v.reason });
     const m = c.memory;
+    const version = c.me.state_version;
     const zone = zoneOf(c.me);                                 // where the player saw themselves when they said it: it goes there or nowhere
-    const doubtful = [...m.open.values()].filter((o) => o.voided && o.action === v.action).reverse();
-    for (const x of doubtful) {       // (each may have been said again)
-      if (await stands(c, x)) return { turnId: x.turnId, reused: true };
-    }
-    stillMeant(c, zone);
-    // The same words after a send that was not accepted are the same submission: the same id, so never a second turn.
-    const e = m.unsettled.get(v.action) ?? submission({ clientTurnId: newId(), sentAt: now() });
-    m.unsettled.delete(v.action);
-    Object.assign(e, what, { action: v.action, zone, placed: false, resumed: false, conn: c });
-    e.sender ??= createTurnSubmitter({
-      now, sentAt: e.sentAt ?? null, wasRefused: e.refused, recent: () => ours(e.conn, (api) => api.listTurns({ limit: RECENT_TURNS })),
-      postTurn: (id, action, { beforeResend, checkAge }) => within(sendMs, (signal) => write(e.conn, (api) => {
-        signal.throwIfAborted();                               // (given up before it was its turn: another try is under way)
-        stillMeant(e.conn, e.zone);
-        e.asking = true;                                       // until an answer says that there is no such turn
-        return api.postTurn(id, action, { zone: e.zone, signal, checkAge }).catch((err) => { if (err instanceof ApiError && !leavesItOpen(err)) e.asking = false; throw err; });
-      }, beforeResend), e.conn.signal),
-      newId: () => e.clientTurnId,
-      renewId: (at) => { e.sentAt = at; e.clientTurnId = newId(); return e.clientTurnId; },
-      sleep: (ms) => sleep(ms, e.conn.signal),
-      onRetry: (attempt, err) => step(e.conn, e, { type: 'retry', attempt, code: whyAgain(err), retryAfter: err.retryAfter }),
-    });
+    // The same words after a send that was not accepted are the same sentence: the same id, so never a second turn.
+    const s = m.sends.press(v.action);
+    const e = s.of ??= submission({ clientTurnId: s.id });
+    Object.assign(e, what, { clientTurnId: s.id, action: v.action, zone, placed: false, resumed: false });
     c.current = e;
     slowWatch(false);
     e.machine = turnReducer(initialTurnState(), { type: 'submit', action: v.action });
@@ -731,23 +814,51 @@ export function createBridge({
     step(c, e, { type: 'connection', mode: 'idle' });
     let result;
     try {
-      result = await e.sender.submit(v.action, { beforeResend: async () => {
-        await stillThere(c, e);
-        for (const x of doubtful) {
-          if (x.voided) await stands(c, x, e);
-          if (x.machine?.phase === Phase.COMMITTED) return { id: x.turnId, status: 'committed' };
-        }
-      } });
-      if (result.kind === 'accepted') e.turnId = result.turn.id;
-      if (e.turnId && !m.told.has(e.turnId)) m.open.set(e.turnId, e);
-      stillOurs(c);
+      result = await m.sends.run(s, { signal: c.signal,
+        post: async ({ signal, ...out }) => {
+          let staged;
+          const staging = () => (staged = typeof e.staging === 'function' ? e.staging() : e.staging);
+          const send = () => write(c, (api) => {
+            signal.throwIfAborted();                           // (given up before it was its turn)
+            stillMeant(c, zone);
+            e.heard = out.heard;
+            return api.postTurn(s.id, v.action, { zone, staging, signal, beforeResend: () => stillThere(c, e, signal), ...out,
+              leaving() { out.leaving(); onSending(); } }).finally(() => { if (e.heard === out.heard) e.heard = null; });
+          }, () => stillThere(c, e, signal));
+          try { return await send(); } catch (err) {
+            // An older server by now, which knows of no `staging`: it is asked what it takes, and the same id goes once more without
+            if (!staged || err?.writeReceived || !(err instanceof ApiError) || err.status !== 400 || err.code !== 'bad_request' || !c.api.accepts('turn_staging')) throw err;
+            await readSession().catch(() => { throw err; });
+            if (c.signal.aborted) throw c.signal.reason;
+            if (c.api.accepts('turn_staging')) throw err;
+            await stillThere(c, e, signal);
+            return send();
+          }
+        },
+        place: (signal) => stillThere(c, e, signal),
+        find: async (signal) => {
+          await recent(c, signal);
+          if (!s.turn && !Number.isFinite(s.since)) throw new ApiError({ code: 'retry_expired' });
+        },
+        getTurn: async (id, signal) => (await call(c, (api) => api.getTurn(id, { signal }))).data?.turn ?? null,
+        onRetry: (attempt, err) => step(c, e, { type: 'retry', attempt, code: whyAgain(err), retryAfter: err.retryAfter }) });
     } catch (err) {
-      if (!e.turnId && e.sender.pending) m.unsettled.set(v.action, e);           // (none left: the id was another turn's)
-      stillOurs(c);                                            // signed out, someone else, or closed: already said
+      if (c.signal.aborted) throw c.signal.reason;             // signed out, someone else, or closed: already said
       c.current = null;
-      emit('turn-failed', { ...about(e), error: err, uncertain: Boolean(e.sender.pending?.uncertain) });
+      const uncertain = m.sends.uncertain(v.action);
+      if (err.code === 'known') {                              // a turn of before stands: these words are done, and there is no second one
+        emit('turn-known', { ...about(e), known: m.open.get(err.turn.id)?.submissionId ?? m.told.get(err.turn.id), uncertain });
+        emit('state', snapshot());
+        if (uncertain) seek(c);
+        return { turnId: err.turn.id, reused: true };
+      }
+      if (err.code === 'fight_move' && !c.me?.fight && zone === zoneOf(c.me) && version === c.me?.state_version) {
+        const moves = cleanSuggestions(err.details?.moves);
+        if (moves.length) c.suggestions = moves;
+      }
+      emit('turn-failed', { ...about(e), error: err, uncertain });
       emit('state', snapshot());
-      if (c.me?.active_turn) takeUp(c, c.me.active_turn);      // read before the last repeat: perhaps this one
+      if (c.me?.active_turn) takeUp(c, c.me.active_turn); else if (uncertain) seek(c);        // perhaps this one
       if (err.code === 'zone_changed') refresh(c);             // where they are now
       throw err;
     }
@@ -758,38 +869,42 @@ export function createBridge({
       takeUp(c, result.turnId);
       throw err;
     }
-    if (m.told.has(e.turnId)) {                                // it had arrived: its turn was taken up, and is over
-      c.current = null;
-      emit('turn-known', { ...about(e), known: m.told.get(e.turnId) });
+    const r = m.sends.turn(result.turn.id);
+    submissionOf(c, r);
+    if (m.told.has(r.id)) {                                    // it had arrived: its turn was taken up, and is over
+      if (c.current === e) c.current = null;
+      if (m.told.get(r.id) !== e.submissionId) emit('turn-known', { ...about(e), known: m.told.get(r.id), uncertain: false });
       emit('state', snapshot());
-      return { turnId: e.turnId, reused: true };
+      return { turnId: r.id, reused: true };
     }
+    e.turnId = r.id;
+    m.open.set(r.id, e);
     e.times.accepted = now();
-    step(c, e, { type: 'accepted', turn: result.turn });
-    if (!isTerminal(e.machine.phase)) refreshMe(c);            // where the server has the player during this turn
-    run(c, e);
-    return { turnId: e.turnId, reused: result.reused };
+    step(c, e, { type: 'accepted', turn: r.turn });
+    if (r.over) end(c, r); else { refreshMe(c); follow(c, e); }                 // (where the server has the player during this turn)
+    return { turnId: r.id, reused: result.reused };
   }
 
-  /**
-   * The words of a turn that was voided for no reason of theirs are sent again: the server may have found meanwhile that
-   * it stands. Then it is delivered, and there is no second one.
-   */
-  async function stands(c, e, sending = null) {
-    c.moving = true;                                           // nothing else is sent while this is asked
-    try {
-      const { data } = await within(lookMs, (signal) => call(c, (api) => api.getTurn(e.turnId, { signal })), c.signal);
-      if (e.voided && data?.turn?.status === 'committed') deliver(c, e, data.turn);
-    } catch (err) {
-      if (c.signal.aborted || err?.status !== 404 || err.code !== 'turn_not_found') throw err;
-      if (e.voided) {
-        e.voided = false;
-        c.memory.open.delete(e.turnId);
-        return false;                                        // gone, not corrected: allow a new submission
-      }
-    } finally { c.moving = false; }
-    if (e.voided && c.current && c.current !== sending) throw new BridgeError('turn_in_progress', { turnId: c.current.turnId });
-    return !e.voided;
+  /** The newest turns, as the list has them: whichever is one of this page's is known then. */
+  async function recent(c, signal = undefined) {
+    const asked = c.asked.turns += 1;
+    const { data } = await ours(c, (api) => api.listTurns({ limit: RECENT_TURNS, signal }));
+    const items = (Array.isArray(data?.items) ? data.items : []).filter((t) => typeof t?.id === 'string');
+    const current = asked === c.asked.turns;      // replaying this list can itself settle a turn
+    for (const t of items.slice().reverse()) end(c, c.memory.sends.learn(t));
+    if (!current) return items;
+    // What the newest of them dealt in, as this reading has it: another turn by now, or none (the records were removed), and that is over
+    const last = items.find((t) => t.status === 'committed'), trade = readTrade(last);
+    if (last?.seq < c.committedSeq) return items;
+    c.committedSeq = last?.seq ?? -1;
+    const dealt = trade && !trade.none && !c.memory.told.has(last.id) ? { id: last.id, ...trade } : null;
+    if (dealt?.id !== c.dealt?.id) { c.dealt = dealt; emit('state', snapshot()); }
+    return items;
+  }
+  /** The server may have a turn of words that are in the input again: look, so that it is shown, or cancelled when nobody wants it. */
+  async function seek(c) {
+    if (await refreshMe(c) && c.me?.active_turn) takeUp(c, c.me.active_turn);
+    if (!c.signal.aborted && c.memory.sends.any) catchUp(c);
   }
 
   /**
@@ -798,51 +913,58 @@ export function createBridge({
    */
   async function takeUp(c, turnId) {
     const m = c.memory;
-    if (c.current || m.told.has(turnId)) return;
+    const known = m.sends.turn(turnId);
+    if (c.current) return;
+    if (m.told.has(turnId) || known?.wanted === false) {
+      emit('state', snapshot());                               // a refused send may just have left the page idle
+      return;
+    }
     let e = m.open.get(turnId) ?? submission({ turnId });
     m.open.set(turnId, e);                                     // from now on: signed out before it is read, it is not lost
+    if (known?.over) { end(c, known); return; }                // the list arrived before the refusal
     c.current = e;
     slowWatch(false);
-    Object.assign(e, { placed: false, parts: [], machine: initialTurnState() });
+    Object.assign(e, { placed: false, started: false, parts: [], machine: initialTurnState() });
     place(c);
     emit('state', snapshot());
     try {
       const { data } = await patiently(c, (api) => api.getTurn(turnId));
       if (!data?.turn) throw new ApiError({ network: true });
       if (!e.placed) await refreshMe(c);
-      if (c.signal.aborted || c.current !== e) return;
-      if (!e.action) {
-        const mine = claim(m, data.turn);
-        if (mine) { mine.zone = e.zone; mine.placed = e.placed; c.current = e = mine; }
-      }
-      describe(e, data.turn.action);
+      if (c.signal.aborted) return;
+      const r = m.sends.learn(data.turn);                      // (is it one of this page's, that is known now; is it over, it is told)
+      if (c.current?.turnId !== turnId || c.current.started) return;
+      e = c.current;
+      e.seq = r.turn.seq;
+      describe(e, r.turn.action);
       e.resumed = true;
       e.machine = turnReducer(initialTurnState(), { type: 'attach', turnId });
       start(e);
-      step(c, e, { type: 'snapshot', turn: data.turn });
-      run(c, e);
+      step(c, e, { type: 'snapshot', turn: r.turn });
+      follow(c, e);
     } catch (err) {
       quiet(c, err);
-      await lose(c, e);
+      if (c.current?.turnId === turnId) await lose(c, c.current);
     }
   }
 
   /** Follow the current turn to its end, over SSE and then by polling. */
-  async function run(c, e) {
-    if (isTerminal(e.machine.phase)) { settle(c, e); return; }
+  async function follow(c, e) {
     const { turnId } = e;
-    const own = new AbortController();
+    const own = e.follow = new AbortController();
     const cut = () => own.abort(c.signal.reason);
     c.signal.addEventListener('abort', cut, { once: true });
+    const { sends } = c.memory;
     try {
       await followStream({
         stream: sseStream(({ lastEventId, signal }) => call(c, (api) => api.turnEvents(turnId, { lastEventId, signal })),
           { idleMs: streamIdleMs }),
         poll: turnPoller((id, o) => call(c, (api) => api.getTurn(id, o)), turnId),
         onEvent: (ev) => {
-          if (c.current !== e) return;
+          if (ev.type === 'snapshot') ev = { ...ev, turn: sends.learn(ev.turn)?.turn };             // (what is known may be newer)
+          else if (TURN_TERMINAL.has(ev.type)) sends.learn({ ...ev.data, id: turnId, status: ev.type, ...(e.machine.corrected && { corrected: e.machine.corrected }) });
+          if (c.current !== e || own.signal.aborted) return;   // (it has ended: `end`, which does not wait for the stream to close)
           step(c, e, ev.type === 'snapshot' ? ev : { type: ev.type, data: ev.data });
-          if (isTerminal(e.machine.phase)) { settle(c, e); own.abort(); }          // not waiting for the stream to close
         },
         onConnection: (mode) => { if (c.current === e && isActive(e.machine.phase)) step(c, e, { type: 'connection', mode }); },
         sleep: (ms) => sleep(ms, own.signal),
@@ -884,16 +1006,22 @@ export function createBridge({
     const m = c.memory;
     const t = e.machine;
     e.times.done = now();
+    e.follow?.abort();
     if (c.current === e) c.current = null;
     m.told.set(e.turnId, e.submissionId);
     if (t.phase === Phase.VOIDED) {
       if (c.me?.active_turn === e.turnId) c.me = { ...c.me, active_turn: null };
       e.voided = CORRECTABLE_VOID.has(t.error?.code);
       if (!e.voided) m.open.delete(e.turnId);
-      emit('turn-void', { ...about(e), error: t.error, began: t.began || e.began === true });
+      emit('turn-void', { ...about(e), error: t.error, began: e.began === true });
       if (e.voided) recheck(c, e);
     } else {
       m.open.delete(e.turnId);
+      if (e.seq == null) c.asked.turns += 1;
+      if (e.seq == null || e.seq >= c.committedSeq) {
+        c.committedSeq = e.seq ?? -1;
+        c.dealt = null;
+      }
       if (c.me) {
         const here = t.state?.location?.zone === c.me.location?.zone;
         const active_turn = c.me.active_turn === e.turnId ? null : c.me.active_turn;
@@ -904,9 +1032,11 @@ export function createBridge({
         else if (here) suggest(c, t);
       }
       const { sent, accepted = null, firstPart = null, done } = e.times;
-      const elapsed = (at) => sent == null || at === null ? null : at - sent;
-      emit('turn-done', { ...about(e), parts: e.parts.slice(), suggestions: c.suggestions.slice(), state: t.state,
-        corrected: corrected || Boolean(t.corrected),
+      // (that a step does not count yet stands at the end of the answer: read with it, and in the record with it)
+      const parts = t.unconfirmed ? [...e.parts, { kind: NARRATION, text: `（${words('turn.unconfirmed')}）` }] : e.parts.slice();
+      const elapsed = (at) => sent == null || at == null ? null : at - sent;
+      emit('turn-done', { ...about(e), parts, suggestions: c.suggestions.slice(), state: t.state, trade: t.trade,
+        corrected: corrected || Boolean(t.corrected), unconfirmed: t.unconfirmed,
         timing: { acceptedMs: elapsed(accepted), firstPartMs: elapsed(firstPart), doneMs: elapsed(done) } });
     }
     emit('state', snapshot());
@@ -919,26 +1049,23 @@ export function createBridge({
       for (const ms of recheckDelays) {
         await sleep(ms, c.signal);
         if (!e.voided) return;
-        const { data } = await patiently(c, (api) => api.getTurn(e.turnId));
-        if (e.voided && data?.turn?.status === 'committed') { deliver(c, e, data.turn); return; }
+        await recent(c).catch(async (err) => { if (c.signal.aborted) throw err; c.memory.sends.learn((await patiently(c, (api) => api.getTurn(e.turnId))).data?.turn); });       // (either says it)
       }
     } catch (err) { quiet(c, err); }
   }
 
-  /** Ask the server to drop the turn that is current now. The turn's own end still comes as an event. */
+  /**
+   * Ask the server to drop the turn that is current now. The turn's own end still comes as an event. One that is still being
+   * sent is not sent again (`turn-failed` with `stopped`), and dropped if the server takes it after all.
+   */
   async function cancel() {
     const c = conn;
     const e = c?.current;
     if (!e) return { requested: false, code: 'no_turn' };
-    if (!e.turnId) return { requested: false, code: 'not_accepted' };
-    const { turnId } = e;
-    try {
-      await write(c, (api) => api.cancelTurn(turnId), () => { if (c.current !== e) throw new BridgeError('turn_finished'); });
-      return { requested: true };                              // voided or committed: the stream says which
-    } catch (err) {
-      if (err instanceof ApiError || err instanceof BridgeError) return { requested: false, code: err.code };
-      throw err;
-    }
+    if (!e.turnId) { c.memory.sends.cancel(e.action); return { requested: true }; }
+    const err = await c.memory.sends.refuse(e.turnId);
+    if (c.signal.aborted) return { requested: false, code: c.signal.reason.code };
+    return err ? { requested: false, code: err.code } : { requested: true };       // voided or committed: `end` says which
   }
 
   // ───────────────────────────────── moving between zones, consent
@@ -946,7 +1073,14 @@ export function createBridge({
   const canTravel = (zoneId) => Boolean(readTravel(conn?.me?.travel)?.destinations.some((d) => d.zoneId === zoneId));
 
   /** Move to a zone the server offers. Resolves to the new state; not a turn. */
-  async function travel(zoneId) {
+  /** Ask the server where the character is now (`state.zone`). False: it did not say. */
+  async function locate() {
+    const c = conn;
+    return status === Status.READY && Boolean(c?.me) && await refreshMe(c) && conn === c;
+  }
+
+  /** `from`: only if they are there still when the server moves them; anywhere else they stay (`zone_changed`). A server of before is not asked that. */
+  async function travel(zoneId, { from = null } = {}) {
     const c = conn;
     if (status !== Status.READY || !c?.me) throw new BridgeError(status === Status.OFFLINE ? 'offline' : 'not_ready', { status });
     if (c.current || c.moving) throw new BridgeError('turn_in_progress', { turnId: c.current?.turnId ?? null });
@@ -954,7 +1088,7 @@ export function createBridge({
     c.moving = true;
     try {
       const revision = c.consentRevision;
-      const { data } = await write(c, (api) => api.travel(zoneId));
+      const { data } = await write(c, (api) => api.travel(zoneId, from));
       if (data?.me) takeMe(c, data.me, revision);
       else await refreshMe(c);
       stillOurs(c);
@@ -974,6 +1108,45 @@ export function createBridge({
     }
   }
 
+  /** The fight with a foe of the scene began (`foe`: its name in the world). Resolves to the id the server gives it; throws an ApiError or a BridgeError. */
+  async function hunt(foe) {
+    const c = conn;
+    if (status !== Status.READY || !c?.me) throw new BridgeError(status === Status.OFFLINE ? 'offline' : 'not_ready', { status });
+    const { data } = await write(c, (api) => api.hunt(foe));
+    if (typeof data?.hunt?.id !== 'string') throw new BridgeError('no_answer');        // (it began, and which it is was lost on the way: api.js)
+    return data.hunt.id;
+  }
+
+  /** That foe is beaten. Resolves to what it left, in the server's words (`{ got, left }`, '' for nothing), or null: that was lost
+   *  on the way, and the bag was read instead. The bag of `state` has it by then, and so has `bag`, which is that of this very answer
+   *  (null: it said none): what is told of it later is told by that one. Asked again it is the same answer, given once. */
+  async function huntWon(id) {
+    const c = conn;
+    if (status !== Status.READY || !c?.me) throw new BridgeError(status === Status.OFFLINE ? 'offline' : 'not_ready', { status });
+    const revision = c.consentRevision;
+    const { data } = await write(c, (api) => api.huntWon(id));
+    if (conn === c && data?.me) takeMe(c, data.me, revision);
+    return typeof data?.hunt?.got === 'string' ? { got: oneLine(data.hunt.got), left: oneLine(data.hunt.left), bag: readBag(data.me?.bag) } : null;
+  }
+
+  /** One of `play.loop`: `ask(api)` is sent, and the `/me` it brings taken. Each may be asked again, and counts once (api.js). */
+  async function onTheRoad(ask) {
+    const c = conn;
+    if (status !== Status.READY || !c?.me) throw new BridgeError(status === Status.OFFLINE ? 'offline' : 'not_ready', { status });
+    const revision = c.consentRevision;
+    const { data, headers } = await write(c, ask);
+    if (conn === c && data?.me) takeMe(c, data.me, revision);
+    return headers;
+  }
+  async function drink(id) {
+    const headers = await onTheRoad((api) => api.drink(id));
+    const heals = Number(headers?.get?.('X-Seed-Heals'));
+    return Number.isSafeInteger(heals) && heals > 0 ? heals : null;
+  }
+
+  const fell = (night) => onTheRoad((api) => api.fell(night));
+  const learned = (what) => onTheRoad((api) => api.learned(what));
+
   /**
    * Make the player's character (the names are checked with validateCharacterName before). Resolves to the state; throws an
    * ApiError (name_taken, invalid_name) or a BridgeError. Is there one already, that one is used.
@@ -984,8 +1157,8 @@ export function createBridge({
     try {
       const { data } = await write(c, (api) => api.createCharacter(name, appearance));
       if (conn === c && typeof data?.view === 'string') {      // a character made ends the view it was sent with
-        c.session = c.memory.session = { ...c.session, view: data.view };      // (else it looks as if the first one was replaced)
-        c.api.setView(data.view);
+        c.session = c.memory.session = { ...c.session, view: data.view, character_generation: data.character_generation, has_character: true };
+        c.api.setView(data.view, data.character_generation);
       }
     } catch (err) {
       if (!(err instanceof ApiError) || err.code !== 'character_exists') throw err;
@@ -1019,15 +1192,10 @@ export function createBridge({
   async function answerConsent(collect, { version = null } = {}) {
     const c = conn;
     if (!c?.me) throw new BridgeError('not_ready', { status });
-    const answer = c.answering.then(() => {
-      stillOurs(c);
-      return write(c, (api) => api.setConsent(collect, version));
-    });
-    c.answering = answer.catch(() => {});
     let asked = true;
     let older = false;                                         // an answer older than what is known here says nothing of now
     try {
-      const { data } = await answer;
+      const { data } = await c.writeConsent(() => write(c, (api) => api.setConsent(collect, version)));
       if (data?.me) takeMe(c, data.me, null);
       older = Boolean(data?.me) && c.me !== data.me;
     } catch (err) {
@@ -1061,6 +1229,15 @@ export function createBridge({
     life.abort(new BridgeError('closed'));
   }
 
-  return { connect, talk, act, cancel, travel, canTravel, answerConsent, createCharacter, logout, remember, holds, on, close,
+  /**
+   * What another connection of this page to the same server needs to be of this session (the shell's people.js), or null: its CSRF
+   * value and view, and where the server lets players see each other. Only while turns can be sent: a player with a character.
+   */
+  function pass() {
+    const s = conn?.session;
+    return status === Status.READY && s?.presence && typeof s.csrf === 'string' && typeof s.view === 'string' ? { player: s.player_id, csrf: s.csrf, view: s.view, offer: s.presence } : null;
+  }
+
+  return { connect, talk, act, cancel, travel, hunt, huntWon, drink, fell, learned, locate, canTravel, answerConsent, createCharacter, logout, remember, holds, pass, on, close,
     get state() { return snapshot(); } };
 }

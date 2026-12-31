@@ -27,7 +27,7 @@ from theseed.fs import SaveRoot  # noqa: E402
 from theseed.llm import DecisionHTTP, ModelSet, OpenAICompatible, OpenAIEmbedding, TextBackedDecision, TypedQuestionsHTTP, new_session_id, recording  # noqa: E402
 from theseed_server import play as play_module  # noqa: E402
 from theseed_server.play_support import ModelSupport  # noqa: E402
-from theseed_server import play_usage  # noqa: E402
+from theseed_server import play_pace, play_usage  # noqa: E402
 from theseed_server.play_usage import Tally, UsageLog  # noqa: E402
 from theseed_server.settings import PlaySettings, RateLimits  # noqa: E402
 
@@ -545,6 +545,16 @@ class RecordTests(UsageCase):
         self.assertTrue(self.service_up.hold[0].wait(10))
         return a
 
+    def test_support_keeps_the_refusal_when_stopped_during_the_retry(self):
+        self.service_up.fail = [429]
+        with unittest.mock.patch.object(play_pace, "HOLD_SECONDS", 0.1):
+            self.support_under_way()
+        self.assertEqual(len(self.service_up.requests), 2)
+        line = self.stopped_line()
+        self.assertEqual((line["reason"], line["unfinished"]), ("server_restarted", 1))
+        (call,) = line["calls"]
+        self.assertEqual((call["use"], call["again"], call["n"], call["error"]), ("support", False, 1, 1))
+
     def test_support_still_asking_at_the_stop_is_a_line_and_only_one(self):
         self.support_under_way()
         self.assertEqual(self.lines(), [])                              # it may answer yet
@@ -791,12 +801,18 @@ class HarmlessTests(UsageCase):
 
 
 class DayTests(UsageCase):
-    play_overrides = {"rate_limits": RateLimits(enabled=True, daily_reset_timezone="Asia/Taipei"), "usage_retention_days": 3}
+    play_overrides = {"rate_limits": RateLimits(enabled=True), "usage_retention_days": 3}
 
     def test_the_day_is_the_daily_limits_and_old_days_go(self):
-        self.start()
+        from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+        try:
+            ZoneInfo("Asia/Taipei")
+            zone, hours = "Asia/Taipei", 8
+        except ZoneInfoNotFoundError:                          # Windows without tzdata
+            zone, hours = "UTC", 16
+        self.start(rate_limits=RateLimits(enabled=True, daily_reset_timezone=zone))
         a = self.player("1001", "阿石")
-        self.clock[0] = T0 + 7 * 3600 + 59 * 60                         # 23:59 in Taipei
+        self.clock[0] = T0 + hours * 3600 - 60                 # one minute before local midnight
         self.play_turn(a, "#look 看看")
         self.clock[0] += 120
         self.play_turn(a, "#bell 敲鐘")

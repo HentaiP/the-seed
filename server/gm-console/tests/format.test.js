@@ -240,7 +240,11 @@ test('a player page never labels a new character’s turns as the previous chara
   const make = new Function('h', 'card', 'hint', 'button', 'askReason', 'post', 'show', 'get', 'clock', 'bdi', 'TURN',
     source + ';return contentCard;');
   const card = make((tag, props, ...children) => ({ children }), (...args) => args, x => x, (label, click) => click,
-    opts => { ask = opts; }, async () => ({ state: 'ok', turns: [{ action: 'new text' }] }),
+    opts => { ask = opts; }, async (path, body) => {
+      assert.equal(path, '/api/players/a/content');
+      assert.deepEqual(body, { reason: 'reason', character: 'old' });
+      return { state: 'ok', turns: [{ action: 'new text' }] };
+    },
     (box, ...items) => { box.items = items; }, async () => ({ state: 'ok', player: { character: 'new' } }),
     String, String, {})({ id: 'a', character: 'old' });
   card[2]();
@@ -248,3 +252,60 @@ test('a player page never labels a new character’s turns as the previous chara
   assert.doesNotMatch(JSON.stringify(card.at(-1)), /new text/);
   assert.match(JSON.stringify(card.at(-1)), /重新整理/);
 });
+
+test('notice and reason limits count normalised code points, not UTF-16 units', () => {
+  for (const [min, max] of [[1, 1000], [2, 200]]) {
+    const last = '字'.repeat(max - 2) + '𠮷。';
+    assert.equal(f.fitsText(last, min, max), true);
+    assert.equal(f.fitsText(last + '字', min, max), false);
+    assert.equal(f.fitsText(' ' + 'e\u0301'.repeat(max) + ' ', min, max), true);
+    assert.equal(f.fitsText('𠮷', min, max), min === 1);
+    assert.equal(f.fitsText('  ', min, max), false);
+  }
+});
+
+for (const offline of [true, false]) {
+  test(`a confirmed cancellation survives a late ${offline ? 'failure' : 'queued reply'}`, async (t) => {
+    const { ask, closeDialog } = await import(new URL('dialogs.js', src));
+    class Element {
+      children = [];
+      append(child) { this.children.push(child); }
+      replaceChildren() { this.children = []; }
+      addEventListener(event, handler) { this[event] = handler; }
+      querySelector() { return null; }
+      setAttribute() {}
+      showModal() {}
+      focus() {}
+    }
+    const dialog = new Element();
+    const globals = { Node: globalThis.Node, document: globalThis.document, fetch, setTimeout };
+    t.after(() => { closeDialog(); Object.assign(globalThis, globals); });
+    globalThis.Node = Element;
+    globalThis.document = { createElement: () => new Element(), createTextNode: String, querySelector: () => dialog };
+    globalThis.setTimeout = (fn) => queueMicrotask(fn);
+    const queued = { action: 'event-stop', state: 'waiting', stage: 'queued', recorded: true };
+    const answer = (value) => ({ ok: true, json: () => value });
+    const outcomes = [];
+    let release;
+    let polls = 0;
+    globalThis.fetch = async (path, { method }) => {
+      if (method === 'POST') return answer(path.endsWith('/cancel') ? { ...queued, state: 'cancelled' } : queued);
+      if (++polls === 1) await new Promise((resolve) => { release = resolve; });
+      if (offline || polls > 1) throw new Error('offline');
+      return answer(queued);
+    };
+    ask({ title: '停止事件', path: '/stop', button: '停止', after: (op) => outcomes.push(op.state) });
+    const form = dialog.children[1];
+    const [, result, buttons] = form.children;
+    const following = form.submit({ preventDefault() {} });
+    await new Promise(setImmediate);
+    await buttons.children[0].click();
+    const immediate = JSON.stringify(result);
+    release();
+    await following;
+    assert.match(JSON.stringify(result), /已取消，確定沒有執行/);
+    assert.equal(JSON.stringify(result), immediate);
+    assert.deepEqual(outcomes, ['cancelled']);
+    assert.equal(polls, 1);
+  });
+}

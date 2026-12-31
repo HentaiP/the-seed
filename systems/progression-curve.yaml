@@ -70,9 +70,9 @@ milestones:
   - zone: 1
     recommended_level: 3
     player_avg_hp: 410
-    mob_hp: 185
+    mob_hp: 184
     boss_bars: 3
-    boss_total_hp: 3825
+    boss_total_hp: 3828
   - zone: 10
     recommended_level: 16
     player_avg_hp: 1920
@@ -84,7 +84,7 @@ milestones:
     player_avg_hp: 4950
     mob_hp: 2690
     boss_bars: 4
-    boss_total_hp: 76050
+    boss_total_hp: 76048
   - zone: 50
     recommended_level: 60
     player_avg_hp: 11800
@@ -96,7 +96,7 @@ milestones:
     player_avg_hp: 20400
     mob_hp: 16790
     boss_bars: 5
-    boss_total_hp: 685125
+    boss_total_hp: 585060
   - zone: 100
     recommended_level: 100
     player_avg_hp: 29500

@@ -404,19 +404,21 @@ def zone_summary(zone) -> dict:
 
 def zone_text(label: str, summary: dict, total: int | None = None) -> str:
     """The human text of a zone summary. `total` is the real number of errors (see zone_summary)."""
+    label = safe_line(label)
     if summary["ok"]:
-        lines = [f"✓ {label}：通過驗證（zone_id {summary['zone_id'] or '(未宣告)'}）"]
+        zone_id = safe_line(summary["zone_id"] or "(未宣告)")
+        lines = [f"✓ {label}：通過驗證（zone_id {zone_id}）"]
         for key, caption in (("npcs", "NPC"), ("quests", "任務"), ("flags", "旗標")):
-            values = summary[key]
+            values = [safe_line(value) for value in summary[key]]
             lines.append(f"- {caption} {len(values)}" + (f"：{', '.join(values)}" if values else ""))
-        lines += [f"- 警告：{warning}" for warning in summary.get("warnings", [])]
+        lines += [f"- 警告：{safe_line(warning)}" for warning in summary.get("warnings", [])]
         return "\n".join(lines)
     errors = summary["errors"]
     listed = len(errors) - (1 if errors and errors[-1].startswith(OMISSION_PREFIX) else 0)
     count = max(total or 0, len(errors))
     # the heading counts the errors there are, not the ones that fit: it says how many are shown when they differ
     heading = f"✗ {label}：{count} 個錯誤" + (f"（僅列出前 {listed} 個）" if count > listed else "")
-    return "\n".join([heading] + [f"- {error}" for error in errors])
+    return "\n".join([heading] + [f"- {safe_line(error)}" for error in errors])
 
 
 def template_description(name: str, text: str) -> str:

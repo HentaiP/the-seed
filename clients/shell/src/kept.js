@@ -39,6 +39,12 @@ export function createKept(store, key) {
       let x = null;
       try { x = JSON.parse(store.getItem(key)); } catch { /* no storage, or not what this page wrote */ }
       if (sound(x)) {
+        // Older tabs copied a submission into drafts while its answer was missing.
+        if (x.turns && x.words) {
+          const locked = new Set([...x.turns.open, ...x.turns.unsettled.filter((e) => e.refused !== true)].map((e) => e.id));
+          x.words.drafts = x.words.drafts.filter(([, d]) =>
+            !d.from || d.mode !== d.from.mode || d.text !== d.from.text || !d.from.ids.some((id) => locked.has(id)));
+        }
         const guest = x.guest && Math.abs(now - x.guest.at) < KEPT_MS ? x.guest.words : null;
         if (Math.abs(now - x.at) < KEPT_MS) return { ...x, guest, guestAt: x.guest?.at ?? null };
         if (guest) return { v: 1, at: x.guest.at, turns: null, words: guest, guest: null };

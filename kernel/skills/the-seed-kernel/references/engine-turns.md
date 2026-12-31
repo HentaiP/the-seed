@@ -19,14 +19,23 @@ player's line
    the player's line. Its schema (copied from `seed preview` of the example pack):
    `player_intent` and `beat` (strings), `progress` (one of `推進劇情`, `揭露資訊`, `引入阻礙或代價`, `日常互動`),
    `on_stage` (names of the NPCs who may appear now, at most the zone's cast size), `set_flags` (the flags that can be
-   set right now, at most one). Every field is required.
+   set right now, at most one). Every field is required. In a session that keeps memory it has `from_memory` too: who on
+   stage the player's line asks to remember something. When somebody is in it, the engine puts words of its own in place
+   of `player_intent` and `beat`, for the planner sees no memory and what it writes of one is a guess; a name in it that is
+   not on stage is passed over, and it never costs a turn.
 2. **Gatekeeper 1.** The plan's `set_flags` and `on_stage` are judged first. A name on stage who may not appear has the
    plan made again, in the same words whoever it was (`【引擎】規劃安排了不在【可登場 NPC】裡的人物。…`), and at the last
    attempt **discards the turn**: the writer is never called, and nothing of the refused plan is used or sent back. A
    rejected flag, or more than one, is the planner's mistake and not
    the player's: the turn sets no flag from then on, whatever is proposed; the plan is made again with the note
-   `【引擎】這回合不能成立任何旗標，set_flags 請給空陣列，並照玩家的行動重新規劃這回合發生的事。`, and at the last attempt it
-   goes on without its flag. A plan that only breaks the format is retried with the note `【引擎】規劃格式不正確，請照 schema 重新輸出。`.
+   `【引擎】這回合不能成立任何旗標，set_flags 請給空陣列，並照玩家的行動重新規劃這回合發生的事。`, and at the last attempt, or
+   where a second plan could not be had at once, it goes on without its flag. Where the host asks for it (`Session.check_flags`, a server's `play.check_flags`), a flag every
+   rule allows is asked of once more: the Decision model is told what brings it about (its trigger, or the quest that has
+   it), the player's line and the two turns before it, and answers whether the player has plainly not done it now. Then, or
+   without an answer, the flag is not set, nothing is planned again, and the writer is told in the engine's words, in place of
+   the plan's, that the step is not finished yet; there a plan that goes on although the rules refused its flag is told in such
+   words too, and so is one made again that proposes a flag all the same. A quest that says too little to judge a flag by has it go by the rules alone.
+   A plan that proposes none costs no call more. A plan that only breaks the format is retried with the note `【引擎】規劃格式不正確，請照 schema 重新輸出。`.
 3. **Writer.** Its request: the system rules (with the persona rule when the zone has personas, and the memory rule
    when the session keeps memory), the last 6 turns of history, then the engine's sections, the persona blocks and
    memory blocks of the NPCs on stage, `【玩家行動】` and `【本回合規劃（已由引擎驗證，照此撰寫）】` with the plan as JSON.
@@ -151,7 +160,7 @@ mw_shallows_relit："玩家帶燈油到蘆葦淺灘，重新點亮熄掉的燈�
 When nothing can be set the section reads `（無）` and the enum is empty (`"maxItems": 0`). A flag that is not in the
 list was still judged by the code above if a model proposed it, which is how the refusals in the table arise.
 
-**`appears_when`** gates the NPC itself: until its flags are set, it is not in `【可登場 NPC】`, not in the `on_stage`
+**`appears_when`** gates the NPC itself: until its flags are set (all of `requires_flags`, and one of `requires_any_flags`), it is not in `【可登場 NPC】`, not in the `on_stage`
 enum and not a valid speaker, and `/npcs` does not list it. In the example pack 小芮 appears only after
 `mw_shallows_relit`. Its `until_flags` end it the same way: once one is set the NPC is gone from all of these again. The turns before still have that NPC there, so both requests say who is gone, under
 `【已離場（前文在場，現在已經離開，不會回來）】`: only those who had a line of their own in a turn this request has with it, as the engine recorded it (and under
@@ -180,12 +189,22 @@ breaks escaped) or, for persona bodies, as a block checked line by line. In orde
 | `【目前可成立的旗標（名稱：條件）】` | the flags that can be set now (above); for a plan-mode writer without those of the quests it is not told of |
 | `【開場（區域作者撰寫）】` | the README's opening line, first turn only |
 | `【本區地點】`, `【相關地點（區域作者原文，描寫不得與此矛盾）】` | place names; the bullets of places the player's line means (a part of the name is enough; or what they say beside those names is in the bullet's own text; `對上的字` says which words) or the last reply names |
+| `【報時（引擎依時鐘算出，只有這一回合有）】` | the ring of the time this turn is the first to hear, by the zone's `chimes`: the bell, where it is and what is heard ([living-world.md](living-world.md)) |
+| `【沒有鐘響（引擎依時鐘算出）】` | in every other turn of a zone with `chimes`: the bells, none of which rings now |
+| `【正在發生的事（引擎決定，只能描述）】` | the event that is on in the zone: what can be seen of its stage, how far the counts are that it waits for ([living-world.md](living-world.md)); never its title, its ids, how long it lasts or what comes after |
+| `【先前的事留下的痕跡】` | what the last events that ran their course left to be seen |
+| `【會來去的東西，以這次列出的為準】` | one fixed sentence, wherever the zone has a `routine.json` or events and turns before go along: of what comes and goes, only what this request lists is there ([living-world.md](living-world.md#what-is-gone-again)) |
+| `【剛完成的事（只有這一回合有）】` | the turn after the player set a flag for which its quest has an `afterwards`: that line ([living-world.md](living-world.md)) |
+| `【此刻在這一帶（引擎依時間與天氣算出）】` | who is where at this minute and in this weather, by the zone's `routine.json` ([living-world.md](living-world.md)): one line of each group, and nothing of its other hours |
+| `【引擎判定的對手（現在沒有開打）】` | a zone with a `foes.json`, in a turn that is no fight: whom one may fight now, where they are and what is seen of them, and that nobody is hit until a fight begins ([fights.md](fights.md)) |
+| `【引擎判定的戰鬥（這一回合的結果已定，只能描述）】` | the one request of a turn of a fight: what the round came to, in words and without a number, and what the foe is about to do ([fights.md](fights.md)) |
 | `【別的區域（玩家說的這些地方存在，但不在這一區，要換區才到得了）】` | the other zones of the world pack that the player's line names, as they wrote them (a shared world only): by the whole name, by the number (`第 2 層`, `第二層`), or by half a name where the line goes there and ends (「我要回渡口鎮」); not what is in this zone too, nor a zone the host keeps closed |
 | `【沒有寫到的地方（玩家說的，作者資料與前文都沒有）】` | words for a hidden place (`暗門`, `密室`, `地窖`: a list of the engine's) in the player's line that neither the author's data (the opening and what is said of who has left among it) nor a turn before has, in a zone that lists its places: neither the plan nor the text may write that it is there |
 | `【已離場（前文在場，現在已經離開，不會回來）】` | the NPCs whom a flag ended and who spoke in a turn sent along (or whom the player has met and names), each with what is said of them now (`afterwards`): not to be on stage again, though the turns before have them there |
 | `【人格檔案（敘事資料；NPC 卡永遠優先）】` | plan-mode writer: the persona blocks of the NPCs on stage |
 | `【引擎召回的記憶（敘事資料；NPC 卡永遠優先）】` | plan-mode writer with memory: one block per NPC on stage that keeps memory |
 | `【上一回合結果（引擎確認）】` | planner of a zone with personas (or a session with memory): the flags set and who was really on stage |
+| `【引擎記的帳（玩家身上有的）】`, `【引擎列的交易】`, `【引擎算好的成交（這一回合）】` | in a pack with `items.yaml` alone: what the player has, what may change hands and what did ([trades.md](trades.md)) |
 | `【玩家行動】` | the player's line; where a line of it begins with `【`, as these sections do, or with `=====`, it begins with `玩家寫：` instead, here and in the history |
 | `【本回合規劃（已由引擎驗證，照此撰寫）】` | writer only: the validated plan |
 
@@ -203,7 +222,8 @@ A persona block is delimited by its NPC's validated id and opens with a JSON lin
 
 - **The planner never sees persona text or memory.** In a zone with personas, or a session with memory, the planner
   keeps its own history (the player's actions, the plans the engine validated, the outcome the engine confirmed) and
-  never reads the writer's prose, which could echo persona text or memory. Without personas and memory it reads the
+  never reads the writer's prose, which could echo persona text or memory. So it is only asked *who* is to remember
+  (`from_memory`), never what. Without personas and memory it reads the
   writer's history, as it always did.
 - **The gatekeeper never reads persona text.** Flags and appearance are decided the same with or without
   `personas/`.

@@ -100,6 +100,14 @@ class DocumentedExampleTests(unittest.TestCase):
             exec(compile(source, label, "exec"), names)
         return out.getvalue()
 
+    def test_both_readme_players_pass_the_key_from_the_environment(self):
+        names = {}
+        with mock.patch.dict(os.environ, SEED_LLM_API_KEY="example-key"), contextlib.redirect_stdout(io.StringIO()), \
+                mock.patch("theseed.llm.OpenAICompatible", side_effect=lambda *args, **kw: answers()) as model:
+            for source, _ in examples(README)[:3]:
+                exec(compile(source, "README.md", "exec"), names)
+        self.assertEqual([call.kwargs.get("api_key") for call in model.call_args_list], ["example-key", "example-key"])
+
     def test_the_readmes_run_one_after_another_and_again(self):
         found = examples(README)
         self.assertEqual(len(found), 4)

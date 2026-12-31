@@ -2,8 +2,8 @@
 // say the same thing in both clients. No DOM.
 
 import { CORRECTABLE_VOID } from './bridge.js';
-import { has, progressText, t, weatherText } from '../../web/src/strings.js';
-import { isLastTurn } from '../../web/src/turns.js';
+import { aheadText, has, progressText, t, voidKey, weatherText } from '../../web/src/strings.js';
+import { busyReason } from '../../web/src/turns.js';
 
 /** Nothing here says it: that is for whoever runs the site to find, not for the player to read. */
 function unnamed(err, key) {
@@ -14,8 +14,8 @@ function unnamed(err, key) {
 /** An error (ApiError, BridgeError or a §2.9 error object) in words. */
 export function describeError(err) {
   if (!err || err.network || err.code === 'network' || err.code === 'offline') return t('error.network');
-  if (isLastTurn(err)) return t('error.last_turn');
-  const key = `error.${err.code}`;
+  const why = `error.${busyReason(err)}`;
+  const key = has(why) ? why : `error.${err.code}`;
   const seconds = err.retryAfter ?? err.retry_after ?? null;
   if (seconds !== null && has(`${key}.retry`)) return t(`${key}.retry`, { seconds });
   if (err.reason && has(`action.${err.reason}`)) return t(`action.${err.reason}`);
@@ -29,20 +29,20 @@ export function describeFailed({ error, uncertain, again = true }) {
   return `${has(`error.${error?.code}.unsure`) ? t(`error.${error.code}.unsure`) : ''}${t(again ? 'turn.uncertain' : 'turn.uncertain.bare')}`;
 }
 
-/** Why a turn was voided. `began`: the server had begun to write it, so the next one may have to wait for the end of that. */
-export function describeVoid(error, { began = false } = {}) {
+/** Why a turn was voided. */
+export function describeVoid(error) {
   if (CORRECTABLE_VOID.has(error?.code)) return t('void.checking');         // the same words again look at it first (bridge.js)
-  const key = `void.${error?.code}${began && has(`void.${error?.code}.began`) ? '.began' : ''}`;
+  const key = voidKey(error);
   return has(key) ? t(key) : unnamed(error, 'void.unknown');
 }
 
 /** What an unfinished turn is waiting for (the `turn-progress` event). */
 export const describeProgress = progressText;
 
-/** The hour and weather of a zone (`state.here`), for the ids that have words; '' when none has. */
+/** The hour and weather of a zone (`state.here`), for the ids that have words, and how long until dark or light; '' when none has. */
 export function describeHere(here) {
   if (!here) return '';
   const period = has(`period.${here.period}`) ? t(`period.${here.period}`) : '';
   const weather = here.weather ? weatherText(here.weather) : '';
-  return [period, weather === here.weather ? '' : weather].filter(Boolean).join('・');
+  return [period, weather === here.weather ? '' : weather, aheadText(here)].filter(Boolean).join('・');
 }

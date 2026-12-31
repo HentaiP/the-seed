@@ -316,6 +316,18 @@ class WindowsQuoteInThePathTests(unittest.TestCase):
                                                        "--deployment", "mw-main", "--packet", "p-1"])
                 self.assertIn("DIR: ", text)
 
+    def test_percent_paths_are_placeholders_only_on_windows(self):
+        for option, word in (("--ledger", "DIR"), ("--key", "FILE")):
+            for path in (r"C:\Seed Data\%SAVE%", r"C:\100%"):
+                with self.subTest(option=option, path=path):
+                    parts = ["seed", "nexus", f"{option}={path}"]
+                    text = cli_nexus.paste_command(parts, windows=True)
+                    self.assertEqual(text.split("`")[1], f"seed nexus {option}={word}")
+                    self.assertIn(f"{word}: {json.dumps(path)}", text)
+                    self.assertIn("type that path", text)
+                    self.assertIn("cmd.exe", text)
+                    self.assertEqual(cli_nexus.paste_command(parts, windows=False).strip("`"), shlex.join(parts))
+
     def test_a_path_the_command_prompt_reads_is_still_quoted(self):        # review 6, unchanged
         text = cli_nexus.paste_command(["seed", "nexus", "release", "sylph_07", r"--ledger=C:\Seed&Data\ledger"],
                                        windows=True)

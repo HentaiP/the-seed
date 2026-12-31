@@ -64,6 +64,10 @@ async function draw({ quiet = false } = {}) {
   }
 }
 
+$('.skip-link').addEventListener('click', (event) => {
+  event.preventDefault();                            // the hash names the page, not the focus target
+  main.focus();
+});
 window.addEventListener('hashchange', () => { closeDialog(); draw(); });
 $('#refresh').addEventListener('click', () => draw({ quiet: true }));
 setInterval(() => {

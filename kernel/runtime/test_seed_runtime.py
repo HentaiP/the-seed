@@ -144,6 +144,51 @@ def make_world(files):
     return tp, S.World(z)
 
 
+class SkillExamples(unittest.TestCase):
+    refs = HERE.parent / "skills/the-seed-kernel/references"
+
+    def test_persona_period_example(self):
+        base = persona_file()
+        later = base.replace("persona-npc-a", "persona-later").replace("tier:", "period: later\ntier:")
+        files = {"z/npcs/a.md": npc(extra="periods: [{id: later, when_flags: [p], role: 店主}]\n"),
+                 "z/quests/q.md": quest("flag_rules:\n  p: {}\n"),
+                 "z/personas/a.md": base, "z/personas/b.md": later}
+        with TempPack(files) as root:
+            zone = S.load_zone(root / "z", root)
+            self.assertEqual(zone.errors, [])
+            self.assertEqual((len(zone.personas), len(zone.period_personas)), (1, 1))
+        for other, message in ((later.replace("period: later\n", ""), "already has a persona"),
+                               (later.replace("AMBIENT", "VENDOR"), "tier VENDOR")):
+            self.assertIn(message, str(errors({**files, "z/personas/b.md": other})))
+        duplicate = later.replace("persona-later", "persona-second")
+        self.assertIn("already has a persona", str(errors({**files, "z/personas/c.md": duplicate})))
+        for doc in (HERE / "README.md", self.refs / "world-pack-format.md"):
+            with self.subTest(doc.name):
+                self.assertIn(f"`period: {zone.period_personas[0].period}`", doc.read_text("utf-8"))
+
+    def test_snapshot_keys_with_weather(self):
+        w = world()
+        self.assertNotIn("living", w.snapshot())
+        w.set_weather(1, "drizzle")
+        saved = w.snapshot()
+        restored = world()
+        restored.restore(saved)
+        self.assertEqual(restored.snapshot(), saved)
+        text = (self.refs / "memory-and-saves.md").read_text("utf-8")
+        keys = text.split("The world snapshot holds", 1)[1].split(";", 1)[0]
+        self.assertEqual(re.findall(r"`(\w+)`", keys), list(saved))
+
+    def test_host_weather_day_examples(self):
+        w = world()
+        game = S.Session(world(), FakeLLM([]))
+        text = (self.refs / "living-world.md").read_text("utf-8")
+        for name, host, state in (("World", w, w), ("Session", game, game.world)):
+            with self.subTest(name):
+                host.set_weather(1, "drizzle")
+                day, = state.snapshot()["living"]["weather_days"]
+                self.assertIn(f'`{name}.set_weather(1, "drizzle")` sets day {day}', text)
+
+
 class ExampleTests(unittest.TestCase):
     def test_example_is_valid(self):
         z = S.load_zone(ZONE, EXAMPLE)

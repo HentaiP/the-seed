@@ -11,7 +11,7 @@ export const STRINGS = {
   'app.title': 'The Seed',
   'app.noscriptHint': '這個頁面需要 JavaScript。',
   'app.loading': '連線中……',
-  'app.skipToInput': '跳到行動輸入',
+  'app.skipToInput': '跳到行動欄',
   'common.close': '關閉',
   'common.retry': '重試',
   'common.cancel': '取消',
@@ -21,13 +21,13 @@ export const STRINGS = {
   // Header
   'header.scene': '3D 場景',
   'header.support': '客服',
-  'header.supportAria': '開啟客服對話',
-  'header.supportUnavailable': '客服目前沒有開放',
+  'header.supportAria': '客服對話',
+  'header.supportUnavailable': '客服未開放',
   'header.logout': '登出',
   'header.consent': '資料使用',
   'header.consentAria': '查看或改變遊戲資料的使用選擇',
   'header.panel': '狀態與公告',
-  'header.panelAria': '顯示或隱藏狀態與公告面板',
+  'header.panelAria': '切換狀態與公告',
   'header.theme': '切換深色／淺色',
   'header.world': '世界 {id}',
   'header.clock': '第 {day} 日・{period}',
@@ -40,6 +40,12 @@ export const STRINGS = {
   'period.evening': '傍晚',
   'period.night': '夜晚',
   'period.midnight': '深夜',
+  'ahead.dark': '約 {time}後天黑',
+  'ahead.light': '約 {time}後天亮',
+  'ahead.next': '約 {time}後{period}',
+  'ahead.minutes': '{n} 分鐘',
+  'ahead.hours': '{h} 小時',
+  'ahead.both': '{h} 小時 {n} 分鐘',
   'weather.clear': '晴',
   'weather.sunny': '晴',
   'weather.cloud': '多雲',
@@ -116,106 +122,122 @@ export const STRINGS = {
   'weather.west_snow': '西風雪',
 
   // Login
-  'login.heading': '進入世界',
-  'login.lead': '用 Discord 帳號登入。只有指定 Discord 伺服器的成員可以遊玩。',
-  'login.button': '以 Discord 登入',
+  'login.lead': '限指定 Discord 伺服器成員。',
+  'login.button': 'Discord 登入',
   'login.privacy': '登入只取得你的 Discord 使用者 ID 與伺服器暱稱；不保存電子郵件、頭像或 Discord 權杖。',
   'login.error.logged_out_unsaved': LOGOUT_WARNING,
   'login.error.denied': '你在 Discord 取消了授權，所以沒有登入。想遊玩時再按一次登入即可。',
-  'login.error.state_invalid': '登入流程逾時或已失效（例如在別的分頁完成了登入，或停留太久）。請重新登入。',
-  'login.error.not_member': '這個 Discord 帳號不是指定伺服器的成員，無法遊玩。請先加入伺服器，或換一個帳號登入。',
-  'login.error.unavailable': '登入服務暫時無法使用。請稍後再試。',
-  'login.error.unknown': '登入沒有完成。請再試一次。',
-  'login.expired': '登入已過期或已登出，請重新登入。',
+  'login.error.state_invalid': '登入逾時或失效，請重新登入。',
+  'login.error.not_member': '請加入指定的 Discord 伺服器或換帳號登入。',
+  'login.error.unavailable': '登入服務中斷，請稍後重試。',
+  'login.error.unknown': '登入失敗，請重試。',
+  'login.expired': '登入失效，請重新登入。',
 
   // Character creation
   'create.heading': '建立角色',
-  'create.lead': '每位玩家一個角色，建立後暫時不能改名。',
+  'create.lead': '每人限一個角色，暫不能改名。',
   'create.name': '角色名稱',
-  'create.nameHint': '2～24 字。可用漢字、假名、拉丁字母、數字與「々」「〆」「ー」；名字中間可用單一空格、「·」、「・」或「-」。不能用表情符號或其他符號。',
+  'create.nameHint': '2～24 字：漢字、假名、拉丁字母、數字、々〆ー。',
+  'create.separators': '字間限單一空格、·、・或 -。',
+  'create.symbols': '不可用表情符號等其他符號。',
   'create.namePlaceholder': '例如：{example}',
   'create.exampleName': '艾琳',
   'create.appearance': '外觀（選填）',
-  'create.appearanceHint': '最多 200 字，純文字。',
+  'create.appearanceHint': '純文字，最多 200 字。',
   'create.submit': '建立角色',
   'create.counter': '{count}／{max}',
-  'create.name.empty': '請輸入名字。',
+  'create.name.empty': '請輸入角色名稱。',
   'create.name.too_short': '至少 2 字。',
   'create.name.too_long': '最多 24 字。',
-  'create.name.emoji': '不能用表情符號。',
+  'create.name.emoji': '請移除表情符號。',
   'create.name.control': '請移除控制字元。',
-  'create.name.chars': '不能使用 {chars}',
+  'create.name.chars': '請移除 {chars}',
+  'create.name.separator': '空格、·、・、- 限用於字間，不可連用。',
+  'create.name.reserved': '請換個角色名稱。',
+  'create.name.taken': '名稱已有人用，不分大小寫、全半形。',
   'create.name.mark': '「ﾞ」「ﾟ」只能接在能加濁點的半形片假名後面。',
-  'create.name.separator': '空格、·、・、- 只能放在字與字之間，不能連用。',
-  'create.name.reserved': '請換個名字。',
-  'create.name.taken': '名字已有人使用，不分大小寫、全半形。',
   'create.appearance.too_long': '外觀最多 200 字。',
   'create.appearance.control': '請移除控制字元。',
   'create.done': '角色已建立。',
 
   // Play view
   'play.logLabel': '故事紀錄',
-  'play.loadOlder': '載入更早的回合',
+  'play.loadOlder': '更早的回合',
   'play.loadingOlder': '載入中……',
   'play.noOlder': '已經是最早的回合。',
-  'play.emptyLog': '還沒有任何回合。寫下你的第一個行動吧。',
+  'play.ai': '故事與人物由 AI 生成，可能有誤。',
   'play.actionLabel': '你的行動',
   'play.actionPlaceholder': '描述你要做什麼。Enter 送出，Shift＋Enter 換行。',
   'play.send': '送出',
-  'play.cancelTurn': '取消這個回合',
+  'play.cancelTurn': '取消回合',
   'play.counter': '{count}／500',
   'play.youDid': '你的行動：',
   'play.narrationLabel': '敘事',
-  'play.resend': '重新送出這個行動',
-  'play.retrySubmit': '重試送出',
+  'play.resend': '重送行動',
+  'play.check': '核對紀錄',
+  'play.retrySubmit': '重試',
+  'play.putBack': '放回輸入框',
 
   // Opening card (first time in a zone, /me.opening)
   'opening.title': '來到「{zone}」',
-  'opening.titleNoName': '新的地方',
-  'opening.quests': '這裡的任務',
-  'opening.noQuests': '這個區域目前沒有可以完成的任務，可以自由探索。想找任務的話，用「換區」前往下一個區域。',
+  'opening.titleNoName': '新區域',
+  'opening.quests': '本區任務',
+  'opening.noQuests': '本區無可完成的任務。請用「換區」找任務。',
 
   // Suggested actions (buttons that fill the action input; they never send)
-  'suggest.label': '可以試試：',
-  'suggest.hint': '按下建議會把文字填入行動輸入框，不會直接送出；可以修改後再送，也可以自己寫。',
-  'suggest.undo': '還原原本輸入的內容',
+  'suggest.label': '建議行動',
+  'suggest.hint': '點選只會填入，可修改後送出。',
+  'suggest.undo': '還原輸入',
 
   // Turn progress
   'turn.submitting': '送出中……',
+  'turn.retrying.checking': '送達未確認，正在核對紀錄。',
+  'error.checking': '結果未確認，正在核對紀錄。',
   'turn.retrying': '稍後自動重送。',
-  'turn.retrying.last_turn': '上一句還在收尾，稍後自動重送。',
+  'turn.retrying.last_turn': '上一回合收尾中，稍後自動重送。',
+  'turn.retrying.full': '忙碌中，稍後自動重送。',
+  'turn.retrying.maintenance': '維護中，稍後自動重送。',
   'turn.queued': '前面還有 {position} 個行動。',
   'turn.queuedZero': '排隊中……',
+  'turn.queued.in': '前面還有 {position} 個行動，約 {time}。',
+  'turn.queuedZero.in': '排隊中，約 {time}。',
+  'turn.queued.late': '前面還有 {position} 個行動，比預期久。',
+  'turn.queuedZero.late': '排隊中，比預期久。',
+  'turn.in.seconds': '{n} 秒',
+  'turn.in.minutes': '{n} 分鐘',
   'turn.running': '等待回覆……',
+  'turn.held': '現在人多，正在排隊。',
   'turn.slow.1': '還在寫回覆……',
   'turn.slow.2': '這次比較久，還在寫。',
-  'turn.uncertain': '不確定是否送達。請先核對紀錄，避免重複執行。',
-  'turn.uncertain.bare': '不確定是否送達。',
-  'turn.commitUnknown': '已送達，正在核對結果。請勿重送。',
+  'turn.uncertain': '送達未確認。請先核對紀錄，避免重複執行。',
+  'turn.uncertain.bare': '送達未確認。',
+  'turn.commitUnknown': '已送達，核對中。請勿重送。',
   'turn.narrating': '接收回覆中……',
   'turn.reconnecting': '重新連線中……',
   'turn.polling': '等待回覆……',
   'turn.committed': '回合完成。',
-  'turn.looking': '正在核對上一次的結果……',
-  'turn.corrected': '這個回合先前顯示為作廢，伺服器確認世界已經寫入，現在改為已提交。',
-  'turn.correctedReceiving': '伺服器已確認這個回合提交；正在接收敘事……',
-  'turn.voided': '這個回合作廢了，沒有任何改變：{reason}',
+  'turn.looking': '核對上次結果中……',
+  'turn.corrected': '更正：先前顯示作廢的回合已生效。',
+  'turn.correctedReceiving': '更正：回合已生效，接收敘事中……',
+  'turn.unconfirmed': '這步未生效，請重做。',
+  'turn.voided': '回合未生效：{reason}',
   'turn.voidedUnsure': '這個回合作廢了。{reason}',
   'turn.cancelRequested': '已要求取消。',
-  'turn.resumed': '接回進行中的回合。',
-  'turn.lost': '無法取得這個回合的結果。重新整理頁面後再看看。',
+  'turn.resumed': '已接回進行中的回合。',
+  'turn.lost': '查不到回合結果，請重新整理。',
 
   // Void reasons (error.code of a voided turn)
   'void.cancelled': '已取消。',
-  'void.cancelled.began': '已取消。馬上再送，也要等上一句收尾。',
   'void.queue_timeout': '排隊逾時，請重送。',
   'void.turn_timeout': '處理逾時，請重送。',
-  'void.revalidation_failed': '情況已變，請重新行動。',
-  'void.rule_violation': '不符合世界規則，請換個做法。',
+  'void.revalidation_failed': '狀況已變，請重新行動。',
+  'void.rule_violation': '不符規則，請換個做法。',
   'void.model_unavailable': '暫時無法回覆，請稍後重送。',
+  'void.provider_busy': '現在人多，這句沒有送出去，請再送一次。',
+  'void.provider_busy.unfinished': '現在人多，這句沒有寫完，請再送一次。',
   'void.server_restarted': '伺服器重新啟動，進行中的回合作廢。請重新送出。',
   'void.internal': '伺服器發生錯誤，這個回合沒有寫入世界。可以重新送出。',
-  'void.checking': '結果核對中。重送相同內容會先核對，不會重複執行。',
+  'void.checking': '結果未確認，請先核對紀錄。',
   'void.unknown': '請稍後重試。',
 
   // Status panel
@@ -226,34 +248,46 @@ export const STRINGS = {
   'status.flags': '經歷',
   'status.version': '狀態版本',
   'status.none': '（無）',
-  'status.refresh': '重新整理狀態',
-  'status.rateRemaining': '本分鐘剩餘回合：{remaining}／{limit}',
+  'status.refresh': '更新狀態',
+  'status.rateRemaining': '本分鐘可用回合 {remaining}／{limit}',
 
   // Travel between zones (換區: /me.travel, POST /travel)
+  'bag.heading': '背包',
+  'bag.empty': '背包是空的。',
+  'bag.gave': '交出 {what}',
+  'bag.got': '拿到 {what}',
+  'bag.left': '背包已滿，未拿到 {what}。',
+  'bag.nothing': '未成交，背包不變。',
+  'bag.madeUp': '已補發任務用品：{what}。',
+
   'travel.heading': '換區',
-  'travel.lead': '可以傳送到去過的區域、下一個開放的新區域，或標示「直達」的區域。直達不算爬塔進度。移動不算回合。',
+  'travel.lead': '換區不算回合。',
+  'travel.destinations': '可去已到訪區、下一個開放區或直達區。',
+  'travel.progress': '直達不算爬塔進度。',
+  'travel.near': '附近',
+  'travel.far': '遠處（{count}）',
   'travel.visited': '去過',
   'travel.new': '新區域',
   'travel.direct': '直達',
-  'travel.goAria': '換區前往「{name}」（{kind}）',
+  'travel.goAria': '前往「{name}」（{kind}）',
   'travel.empty': '目前沒有可以前往的地方。',
-  'travel.busyHint': '回合進行中不能換區。等回合結束後再試。',
-  'travel.confirm': '要換區前往「{name}」嗎？',
-  'travel.confirm.direct': '要直達「{name}」嗎？直達不算爬塔進度，不會開放後面的區域。',
-  'travel.confirmGo': '確定前往',
-  'travel.sendLater': '正在換區，到了再送出。',
-  'travel.going': '傳送中……',
-  'travel.done': '已抵達「{name}」。',
-  'travel.error.turn_in_progress': '你有一個進行中的回合，等它結束後才能移動。',
-  'travel.error.invalid_destination': '現在不能前往那裡（可前往的地方可能已經改變），清單已重新整理。',
+  'travel.busyHint': '回合結束後才能換區。',
+  'travel.confirm': '前往「{name}」？',
+  'travel.confirm.direct': '直達「{name}」？\n不算爬塔進度，也不會開放後續區域。',
+  'travel.confirmGo': '前往',
+  'travel.sendLater': '換區後再送出。',
+  'travel.going': '換區中……',
+  'travel.done': '已到「{name}」。',
+  'travel.error.turn_in_progress': '回合結束後才能換區。',
+  'travel.error.invalid_destination': '無法前往，請從更新後的清單重選。',
 
   // Announcements
   'ann.heading': '世界公告',
-  'ann.empty': '目前沒有公告。',
+  'ann.empty': '暫無公告。',
   'ann.kind.world_event': '世界事件',
   'ann.kind.notice': '營運公告',
-  'ann.newCount': '有 {count} 則新公告。',
-  'ann.highlights': '最近的世界動態',
+  'ann.newCount': '{count} 則新公告。',
+  'ann.highlights': '近期世界動態',
 
   // Support
   // Consent to data collection (RFC-0004 §2.18): the question and the notice are the server's words
@@ -279,75 +313,89 @@ export const STRINGS = {
   'consent.waiting': '請先回答遊戲資料的使用問題。',
   'consent.gone': '目前不蒐集遊戲資料。',
   'support.heading': '客服',
+  'support.ai': 'AI 客服可能答錯。',
   'support.lead': '遊戲操作、帳號或遇到問題都可以問。客服只看得到你自己的資料與公開的世界資訊。',
   'support.askMe': '不知道要做什麼時，可以問我。',
-  'support.inputLabel': '要對客服說的話',
-  'support.placeholder': '輸入訊息。Enter 送出，Shift＋Enter 換行。',
+  'support.inputLabel': '客服訊息',
+  'support.placeholder': 'Enter 送出，Shift＋Enter 換行。',
   'support.you': '你',
   'support.agent': '客服',
   'support.pending': '回覆中……',
   'support.failed': '回覆失敗：{reason}',
-  'support.empty': '還沒有對話。',
-  'support.unavailable': '客服目前沒有開放。',
+  'support.empty': '尚無對話。',
+  'support.unavailable': '客服未開放。',
   'support.text.empty': '請輸入訊息。',
   'support.text.too_long': '訊息最多 1000 字。',
   'support.text.control': '請移除控制字元。',
 
   // Action validation
-  'action.empty': '請輸入內容。',
+  'action.empty': '請輸入行動。',
   'action.too_long': '行動最多 500 字。',
   'action.too_many_lines': '行動最多 5 行。',
   'action.control': '請移除控制字元。',
 
   // HTTP / API errors (error.code)
   'error.bad_request': '格式有誤，請重試。',
-  'error.unauthenticated': '登入已失效，請重新登入。',
+  'error.unauthenticated': '登入失效，請重新登入。',
   'error.not_member': '請用指定 Discord 伺服器的成員帳號登入。',
   'error.csrf_failed': '安全檢查失敗，請重新載入。',
   'error.not_found': '找不到內容。',
   'error.no_character': '請先建立角色。',
-  'error.turn_not_found': '找不到這個行動。',
-  'error.message_not_found': '找不到這則客服訊息（可能已過期）。',
-  'error.method_not_allowed': '不支援這個操作。',
+  'error.turn_not_found': '找不到回合。',
+  'error.message_not_found': '找不到這則客服訊息。',
+  'error.method_not_allowed': '不支援此操作。',
   'error.not_acceptable': '格式不支援。',
-  'error.character_exists': '你已經有角色了。',
-  'error.name_taken': '這個名稱已經有人使用。',
+  'error.character_exists': '已有角色。',
+  'error.name_taken': '名稱已有人用，請換一個。',
   'error.turn_in_progress': '請等上一個行動結束。',
-  'error.view_changed': '登入狀態已變，操作未執行。請重試。',
-  'error.view_changed.unsure': '登入狀態已變。',
-  'error.view_unchecked': '已送達，暫時查不到結果。',
+  'error.view_changed': '登入已變更，未執行。請重試。',
+  'error.view_changed.unsure': '登入已變更。',
+  'error.view_unchecked': '已送達，查不到結果。',
   'error.zone_changed': '已換區，未送出。',
   'error.retry_expired.unsure': '已超過重送期限，未再送出。',
   'error.retry_expired': '已超過重送期限，未再送出。請先核對紀錄。',
   'error.zone_changed.unsure': '已換區，未重送。',
-  'error.signed_out': '登入已失效。',
+  'error.signed_out': '登入失效。',
   'error.not_ready': '暫時無法送出。',
-  'error.idempotency_conflict': '送出內容不符，請重新送出。',
+  'error.idempotency_conflict': '內容不符，請重新送出。',
+  'error.turn_gone': '已處理，紀錄已清除。',
   'error.turn_already_committed': '已完成，無法取消。',
   'error.turn_finished': '行動已結束。',
-  'error.commit_unknown': '結果核對中，暫時無法取消。',
-  'error.message_in_progress': '上一則訊息還在等回覆，請等回覆後再送。',
+  'error.commit_unknown': '核對中，無法取消。',
+  'error.message_in_progress': '請等回覆後再送。',
   'error.length_required': '格式有誤，請重試。',
   'error.payload_too_large': '內容過長，請縮短。',
   'error.unsupported_media_type': '格式不支援。',
-  'error.invalid_name': '名字格式不符，請修改。',
-  'error.invalid_action': '行動格式不符，請修改。',
+  'error.invalid_name': '名稱格式有誤，請修改。',
+  'error.invalid_action': '行動格式有誤，請修改。',
+  'error.fight_move': '一次說一件事就好，請再選一招。',
+  'error.fight_unhurt': '血量已滿。',
+  'error.fight_no_drink': '沒有這種藥水。',
+  'error.fight_drink_wait': '再等幾回合才能喝。',
+  'error.in_fight': '換區前請打完或輸入「逃跑」。',
   'error.invalid_message': '訊息為空或太長。',
-  'error.invalid_destination': '目前無法前往。',
+  'error.invalid_destination': '暫時無法前往。',
   'error.rate_limited_minute': '{seconds} 秒後再送。',
-  'error.rate_limited_daily': '今日行動額度用完，{seconds} 秒後重置。',
+  'error.rate_limited_daily': '今日行動已用完，{seconds} 秒後重置。',
   'error.rate_limited': '{seconds} 秒後再試。',
-  'error.rate_limited_auth': '登入次數過多，請稍後再試。',
-  'error.too_many_streams': '同時開啟的連線太多（可能開了太多分頁）。',
+  'error.rate_limited_auth': '登入過多次，請稍後重試。',
+  'error.too_many_streams': '連線過多，請關閉其他分頁再試。',
   'error.internal': '伺服器異常。',
-  'error.zone_busy': '本區忙碌，{seconds} 秒後再試。',
+  'error.zone_busy': '本區忙碌，{seconds} 秒後重試。',
+  'error.server_busy': '伺服器忙碌，請稍後重試。',
+  'error.server_busy.retry': '伺服器忙碌，{seconds} 秒後重試。',
+  'error.last_turn': '上一回合收尾中，請稍後重送。',
+  'error.maintenance': '維護中，請稍後重試。',
+  'error.stopped': '已取消。',
+  'error.stopped.unsure': '已停止重送。',
+  'error.late': '等待逾時，已停止重送。',
+  'error.aged': '上次結果不明，可能已生效。\n再按送出只查詢紀錄，不會重送。',
+  'support.aged': '上次訊息可能已送達。這次未送出，再送會算新訊息。',
+  'error.known': '先前已送達，未重複執行。',
+  'error.world_paused': '維護中，無法行動或換區。',
+  'error.support_unavailable': '客服未開放。',
   'error.logged_out_unsaved': LOGOUT_WARNING,
-  'error.server_busy': '伺服器忙碌，請稍後再試。',
-  'error.server_busy.retry': '伺服器忙碌，{seconds} 秒後再試。',
-  'error.last_turn': '上一句還在收尾，請稍後重送。',
   'error.world_full': '這個世界的人數已滿，暫時不能建立新角色。',
-  'error.world_paused': '維護中，暫時無法行動或換區。',
-  'error.support_unavailable': '客服目前沒有開放。',
   'error.delete_incomplete': '刪除沒有完成，有一部分內容還沒刪掉。請稍後再試一次；一直沒有完成時請通知營運者。',
   'error.consent_changed': '說明已更新，選擇未儲存。請重新選擇。',
   'error.consent_incomplete': '撤回失敗，原選擇不變。請重試。',
@@ -368,6 +416,9 @@ export function t(key, vars = {}, table = STRINGS) {
 }
 
 /** True when the table has the key (used to fall back for unknown server codes). */
+/** Under which key it is said why a turn was voided (its `error`): a text that was asked for and not finished was sent (RFC-0004 §2.6). */
+export const voidKey = (error) => `void.${error?.code}${error?.code === 'provider_busy' && error.details?.unfinished === true ? '.unfinished' : ''}`;
+
 export function has(key, table = STRINGS) {
   return Object.prototype.hasOwnProperty.call(table, key);
 }
@@ -388,6 +439,33 @@ const WEATHER_PERIODS = {
   dawn: 'period.dawn', morning: 'period.morning', noon: 'period.noon', afternoon: 'period.afternoon',
   dusk: 'period.dusk', evening: 'period.evening', night: 'period.night', midnight: 'period.midnight',
 };
+
+/** The hours with no daylight, of those that have words. */
+const DARK = new Set(['night', 'midnight']);
+
+/** Minutes as one says them: to the minute within an hour, then to five. */
+function spell(minutes, table) {
+  if (minutes < 60) return t('ahead.minutes', { n: minutes }, table);
+  const all = Math.round(minutes / 5) * 5;
+  const h = Math.floor(all / 60);
+  const n = all % 60;
+  return n ? t('ahead.both', { h, n }, table) : t('ahead.hours', { h }, table);
+}
+
+/**
+ * How long it is until dark, or in the dark until light (`here` of `GET /world`): of a zone that names its hours otherwise,
+ * until the next one that has a word. '' when the server does not say (an older one, or a clock that stands still).
+ */
+export function aheadText(here, table = STRINGS) {
+  const known = (id) => typeof id === 'string' && has(`period.${id}`, table);
+  const ahead = (Array.isArray(here?.ahead) ? here.ahead : []).filter((x) => known(x?.period) && Number.isSafeInteger(x.minutes) && x.minutes > 0);
+  if (known(here?.period)) {
+    const dark = DARK.has(here.period);
+    const turn = ahead.find((x) => DARK.has(x.period) !== dark);
+    if (turn) return t(dark ? 'ahead.light' : 'ahead.dark', { time: spell(turn.minutes, table) }, table);
+  }
+  return ahead.length ? t('ahead.next', { time: spell(ahead[0].minutes, table), period: t(`period.${ahead[0].period}`, {}, table) }, table) : '';
+}
 
 /**
  * A weather id as players read it: an exact `weather.<id>` string when there is one, else a known single word or a
@@ -412,7 +490,24 @@ export function weatherText(id, table = STRINGS) {
   return periods.length ? t('weather.combo', { period: periods[0], weather }, table) : weather;
 }
 
-/** What an unfinished turn waits for: `phase`, `position`, `attempt`, `retryCode`, `connection`, `commitUnknown`, `slow` of it. */
+/** What changed hands in a turn (`readTrade`), in one sentence, or that nothing did; and what there was no room for. */
+export function tradeText({ gave, got, left, none, madeUp }) {
+  if (madeUp) return [t('bag.madeUp', { what: madeUp }), gave || got || left || none ? tradeText({ gave, got, left, none }) : ''].join('');
+  if (left) return [gave || got ? tradeText({ gave, got }) : '', t('bag.left', { what: left })].join('');
+  return none ? t('bag.nothing') : `${[gave && t('bag.gave', { what: gave }), got && t('bag.got', { what: got })].filter(Boolean).join('，')}。`;
+}
+
+/** How long a queued turn waits: how many are before it and, when the server says it, about how long until it begins (`startsIn`, seconds), or
+    that this time is over (`startsLate`). */
+function queuedText({ position, startsIn, startsLate }) {
+  const key = position > 0 ? 'turn.queued' : 'turn.queuedZero';
+  if (startsLate) return t(`${key}.late`, { position });
+  if (!(startsIn > 0)) return t(key, { position });
+  const time = startsIn < 90 ? t('turn.in.seconds', { n: startsIn }) : t('turn.in.minutes', { n: Math.ceil(startsIn / 60) });
+  return t(`${key}.in`, { position, time });
+}
+
+/** What an unfinished turn waits for: `phase`, `position`, `startsIn`, `startsLate`, `attempt`, `retryCode`, `connection`, `commitUnknown`, `held`, `slow` of it. */
 export function progressText(p) {
   if (p.commitUnknown) return t('turn.commitUnknown');
   if (p.phase === 'submitting') {
@@ -420,9 +515,10 @@ export function progressText(p) {
     return t(has(`turn.retrying.${p.retryCode}`) ? `turn.retrying.${p.retryCode}` : 'turn.retrying');
   }
   if (p.connection === 'reconnecting') return t('turn.reconnecting');        // (whether it is still written is not known then)
+  if (p.held) return t('turn.held');
   if (p.slow) return t(`turn.slow.${p.slow}`);
+  if (p.phase === 'queued') return queuedText(p);                            // (also for a page without a stream, that asks)
   if (p.connection === 'polling') return t('turn.polling');
-  if (p.phase === 'queued') return p.position > 0 ? t('turn.queued', { position: p.position }) : t('turn.queuedZero');
   if (p.phase === 'narrating') return t('turn.narrating');
   return p.phase === 'running' ? t('turn.running') : '';
 }

@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { initialTurnState, turnReducer, visibleNarration, isActive, isTerminal, isWriting, Phase } from '../src/turn-state.js';
+import { progressText } from '../src/strings.js';
 
 const run = (events, s = initialTurnState()) => events.reduce(turnReducer, s);
 const accepted = (over = {}) => ({ type: 'accepted', turn: { id: 't_1', seq: 13, status: 'queued', position: 2, ...over } });
@@ -58,6 +59,30 @@ test('terminal states are sticky: late events and snapshots cannot reopen a fini
     { type: 'snapshot', turn: { id: 't_1', status: 'running' } }]) {
     assert.equal(turnReducer(done, ev), done, ev.type);
   }
+});
+
+test('how long it waits is what the server said last, and nothing when it says nothing', () => {
+  let s = run([{ type: 'submit', action: 'a' }, accepted({ starts_in: 40 })]);
+  assert.deepEqual([s.position, s.startsIn], [2, 40]);
+  s = turnReducer(s, { type: 'queued', data: { position: 1, starts_in: 20 } });
+  assert.deepEqual([s.position, s.startsIn], [1, 20]);
+  s = turnReducer(s, { type: 'queued', data: { position: 1, starts_late: true } });
+  assert.deepEqual([s.startsIn, s.startsLate], [null, true]);
+  for (const bad of [undefined, null, 0, -5, '20', 1.5]) assert.equal(turnReducer(s, { type: 'queued', data: { position: 1, starts_in: bad } }).startsIn, null);
+});
+
+test('a turn that waits for the provider says so while it runs, and is not one that writes slowly', () => {
+  let s = run([{ type: 'submit', action: 'a' }, accepted(), { type: 'started' }, { type: 'slow', stage: 1 }, { type: 'held', data: { held: true } }]);
+  assert.deepEqual([s.phase, s.held, s.slow, isWriting(s)], [Phase.RUNNING, true, 0, false]);
+  assert.equal(progressText(s), '現在人多，正在排隊。');
+  assert.equal(progressText({ ...s, connection: 'polling' }), '現在人多，正在排隊。');
+  s = turnReducer(s, { type: 'held', data: { held: false } });
+  assert.deepEqual([s.held, isWriting(s)], [false, true]);
+  s = turnReducer(s, { type: 'snapshot', turn: { id: 't_1', status: 'running', held: true } });
+  assert.equal(s.held, true);
+  s = turnReducer(s, { type: 'snapshot', turn: { id: 't_1', status: 'running' } });
+  assert.equal(s.held, false);
+  assert.equal(turnReducer(run([{ type: 'submit', action: 'a' }, accepted()]), { type: 'held', data: { held: true } }).held, false);
 });
 
 test('never moves backwards: a stale queued after started is ignored', () => {
@@ -228,6 +253,16 @@ test('corrected on a running turn is remembered and survives the commit', () => 
   assert.equal(s.corrected, null);
 });
 
+test('a step that does not count yet is said with the commit, from the event or a snapshot, and of that turn alone', () => {
+  const said = { code: 'step_unconfirmed', message: 'm' };
+  const begun = run([{ type: 'submit', action: 'a' }, accepted(), { type: 'started' }]);
+  const done = turnReducer(begun, { type: 'committed', data: { narration: 'N', state: {}, suggestions: [], unconfirmed: said } });
+  assert.equal(done.unconfirmed, true);
+  assert.equal(turnReducer(begun, { type: 'snapshot', turn: { id: begun.turnId, status: 'committed', narration: 'N', state: {}, unconfirmed: said } }).unconfirmed, true);
+  assert.equal(turnReducer(begun, { type: 'committed', data: { narration: 'N', state: {} } }).unconfirmed, false);
+  assert.equal(turnReducer(done, { type: 'submit', action: 'b' }).unconfirmed, false);
+});
+
 test('passages come with the commit, from the committed event, the answer to a send or a snapshot; null when not said', () => {
   const passages = [{ kind: 'line', name: '守門人', text: '門還開著。' }];
   const data = { status: 'committed', narration: '守門人：「門還開著。」', state: {}, suggestions: [] };
@@ -243,15 +278,13 @@ test('passages come with the commit, from the committed event, the answer to a s
   assert.equal(sent.passages, null);
 });
 
-test('it takes long: only while it is written, and never back; a voided turn says whether it had begun', () => {
+test('it takes long: only while it is written, and never back', () => {
   const long = (stage) => ({ type: 'slow', stage });
   let s = run([{ type: 'submit', action: '看看四周' }, long(1), accepted(), long(1)]);
   assert.equal(s.slow, 0);
   s = run([{ type: 'started' }, long(1)], s); assert.equal(s.slow, 1);
   s = turnReducer(s, long(2)); assert.equal(turnReducer(s, long(1)), s);
   const voided = { type: 'voided', data: { error: { code: 'cancelled' } } };
-  assert.equal(turnReducer(s, voided).began, true);
-  assert.equal(run([{ type: 'submit', action: '看看四周' }, accepted(), voided]).began, false);
   assert.equal(turnReducer(turnReducer(s, voided), { type: 'submit', action: '再看' }).slow, 0);
 });
 
@@ -260,7 +293,6 @@ test('the first piece of the answer, or word that nobody knows the turn: it is n
   assert.deepEqual([isWriting(s), s.slow], [true, 1]);
   const told = turnReducer(s, { type: 'narration', data: { segment: 0, text: '風' } });
   assert.deepEqual([isWriting(told), told.slow, turnReducer(told, { type: 'slow', stage: 2 }).slow], [false, 0, 0]);
-  assert.equal(turnReducer(told, { type: 'voided', data: { error: { code: 'internal' } } }).began, true);
   const lost = turnReducer(s, { type: 'lost' });
   assert.deepEqual([isWriting(lost), lost.slow, turnReducer(lost, { type: 'slow', stage: 2 }).slow], [false, 0, 0]);
 });

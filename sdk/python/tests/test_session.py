@@ -25,7 +25,7 @@ for _src in sorted(HERE.parent.glob("*/src"), reverse=True):      # run from a c
 
 from theseed.core.errors import DuplicateKeyError, WrappedTooDeep  # noqa: E402
 from theseed.core.sections import SEC_PLAN  # noqa: E402
-from theseed.llm import ModelSet, OpenAICompatible, UnconfiguredText  # noqa: E402
+from theseed.llm import ModelSet, NoRoom, OpenAICompatible, UnconfiguredText  # noqa: E402
 from theseed.pack import load_zone  # noqa: E402
 from theseed.session import DISCARDED_TURN, SERVICE_UNAVAILABLE_TURN, Session, TurnResult  # noqa: E402
 from theseed.world import World  # noqa: E402
@@ -48,6 +48,23 @@ class Scripted:
         if isinstance(answer, BaseException):
             raise answer
         return answer
+
+
+class Spares(Scripted):
+    """One that can be asked for what there is something else for already (`theseed.llm.spared`): which calls were such."""
+
+    def __init__(self, *answers):
+        super().__init__(*answers)
+        self.spared, self.spare = [], False
+
+    def for_spare(self):
+        self.spare = True
+        return self
+
+    def chat_json(self, *asked, **more):
+        self.spared.append(self.spare)
+        self.spare = False
+        return super().chat_json(*asked, **more)
 
 
 def refused() -> urllib.error.URLError:
@@ -96,6 +113,24 @@ def completion(reply) -> str:
 
 
 class SessionTests(unittest.TestCase):
+    def test_only_the_turn_after_an_absent_foe_consolidates_the_previous_day(self):
+        from test_fights import foe
+        from theseed.memory import InMemoryStore
+
+        here = world()
+        crab = foe(phases=frozenset({here.phase()[0].id}))
+        here.foes = {crab.id: crab}
+        session = Session(here, Scripted(PLAN, SCENE), memory=InMemoryStore())
+        self.assertTrue(session.remembers())
+        session.advance(here.cycle_minutes() + here.cycle_minutes() // 2)
+        day = here.phase()[2]
+        self.assertLess(session.consolidated_day, day)
+        result = session.act("攻擊石蟹")
+        self.assertEqual((result.committed, result.reason), (False, "fight_move"))
+        self.assertLess(session.consolidated_day, day)
+        self.assertTrue(session.act("看看四周").committed)
+        self.assertEqual(session.consolidated_day, day)
+
     def test_resume_leaves_nothing_of_the_abandoned_turn(self):
         session = Session(world(), Scripted())
         session.withheld = session.withheld_plans = frozenset({0})
@@ -185,6 +220,17 @@ class SessionTests(unittest.TestCase):
                 self.assertEqual(session.last_plan, {**PLAN, "set_flags": []})
                 self.assertNotIn("本回合作廢", "".join(result.notes))
                 self.assertNotIn("第二份", str(model.asked[-1]))
+        # where a host has no room for the second one now, the first goes on at once
+        model = Spares(slain, NoRoom("x"), SCENE)
+        session = Session(world(), model, attempts=4)
+        result = session.act("x")
+        self.assertEqual((result.status, result.flags_set, result.retries, model.calls, model.spared),
+                         ("committed", (), (), ["turn_plan", "turn_plan", "turn"], [False, True, False]), result.notes)
+        self.assertEqual(session.last_plan, {**PLAN, "set_flags": []})
+        self.assertEqual(Session(world(), Scripted(NoRoom("x"), none, SCENE)).act("x").status, "committed")      # (with nothing else: as any failure)
+        # one that is out of shape is needed: it is asked for again as the first was, however long that takes
+        model = Spares({**none, "beat": 1}, slain, none, SCENE)
+        self.assertEqual((Session(world(), model, attempts=3).act("x").status, model.spared), ("committed", [False, False, True, False]))
         # with no sound plan before it, one that brings somebody who may not appear is made again, and no more than that
         stranger = {**PLAN, "on_stage": ["路人甲"], "set_flags": []}
         gone = Session(world(), Scripted(stranger, stranger)).act("x")

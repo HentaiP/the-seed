@@ -30,10 +30,12 @@ export function initOpticalVfx() {
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   }
   resize();
-  window.addEventListener('resize', resize, { passive: true });
+  const controller = new AbortController();
+  const options = { passive: true, signal: controller.signal };
+  window.addEventListener('resize', resize, options);
 
   const shards = [];
-  let rafId = 0;
+  let rafId = null;
 
   function renderShards() {
     ctx.clearRect(0, 0, window.innerWidth, window.innerHeight);
@@ -70,12 +72,12 @@ export function initOpticalVfx() {
       ctx.restore();
     }
     if (shards.length > 0) rafId = requestAnimationFrame(renderShards);
-    else { rafId = 0; ctx.clearRect(0, 0, window.innerWidth, window.innerHeight); }
+    else rafId = null;
   }
 
   function spawnPolygonShatter(x, y, theme = 'amber', count = 16) {
-    if (prefersReduced) return;
-    const cols = PALETTES[theme] || PALETTES.amber;
+    if (prefersReduced || controller.signal.aborted) return;
+    const cols = typeof theme === 'string' && Object.hasOwn(PALETTES, theme) ? PALETTES[theme] : PALETTES.amber;
     for (let i = 0; i < count; i++) {
       const ang = (Math.PI * 2 * i) / count + (Math.random() - 0.5) * 0.45;
       const spd = 1.6 + Math.random() * 4.2;
@@ -93,7 +95,7 @@ export function initOpticalVfx() {
         life: 0
       });
     }
-    if (!rafId) rafId = requestAnimationFrame(renderShards);
+    if (rafId === null) rafId = requestAnimationFrame(renderShards);
   }
 
   document.addEventListener('pointerdown', (e) => {
@@ -101,10 +103,12 @@ export function initOpticalVfx() {
     const target = el?.closest?.('a, button, summary');
     if (!target) return;
     spawnPolygonShatter(e.clientX, e.clientY, target.dataset.vfxTheme || 'amber', 16);
-  }, { passive: true });
+  }, options);
 
+  let cursorEl;
+  let cursorFrame = null;
   if (!prefersReduced && !isTouch) {
-    const cursorEl = document.createElement('div');
+    cursorEl = document.createElement('div');
     cursorEl.className = 'seed-cursor';
     cursorEl.setAttribute('aria-hidden', 'true');
     cursorEl.innerHTML = '<span class="seed-cursor-outer"></span><span class="seed-cursor-inner"></span>';
@@ -116,17 +120,34 @@ export function initOpticalVfx() {
       if (!visible) { cx = tx; cy = ty; visible = true; cursorEl.classList.add('visible'); }
       const el = e.target && e.target.nodeType === 1 ? e.target : e.target?.parentElement;
       cursorEl.classList.toggle('hovering', !!el?.closest?.('a, button, input, summary'));
-    }, { passive: true });
-    document.addEventListener('mouseleave', () => { visible = false; cursorEl.classList.remove('visible'); });
-    const anim = () => {
-      if (visible) {
-        cx += (tx - cx) * 0.24; cy += (ty - cy) * 0.24;
-        cursorEl.style.transform = `translate3d(${cx.toFixed(1)}px, ${cy.toFixed(1)}px, 0)`;
-      }
-      requestAnimationFrame(anim);
-    };
-    requestAnimationFrame(anim);
+      if (cursorFrame === null) cursorFrame = requestAnimationFrame(anim);
+    }, options);
+    document.addEventListener('mouseleave', () => {
+      visible = false;
+      cursorEl.classList.remove('visible');
+      if (cursorFrame !== null) cancelAnimationFrame(cursorFrame);
+      cursorFrame = null;
+    }, options);
+
+    function anim() {
+      cx += (tx - cx) * 0.24;
+      cy += (ty - cy) * 0.24;
+      const settled = Math.abs(tx - cx) < 0.05 && Math.abs(ty - cy) < 0.05;
+      if (settled) { cx = tx; cy = ty; }
+      cursorEl.style.transform = `translate3d(${cx.toFixed(1)}px, ${cy.toFixed(1)}px, 0)`;
+      cursorFrame = settled ? null : requestAnimationFrame(anim);
+    }
   }
 
-  return { spawnPolygonShatter };
+  function dispose() {
+    if (controller.signal.aborted) return;
+    controller.abort();
+    if (rafId !== null) cancelAnimationFrame(rafId);
+    if (cursorFrame !== null) cancelAnimationFrame(cursorFrame);
+    shards.length = 0;
+    cursorEl?.remove();
+    canvas.remove();
+  }
+
+  return { spawnPolygonShatter, dispose };
 }

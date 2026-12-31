@@ -8,6 +8,7 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -17,6 +18,7 @@ import urllib.request
 from functools import partial
 from html import escape as html_escape
 from pathlib import Path
+from unittest import mock
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -59,6 +61,15 @@ class DeployFiles(unittest.TestCase):
         self.assertEqual(code, 0, err)
         manifest = Path(said.splitlines()[-1])
         return self.dir / out / manifest.name.removesuffix(".manifest.json"), manifest
+
+    def test_look_entry_cannot_replace_its_own_dependency(self):
+        sheet = self.dir / "shell.css"
+        sheet.write_text('@import "look.css";', encoding="utf-8")
+        other = self.dir / "look.css"
+        other.write_text(".look { color: blue; }", encoding="utf-8")
+        with self.assertRaisesRegex(d.Refused, "name the sheet itself gets"):
+            d.look_files("mist", sheet)
+        self.assertEqual(d.look_files("mist", other)["clients/shell/looks/mist/look.css"], other.read_bytes())
 
     def test_request_paths_include_literal_sums_template_tails_and_module_resolution(self):
         files = {"docs/one/index.html", "docs/one/main.js", "docs/one/local.json"}
@@ -427,6 +438,15 @@ class DeployFiles(unittest.TestCase):
                   "<svg><set attributeName='href' to='javascript:x'/></svg>", f"<plaintext>{behind}", f"<xmp>{behind}</xmp>", f"<frameset>{behind}</frameset>"]
         tag = ["<a title='a'title='b'>x</a>", "<a/title='b'>x</a>", '<a ="b">x</a>', '<a title="b>x</a>', "<a title=a`b>x</a>", "<a title=\"<b>\">x</a>", "< a>", "a < b", "<3", "<", "</>", "</ a>", "<a title='a' title='b'>x</a>", '<link rel="pingback" href="a">', '<link href="a.css">', "<?php ?>", "<!ELEMENT a>", "<![CDATA[a]]>",
                "<!doctype html>", "<!-- a", "<!-->a-->", "<!--->a-->", "<!-- a --!> b -->", "<!-- a <!-- b -->", "<a\x0ctitle='b'>x</a>", "<b\x00>", "a\x1b(B", '<script src="main.js" charset="shift_jis"></script>', "<b>\rx</b>", '<meta charset="shift_jis">', '<meta http-equiv="Content-Type" content="text/html; charset=big5">']
+        inside += [html for name in ("script", "style", "SCRIPT", "Style") for html in (
+            f"<{name}/>", f"<{name} />{behind}", f"<svg><{name}/></svg>{behind}", f'<svg><{name} type="application/json"/></svg>{behind}', f"<math><{name}/></math>{behind}")]
+        inside += [f"{prefix}<style>{behind}</style>" for prefix in (
+            "<svg>", "<svg></math>", "<svg><svg></svg>", "<math><mi>x</mi>", "<svg><g></g>", "</svg><svg>", "<svg/><svg>", "<svg><foreignObject><div></svg>",
+            "<svg><foreignObject><div></foreignObject></svg></div></foreignObject>", "<svg><title><b></title></svg></b></title>")]
+        inside += [f"<{name}><style></{name}>{behind}{end}" for name in ("title", "textarea", "noscript", "select") for end in ("", "</style>")]
+        inside += [f"<svg><title>{behind}</title></svg>", f"<title>{behind}</title>", f'<svg><script type="application/json">{behind}</script></svg>',
+                   f'<svg><script href="a.js">{behind}</script></svg>', f"<![CDATA[>{behind}]]>", f"<!-->{behind}-->", f"<!--->{behind}-->", f"<!-- x --!>{behind}-->",
+                   "<svg><![CDATA[x]]></svg>", '<script type="application/json">{}</script><![CDATA[x]]>']
         for html in (*own_end, *script, *inside, *tag):
             with self.subTest(html):
                 found = d.page_troubles(f"<!DOCTYPE html>\n<body>\n{html}")
@@ -457,7 +477,7 @@ class DeployFiles(unittest.TestCase):
         three.write_text("export {};\n/* a", encoding="utf-8")
         self.assertIn("vendor/three/build/three.module.js:2: ", self.packed(index_html=PAGE)[1])
         three.write_bytes(kept)
-        real, d.prepared = d.prepared, lambda path, body: body + b"<form></form>" if path.endswith(".html") else body
+        real, d.prepared = d.prepared, lambda path, body, *args, **kw: real(path, body, *args, **kw) + (b"<form></form>" if path.endswith(".html") else b"")
         try:                                                    # whatever is done to a page: its last form is the one that is looked at
             code, err, made = self.packed(index_html=PAGE)
         finally:
@@ -547,9 +567,10 @@ class DeployFiles(unittest.TestCase):
 
     def test_what_is_chosen_in_an_import_is_refused(self):
         """One name, or one template: which of several it is, or what becomes of a string there, nobody can say."""
-        self.list.write_text(self.list.read_text(encoding="utf-8") + "docs/one/a/b/c/d/deep.js\n", encoding="utf-8")       # (more ../ than from there lead out from anywhere)
+        self.list.write_text(self.list.read_text(encoding="utf-8") + "docs/one/a/b/c/d/deep.js\ndocs/one/a/module.js\n", encoding="utf-8")       # (more ../ than from there lead out from anywhere)
         (self.dir / "docs/one/a/b/c/d").mkdir(parents=True)
         (self.dir / "docs/one/a/b/c/d/deep.js").write_text("", encoding="utf-8")
+        (self.dir / "docs/one/a/module.js").write_text("", encoding="utf-8")
         for code in ("import(ok ? '../../../other/mod.js' : './main.js');", "import(ok || './main.js');", "import(ok && ('./main.js'));", "import(!(('./main.js')), {});", "import((a, './main.js'));", "import(at('./main.js'), {});", "import(names['main']);", "import(`./${ok ? '../../../../other' : 'a'}/main.js`);", "import(`./${`b`}.js`);", "import(new URL('./main.js', import.meta.url));",
                      "import(new URL('../../../other/mod.js', import.meta.url,));", "import(ok ? 'three' : a);", "import(`./${a}.js` + b);", "import('data:text/javascript,' + a);"):
             with self.subTest(code):
@@ -755,6 +776,14 @@ print("done")
                 self.assertEqual((said[-1].how, clean), ("import", code.replace("// it's", "       ")))
         self.assertEqual([s.value for s in d.read_program("// a\r'b'")[1]], ["b"])       # (a line ends there too)
 
+    def test_missing_picture_candidates_warn_but_the_source_is_required(self):
+        html = '<img srcset="a.png 1x, b.png 2x"><link rel="preload" as="image" imagesrcset="c.png 2x">'
+        code, said, _ = self.packed(index_html=PAGE.replace("<body>", "<body>" + html))
+        self.assertEqual(code, 0, said)
+        for name in ("a.png", "b.png", "c.png"):
+            self.assertTrue(any("warning:" in line and name in line for line in said.splitlines()), said)
+        self.refused("index.html:7", "loads a.png", index_html=PAGE.replace("<body>", '<body><img src="a.png" srcset="a.png 1x">'))
+
     def test_a_picture_with_commas_in_its_address_is_one(self):
         for html in ('<img srcset="data:image/jpeg;base64,/9j/4AAQ 1x">', '<img srcset="data:image/jpeg;base64,/9j//4AAQ">', '<img srcset="a.png 1x, data:image/jpeg;base64,/9j/4AAQ 2x,b.png 3x">', '<source srcset="a,//b.png 100w, c.png (1x, /d.png 2x) 3x">', '<img srcset="data:, 1x">', '<img srcset=" , a.png,, ">'):
             with self.subTest(html):
@@ -822,6 +851,8 @@ print("done")
                      "load(`../../../../../../../${a}.glb`);"):
             with self.subTest(code):
                 self.refused("main.js:2", out, main_js="const a = 1;\n" + code)
+        (self.dir / "docs/one/a.png").write_bytes(b"picture")
+        self.list.write_text(self.list.read_text(encoding="utf-8") + "docs/one/a.png\n", encoding="utf-8")
         good = ("import(`./${a}.js`);", "new URL('../../docs/', import.meta.url);", "new URL('https://x.example/', location.href);", "fetch('../one/a.css');", "fetch(a + '/x.json');", "const a = `${b}/x.js`;", "const a = '/s', b = '/ a.js', c = '/', d = '../../';", "location.pathname.endsWith('/boss.html');",
                 "if (a === '/x.html') b();", "const a = 'a/../../../../../b.js';", "fetch('data:text/plain,/../..');")
         code, said, _ = self.packed(main_js=fine + "\n".join(good), index_html=PAGE.replace("<body>", '<body><a href="/">home</a><img src="data:image/png;base64,AA//"><img src="" srcset="data:image/png;base64,AAAA 1x"><svg><use href="#a"></use></svg>'),
@@ -1026,15 +1057,24 @@ print("done")
         self.assertIn(f"frame-src https://other.example:8443/project/{V2}/ https://scenes.example/{V1}/;", said)
         made = self.dir / "site" / "shell"
         there = {p.relative_to(made).as_posix() for p in made.rglob("*") if p.is_file()}
-        self.assertLessEqual({"index.html", "src/app.js", "clients/shell/index.html", "clients/shell/src/main.js", "clients/bridge3d/src/bridge.js"}, there)
+        [build] = {p.split("/")[1] for p in there if p.startswith("v/")}
+        code_at = f"v/{build}/clients"
+        self.assertEqual({p for p in there if not p.startswith("v/")}, {"index.html", "clients/shell/index.html", "clients/shell/signed-in.html", "clients/shell/scenes.json"})
+        self.assertLessEqual({f"{code_at}/web/src/app.js", f"{code_at}/web/styles.css", f"{code_at}/shell/src/main.js", f"{code_at}/shell/shell.css", f"{code_at}/bridge3d/src/bridge.js"}, there)
+        for page in ("index.html", "clients/shell/index.html", "clients/shell/signed-in.html"):       # what a page asks for is of its own build, and there
+            asked = re.findall(r"""<(?:link rel="stylesheet"|script)[^>]*(?:href|src)="([^"]+)\"""", (made / page).read_text(encoding="utf-8"))
+            self.assertGreaterEqual(len(asked), 2, page)
+            for path in asked:
+                at = (made / page).parent / path
+                self.assertTrue(f"v/{build}/" in path and not path.startswith("/") and at.is_file(), f"{page}: {path}")
         self.assertFalse([p for p in there if "hostile" in p or "test" in p or "/dev/" in p or p.endswith(".py") or "kit" in p])
         for file in made.rglob("*.js"):                         # every module it asks for came along
             for name in re.findall(r"""(?:from|import)\s*\(?\s*['"](\.[^'"]+)['"]""", file.read_text(encoding="utf-8")):
                 self.assertTrue((file.parent / name).is_file(), f"{file.name}: {name}")
         self.assertEqual(self.run_it("check", self.dir / "site" / "shell.manifest.json", made)[0], 0)
-        builds = [re.search(at, (made / "clients/shell" / name).read_text(encoding="utf-8")).group(1) for name, at in (("index.html", 'data-build="([^"]*)"'), ("shell.css", '--build: "([^"]*)"'), ("src/main.js", "const BUILD = '([^']*)'"), ("src/start.js", "const BUILD = '([^']*)'"))]
+        builds = [re.search(at, (made / ("" if name.endswith(".html") else f"v/{build}") / "clients/shell" / name).read_text(encoding="utf-8")).group(1) for name, at in (("index.html", 'data-build="([^"]*)"'), ("shell.css", '--build: "([^"]*)"'), ("src/main.js", "const BUILD = '([^']*)'"), ("src/start.js", "const BUILD = '([^']*)'"))]
         self.assertRegex(builds[0], "^[0-9a-f]{16}$")
-        self.assertEqual(len(set(builds)), 1)
+        self.assertEqual(set(builds), {build})
         policy = said.splitlines()[1].strip()
         headers = {}
         url = self.serve(made, lambda path: headers)
@@ -1060,7 +1100,7 @@ print("done")
         for sent, right in (("max-age=0, must-revalidate", True), ("no-store", True), ("max-age=600", False), (None, False)):    # an old file beside a new one
             headers = {"Content-Security-Policy": policy, "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", **({"Cache-Control": sent} if sent else {})}
             code, said, _ = self.run_it("check", shell, url)
-            self.assertEqual((code, said.count("no Cache-Control: no-cache")), (0, 0) if right else (1, len(there) + 2), f"{sent}: {said}")
+            self.assertEqual((code, said.count("no Cache-Control: no-cache")), (0, 0) if right else (1, 4 + 2), f"{sent}: {said}")          # (the pages and the list, and / and /clients/shell/)
         # what players open is an address without a file's name: it may be given out from elsewhere, or kept by a cache
         fine = {"Content-Security-Policy": policy, "Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer"}
         bare = {k: v for k, v in fine.items() if k != "Content-Security-Policy"}
@@ -1481,6 +1521,58 @@ print("done")
             d.time.sleep = real
         self.assertEqual((code, "different  docs/one/main.js" in said, "closed: a" in said), (1, True, True), said)
 
+    def test_watch_keeps_a_missing_old_file_missing_when_the_retry_is_silent(self):
+        made, manifest, scenes, how = self.watched()
+        listed = json.loads(scenes.read_bytes())
+        a = listed["scenes"]["a"]
+        old = a["url"].split(made.name)[0] + made.name + "/"
+        a["url"] = a["url"].replace(made.name, V1)
+        before = json.dumps(listed).encode()
+        def busy(*args, **kw):
+            how["instead"] = {"docs/one/main.js": {"status": 503}}
+        for status in (404, 410):
+            with self.subTest(status=status), mock.patch.object(d.time, "sleep", busy):
+                scenes.write_bytes(before)
+                how["instead"] = {"docs/one/main.js": {"status": status}}
+                code, lines = d.watch(manifest, scenes, self.dir / "state", beside=old)
+                self.assertEqual(code, 1)
+                self.assertIn("unconfirmed", " ".join(lines))
+                self.assertEqual(scenes.read_bytes(), before, lines)
+
+    def test_watch_keeps_a_difference_before_a_missing_retry_on_an_old_site(self):
+        made, manifest, scenes, how = self.watched()
+        listed = json.loads(scenes.read_bytes())
+        a = listed["scenes"]["a"]
+        old = a["url"].split(made.name)[0] + made.name + "/"
+        a["url"] = a["url"].replace(made.name, V1)
+        listed["scenes"]["c"] = {"url": a["url"].replace(V1, "river/" + V2)}
+        scenes.write_text(json.dumps(listed), encoding="utf-8")
+        how["instead"] = {"docs/one/main.js": {"body": b"changed"}}
+        def missing(*args, **kw):
+            how["instead"] = {"docs/one/main.js": {"status": 404}}
+        with mock.patch.object(d.time, "sleep", missing):
+            code, lines = d.watch(manifest, scenes, self.dir / "state", beside=old)
+        after = json.loads(scenes.read_bytes())["scenes"]
+        self.assertEqual((code, [k for k, v in after.items() if v.get("closed")]), (1, ["a", "c"]), lines)
+        self.assertIn("different", " ".join(lines))
+
+    def test_scene_closure_checks_the_bytes_before_publication(self):
+        scenes = self.dir / "compact.json"
+        mine = b'{"scenes":{"a":{"title":"1234"}}}'
+        scenes.write_bytes(mine)
+        with mock.patch.object(d, "LIST_BYTES", len(mine) + 16):
+            both, _ = d.open_in_both(mine, b'{}')
+            self.assertLessEqual(len(both), d.LIST_BYTES)
+            d.close_scene(scenes, "a")
+            self.assertEqual(scenes.read_bytes(), both)
+        scenes.write_bytes(mine)
+        with mock.patch.object(d, "LIST_BYTES", len(mine)):
+            with self.assertRaises(d.Refused):
+                d.open_in_both(mine, b'{}')
+            with self.assertRaises(d.Refused):
+                d.close_scene(scenes, "a")
+        self.assertEqual(scenes.read_bytes(), mine)
+
     def test_watch_looks_at_a_version_of_before_as_well(self):
         made, manifest, scenes, how = self.watched()
         listed = json.loads(scenes.read_text(encoding="utf-8"))
@@ -1570,6 +1662,592 @@ print("done")
             self.assertIn(why or "", err)
         for a, b, kin in (("a.github.io", "b.github.io", "alike"), ("127.0.0.1", "10.0.0.1", None), ("notexample.com", "example.com", None), ("Example.com.", "x.example.com", "same")):
             self.assertEqual(d.kinship(a, b), kin)
+
+    def test_the_address_of_the_scenes_is_in_their_policy(self):
+        """In a frame without an origin WebKit takes no address for 'self' when a file is fetched: iPhones got no model."""
+        make = lambda site, out: self.run_it("scene", "--docs", self.dir / "docs", "--three", self.dir / "three", "--files", self.list, "--site", site, "--out", self.dir / out)  # noqa: E731
+        plain, _ = self.pack()
+        code, said, err = make("https://scenes.example/of/us", "site")
+        self.assertEqual((code, "WebKit" in err), (0, False), err)
+        manifest = Path(said.splitlines()[-1])
+        made = self.dir / "site" / manifest.name.removesuffix(".manifest.json")
+        page = (made / "docs/one/index.html").read_text(encoding="utf-8")
+        self.assertIn("connect-src 'self' https://scenes.example/of/us/ blob:;", page)
+        # nothing else of a page is another, and nothing at all of the other files
+        self.assertEqual(page.replace(" https://scenes.example/of/us/", ""), (plain / "docs/one/index.html").read_text(encoding="utf-8"))
+        for file in plain.rglob("*"):
+            if file.is_file() and file.name != "index.html":
+                self.assertEqual((made / file.relative_to(plain)).read_bytes(), file.read_bytes())
+        self.assertEqual(json.loads(manifest.read_text(encoding="utf-8"))["site"], "https://scenes.example/of/us/")
+        self.assertEqual(d.check(manifest, str(made)), [])
+        headers = Message()
+        headers["Access-Control-Allow-Origin"] = "*"
+        with mock.patch.object(d, "fetch", lambda base, path, *args, **kw: (d.entry((made / path).read_bytes()), headers)):
+            self.assertEqual(d.check(manifest, f"https://scenes.example/of/us/{made.name}/"), [])
+            self.assertEqual(d.check(manifest, f"https://scenes.example/of/us/{made.name}"), [])
+            self.assertIn("the policy in its pages is for https://scenes.example/of/us/", d.check(manifest, f"https://other.example/of/us/{made.name}/")[0])
+        for bad in ("http://scenes.example/", "https://scenes.example/a;b/", "https://scenes.example/a b/", "https://scenes.example/' *", f"https://scenes.example/{V1}/", "https://*.example/", "scenes.example"):
+            code, _, err = make(bad, "bad")
+            self.assertEqual((code, "--site is the address" in err), (2, True), bad)
+
+    def test_without_an_address_that_is_said(self):
+        _, _, err = self.run_it("scene", "--docs", self.dir / "docs", "--three", self.dir / "three", "--files", self.list, "--out", self.dir / "none")
+        self.assertIn("without --site", err)
+
+    def test_a_form_of_a_scenes_own_is_taken(self):
+        for name in ("people.kit", "people.motion"):
+            (self.dir / "docs/one" / name).write_bytes(b"\x00\x01<svg>")
+            self.list.write_text(self.list.read_text(encoding="utf-8") + f"docs/one/{name}\n", encoding="utf-8")
+        code, _, err = self.run_it("scene", "--docs", self.dir / "docs", "--three", self.dir / "three", "--files", self.list, "--out", self.dir / "own")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(list((self.dir / "own").rglob("people.*"))), 2)
+
+    def test_a_list_that_is_short_of_one_file_is_refused_and_a_package_made_of_it_is_found_out(self):
+        # As it happened: a new module of the floor asked for one more of three's own files, nobody listed it, the package was
+        # made and was as listed, and the scene did not open
+        one, three = self.dir / "docs/one", self.dir / "three/examples/jsm"
+        (one / "models.js").write_text("import * as THREE from 'three';\nimport { clone as cloneSkinned } from 'three/addons/utils/SkeletonUtils.js';\nexport const x = cloneSkinned;\n", encoding="utf-8")
+        (one / "main.js").write_text("import { x } from './models.js';\n", encoding="utf-8")
+        (three / "utils").mkdir()
+        (three / "utils/SkeletonUtils.js").write_text("import {\n\tVector3\n} from 'three';\nimport { deep } from './Deep.js';\nexport const clone = deep;\n", encoding="utf-8")
+        (three / "utils/Deep.js").write_text("export const deep = 1;\n", encoding="utf-8")
+        listed = self.list.read_text(encoding="utf-8") + "docs/one/models.js\n"
+        run = lambda out: self.run_it("scene", "--docs", self.dir / "docs", "--three", self.dir / "three", "--files", self.list, "--out", self.dir / out)
+        for more, why in (("", "docs/one/models.js:2: imports three/addons/utils/SkeletonUtils.js, which is not in the list"),
+                          ("vendor/three/examples/jsm/utils/SkeletonUtils.js\n", "vendor/three/examples/jsm/utils/SkeletonUtils.js:4: imports ./Deep.js, which is not in the list")):      # (and what that one asks for)
+            self.list.write_text(listed + more, encoding="utf-8")
+            code, _, err = run("no")
+            self.assertEqual((code, why in err, (self.dir / "no").exists()), (2, True, False), err)
+        self.list.write_text(listed + more + "vendor/three/examples/jsm/utils/Deep.js\n", encoding="utf-8")
+        made, manifest = self.pack("whole")
+        self.assertEqual(self.run_it("check", manifest, made)[:2], (0, "as listed\n"))
+        # The package of before, made while nobody looked: every file is as its manifest says, and one is not there
+        said = json.loads(manifest.read_text(encoding="utf-8"))
+        gone = "vendor/three/examples/jsm/utils/SkeletonUtils.js"
+        (made / gone).unlink()
+        del said["files"][gone]
+        manifest.write_text(json.dumps(said), encoding="utf-8")
+        code, out, _ = self.run_it("check", manifest, made)
+        self.assertEqual(code, 1)
+        self.assertIn("short of   docs/one/models.js:2: imports ../../vendor/three/examples/jsm/utils/SkeletonUtils.js, which is not in the list", out.splitlines())
+        self.assertTrue(all(line.startswith("short of ") for line in out.splitlines()), out)
+
+    def test_omitted_dynamic_import_uses_the_resolved_module(self):
+        main = "docs/one/main.js"
+        for spec in ('"./tour.js"',):
+            with self.subTest(spec):
+                (self.dir / main).write_text(f'const name="tour"; const dir="."; import({spec}).catch(()=>{{}});', encoding="utf-8")
+                args = self.dir / "docs", self.dir / "three", [main]
+                self.assertIn(b"left out of this package", d.scene_files(*args, ["docs/one/tour.js"])[main])
+                with self.assertRaises(d.Refused):
+                    d.scene_files(*args, ["docs/one/other.js"])
+        runtime = b'import(`./${name}.js`)'
+        self.assertEqual(d.waits(main, runtime, {"docs/one/tour.js"}), runtime)
+
+    def test_look_uses_the_target_of_the_entry_symlink(self):
+        themes = self.dir / "themes"
+        themes.mkdir()
+        target = themes / "night.css"
+        target.write_bytes(b".look { color: blue; }")
+        link = self.dir / "active.css"
+        try:
+            link.symlink_to(target)
+        except OSError as err:
+            self.skipTest(str(err))
+        for same_name in (False, True):
+            with self.subTest(same_name):
+                if same_name:
+                    (themes / link.name).write_bytes(b".look { color: red; }")
+                self.assertEqual(d.look_files("mist", link), d.look_files("mist", target))
+
+    def test_npcs_are_unique_across_areas_of_each_scene(self):
+        scenes = self.dir / "scenes.json"
+        for code, name, duplicate in (("a", "Two", True), ("b", "  Cafe\u0301\t  One ", True), ("b", "Two", False)):
+            with self.subTest(code=code, name=name):
+                scene = {"url": f"https://scenes.example.org/{V1}/i.html", "reviewed": V1, "areas": {
+                    "x": {"zone": "x", "npcs": {"a": {"name": "Café One"}}},
+                    "y": {"zone": "y", "npcs": {code: {"name": name}}}}}
+                scenes.write_text(json.dumps({"scenes": {"one": scene, "two": scene}}), encoding="utf-8")
+                args = scenes, "https://play.example.net"
+                if duplicate:
+                    with self.assertRaisesRegex(d.Refused, "npcs"):
+                        d.shell_files(*args)
+                else:
+                    d.shell_files(*args)
+
+    def test_check_requires_the_look_of_this_build(self):
+        scenes = self.dir / "scenes.json"
+        scenes.write_text(json.dumps({"scenes": {"one": {"zone": "z", "url": f"https://scenes.example.org/{V1}/i.html",
+                                                         "reviewed": V1, "appearance": "mist"}}}), encoding="utf-8")
+        sheet = self.dir / "mist.css"
+        sheet.write_bytes(b".look { color: blue; }")
+        files, _ = d.shell_files(scenes, "https://play.example.net", looks={"mist": sheet})
+        path = next(key for key in files if key.endswith("/look.css"))
+        files["v/0000000000000000/clients/shell/looks/mist/look.css"] = files.pop(path)
+        folder, manifest = d.put(self.dir / "site", "shell", files, kind="shell")
+        self.assertIn(path, "\n".join(d.check(manifest, str(folder))))
+
+    def test_import_urls_resolve_after_substitution(self):
+        folder = self.dir / "docs/shared"
+        folder.mkdir()
+        (folder / "intro.mjs").write_text("export default 1", encoding="utf-8")
+        with self.list.open("a", encoding="utf-8") as listing:
+            listing.write("docs/shared/intro.mjs\n")
+        (self.dir / "docs/one/main.js").write_text(
+            'const dir="../shared"; import(`./${dir}/intro.mjs`)', encoding="utf-8")
+        made, manifest = self.pack()
+        self.assertEqual(self.run_it("check", manifest, made)[0], 0)
+
+    def test_imports_with_runtime_paths_keep_the_known_url_parts(self):
+        def missing(code, *files):
+            return d.short_of({"docs/scene/main.mjs": code.encode()}, set(files))
+
+        self.assertFalse(missing('import(`./${dir}/intro.mjs`)', "docs/shared/intro.mjs"))
+        self.assertFalse(missing('import(`./${dir}/../intro.mjs`)', "docs/shared/intro.mjs"))
+        self.assertTrue(missing('import(`./${dir}/items/${id}.mjs`)', "docs/shared/other/intro.mjs"))
+
+    def test_a_method_named_switch_can_choose_a_nested_module_at_runtime(self):
+        code = b'const scene="z";const r={switch(scene){return import(`./levels/${scene}.js`)}};r.switch(scene+"/intro")'
+        with self.subTest("list"):
+            self.assertFalse(d.short_of({"main.js": code}, {"levels/z/intro.js"}, warn_candidates=True))
+        with self.subTest("omit"):
+            self.assertEqual(d.waits("main.js", code, {"levels/z.js"}), code)
+
+    def test_import_constant_may_be_shadowed_by_a_parameter_or_declaration(self):
+        for head in ("scene =>", "(scene) =>", "async scene =>", "({scene}) =>",
+                     "function(scene)", "function* scene()", "() => { const scene = pick();", "() => { let other, scene;"):
+            code = 'const scene="z"; const load=' + head + ' { return import(`./levels/${scene}.js`); }'
+            if head.startswith("()"):
+                code += " }"
+            with self.subTest(head=head):
+                body = {"main.js": code.encode()}
+                self.assertFalse(d.short_of(body, {"levels/z/intro.js"}))
+                self.assertTrue(d.short_of(body, {"other/z/intro.js"}))
+
+    def test_import_constant_requires_one_unambiguous_declaration(self):
+        body = {"main.js": b'const scene = choose(); const scene = "x"; import(`./levels/${scene}.js`);'}
+        self.assertFalse(d.short_of(body, {"levels/z/intro.js"}))
+
+    def test_unresolved_import_only_warns_when_packing_and_checking(self):
+        one = self.dir / "docs/one"
+        (one / "main.js").write_text('import(`./levels/${pick()}.js`);\nimport(`./${folder}/file%${hex}.js`);', encoding="utf-8")
+        code, _, err = self.run_it("scene", "--docs", self.dir / "docs", "--three", self.dir / "three",
+                                   "--files", self.list, "--out", self.dir / "out")
+        self.assertEqual(code, 0, err)
+        self.assertIn("warning: docs/one/main.js:1: imports ./levels/", err)
+        self.assertIn("warning: docs/one/main.js:2: imports ./${folder}/file%", err)
+        made = next(path for path in (self.dir / "out").iterdir() if path.is_dir())
+        code, _, err = self.run_it("check", made.with_suffix(".manifest.json"), made)
+        self.assertEqual(code, 0, err)
+        self.assertIn("warning: docs/one/main.js:1: imports ./levels/", err)
+        self.assertIn("warning: docs/one/main.js:2: imports ./${folder}/file%", err)
+
+    def test_a_scene_name_in_an_import_can_include_its_folder(self):
+        one = self.dir / "docs/one"
+        (one / "levels/z").mkdir(parents=True)
+        (one / "levels/z/intro.js").write_text("export {};", encoding="utf-8")
+        (one / "main.js").write_text('const scene="z/intro"; import(`./levels/${scene}.js`)', encoding="utf-8")
+        with self.list.open("a", encoding="utf-8") as listing:
+            listing.write("docs/one/levels/z/intro.js\n")
+        made, manifest = self.pack()
+        self.assertEqual(self.run_it("check", manifest, made)[0], 0)
+        body = {"main.js": b"import(`./levels/${scene}.js`)"}
+        self.assertTrue(d.short_of(body, {"other/z/intro.js", "levels/z/intro.css"}))
+
+    def test_scene_imports_resolve_literal_url_parts_around_interpolations(self):
+        one = self.dir / "docs/one"
+        (one / "World 1/z").mkdir(parents=True)
+        paths = ("World 1/start.js", "World 1/z/intro.js", "World 1/z/end 1.js")
+        with self.list.open("a", encoding="utf-8") as listing:
+            for path in paths:
+                (one / path).write_text("export {};", encoding="utf-8")
+                listing.write(f"docs/one/{path}\n")
+        code = ('import "./World%201/start.js#v1"; import("./World%201/z/intro.js?v=2");\n'
+                'const s = "z/intro"; import(`./World%201/${s}.js`);\n'
+                'import(`./World%201/${s ? z : y}/end%201.js#v1`);')
+        (one / "main.js").write_text(code, encoding="utf-8")
+        made, manifest = self.pack()
+        self.assertEqual(self.run_it("check", manifest, made)[0], 0)
+        for template in ("./World%201/${s}.js#v1", "./World%201/${s}.js?v=${v}#top",
+                         "./World%201/${s ? `a${n}` : b}.js"):
+            body = {"main.mjs": f"import(`{template}`)".encode()}
+            with self.subTest(template=template):
+                self.assertFalse(d.short_of(body, {paths[1]}))
+                self.assertTrue(d.short_of(body, {"other/z/intro.js", "World 1/z/intro.css"}))
+
+    def test_image_set_strings_name_images_but_not_types(self):
+        for fn in ("image-set", "-webkit-image-set", "IMAGE-SET"):
+            css = f'.a {{background: {fn}("tree.png" type("image/png") 1x, /* next */ "tree2.png" 2x)}}'
+            for path, text in (("a.css", css), ("a.html", f"<style>{css}</style>")):
+                with self.subTest(path=path, fn=fn):
+                    files = {path: text.encode()}
+                    self.assertEqual(len(d.short_of(files, set())), 2)
+                    self.assertFalse(d.short_of(files, {"tree.png", "tree2.png"}))
+
+    def test_missing_page_dependencies_include_embedded_styles_and_image_candidates(self):
+        cases = (('<style>\n@import "absent.css";</style>', 2, "absent.css"),
+                 ('<p style="background:url(absent.png)"></p>', 1, "absent.png"),
+                 ('<img srcset="small.png 1x, large.png 2x">', 1, "large.png"),
+                 ('<link rel="preload" as="image" imagesrcset="large.png 2x">', 1, "large.png"),
+                 ('<video poster="absent.png"></video>', 1, "absent.png"))
+        for html, line, missing in cases:
+            with self.subTest(html=html):
+                page = {"docs/index.html": ("<!DOCTYPE html>" + html).encode()}
+                listed = {"docs/small.png"}
+                self.assertEqual(d.short_of(page, listed), [f"docs/index.html:{line}: loads {missing}, which is not in the list"])
+                self.assertFalse(d.short_of(page, listed | {f"docs/{missing}"}))
+
+    def test_what_pages_sheets_and_unfinished_addresses_load_is_listed_too(self):
+        one, listed = self.dir / "docs/one", self.list.read_text(encoding="utf-8")
+        good = {name: (one / name).read_text(encoding="utf-8") for name in ("index.html", "main.js", "a.css")}
+        (one / "sub").mkdir()
+        for name in ("i18n-en.js", "x.png", "sub/i18n-ja.js"):
+            (one / name).write_text("export default 1;", encoding="utf-8")
+        run = lambda out: self.run_it("scene", "--docs", self.dir / "docs", "--three", self.dir / "three", "--files", self.list, "--out", self.dir / out)
+        cases = [("index.html", good["index.html"].replace("<body>", "<body>\n<img src='x.png?v=1'>"), "index.html:8: loads x.png?v=1", "docs/one/x.png"),
+                 ("a.css", "/* url(no.png) */\nb{background:url( \"./x.png#a\" ), url(data:image/png;base64,AA==), url(#f)}", "a.css:2: loads ./x.png#a", "docs/one/x.png")]
+        for n, (name, text, why, file) in enumerate(cases):
+            for other, before in good.items():
+                (one / other).write_text(before, encoding="utf-8")
+            (one / name).write_text(text, encoding="utf-8")
+            self.list.write_text(listed + "docs/one/sub/i18n-ja.js\n", encoding="utf-8")
+            code, _, err = run("no")
+            self.assertEqual((code, why in err), (2, True), err)
+            self.list.write_text(listed + file + "\n", encoding="utf-8")
+            made, manifest = self.pack(f"n{n}")
+            self.assertEqual(self.run_it("check", manifest, made)[0], 0)
+
+    def builds(self):
+        """`pack(name, *more)`: a build of the shell's site as the clients are then, (exit code, what was said, its files)."""
+        clients = self.dir / "clients"
+        for part in ("web", "bridge3d", "shell"):
+            shutil.copytree(d.CLIENTS / part, clients / part, ignore=shutil.ignore_patterns("tests", "dev", "__pycache__"))
+        scenes = self.dir / "scenes.json"
+        scenes.write_text(json.dumps({"scenes": {"a": {"url": f"https://scenes.example/{V1}/index.html", "reviewed": V1}}}), encoding="utf-8")
+
+        def pack(name, *more):
+            view = clients / "shell/src/view.js"
+            view.write_text(view.read_text(encoding="utf-8") + f"// {name}\n", encoding="utf-8")
+            with mock.patch.object(d, "CLIENTS", clients):
+                code, _, err = self.run_it("shell", "--site", "https://play.example.net", "--scenes", scenes, "--out", self.dir / name, *more)
+            return code, err, self.site(name)
+        return pack
+
+    def site(self, name):
+        made = self.dir / name / "shell"
+        return {p.relative_to(made).as_posix(): p.read_bytes() for p in made.rglob("*") if p.is_file()}
+
+    def manifest(self, name):
+        return self.dir / name / "shell.manifest.json"
+
+    def old_site(self, name="old"):
+        """As the site was made before there was v/."""
+        page = lambda *asks: ('<html data-build="' + "0" * 16 + '">' + "".join(f'<script src="{a}"></script>' if a.endswith(".js") else f'<link rel="stylesheet" href="{a}">' for a in asks)).encode()  # noqa: E731
+        font = b"old font"
+        at = f"fonts/{d.hashlib.sha256(font).hexdigest()[:16]}.woff2"
+        d.put(self.dir / name, "shell", {"index.html": page("styles.css", "src/app.js"), "src/app.js": b"import './x.js';", "src/x.js": b"", "styles.css": b"", "clients/shell/index.html": page("fonts.css", "shell.css", "src/main.js"),
+              "clients/shell/signed-in.html": page("fonts.css", "src/main.js"), "clients/shell/src/main.js": b"await import('./start.js');", "clients/shell/src/start.js": b"", "clients/shell/shell.css": b"", "clients/shell/scenes.json": b"{}",
+              "clients/shell/fonts.css": f"@font-face{{src:url({at})}}".encode(), f"clients/shell/{at}": font, "clients/shell/licenses/ofl.txt": b"the old license"}, kind="shell", frame_src=[])
+
+    def missing(self, pages, files):
+        """What a browser does not get that has the pages of one site, and asks another one for all the rest."""
+        todo, seen, out = list(d.PAGES), set(), []
+        while todo:
+            path = todo.pop()
+            if path in seen:
+                continue
+            seen.add(path)
+            body = pages[path] if path in d.PAGES else files.get(path)
+            if body is None:
+                out.append(path)
+                continue
+            text = body.decode("utf-8", "replace")
+            asked = re.findall(r"""<(?:link|script)\b[^>]*(?:href|src)="([^"]+)\"""", text) if path.endswith(".html") else re.findall(r"url\(([^)]+)\)", text) if path.endswith(".css") \
+                else re.findall(r"""^(?:import|export)\b[^'"]*['"](\.[^'"]+)['"]|^\} from ['"](\.[^'"]+)['"]|import\(['"](\.[^'"]+)['"]\)""", text, re.M) if path.endswith(".js") else []
+            todo += [d.posixpath.normpath(d.posixpath.join(d.posixpath.dirname(path), next(filter(None, a)) if isinstance(a, tuple) else a)) for a in asked]
+        self.assertGreater(len(seen), 5)
+        return out
+
+    def test_a_page_of_either_build_opens_on_a_site_with_either_going_on_and_going_back(self):
+        """The site is replaced on one machine after another, and may be put back: a page of one build may ask for its programs
+        where the other is. First the pages of before with both builds' programs, then the new build; back is the first again."""
+        self.assertEqual(self.assets()[0], 0)
+        pack = self.builds()
+        self.old_site()
+        pack("one", "--assets", self.dir / "assets")
+        for before, pages in (("old", self.site("old")), ("one", self.site("one"))):
+            now, between = f"after-{before}", f"between-{before}"
+            code, err, new = pack(now, "--before", self.manifest(before))
+            self.assertEqual(code, 0, err)
+            code, _, err = self.run_it("both", "--pages", self.manifest(before), "--also", self.manifest(now), "--out", self.dir / between)
+            self.assertEqual(code, 0, err)
+            both = self.site(between)
+            self.assertEqual({p: both[p] for p in pages}, pages)      # the site of before, all of it, and more beside it
+            for shown in (pages, new):
+                for there in (both, new):
+                    self.assertEqual(self.missing(shown, there), [])
+            self.assertTrue(self.missing(new, pages))                 # what happened without it
+            for name in (now, between):
+                self.assertEqual(self.run_it("check", self.manifest(name), self.dir / name / "shell")[:2], (0, "as listed\n"))
+        # and on from where one went back to
+        code, err, new = pack("again", "--before", self.manifest("between-one"))
+        self.assertEqual((code, self.missing(self.site("one"), new), len({p.split("/")[1] for p in new if p.startswith("v/")})), (0, [], 2), err)
+
+    def test_of_the_build_before_comes_what_its_pages_ask_for_and_nothing_of_the_one_before_that(self):
+        self.assertEqual(self.assets()[0], 0)
+        pack = self.builds()
+        build = lambda files: d.BUILD_OF.search(files["clients/shell/index.html"].decode()).group(1)  # noqa: E731
+        fonts = lambda files: {p for p in files if p.startswith("clients/shell/fonts/")}  # noqa: E731
+        licenses = lambda files: {p: files[p] for p in files if p.startswith("clients/shell/licenses/")}  # noqa: E731
+        _, _, one = pack("one", "--assets", self.dir / "assets")
+        code, err, two = pack("two", "--before", self.manifest("one"))      # (this one has no fonts of its own)
+        self.assertEqual(code, 0, err)
+        for path, body in one.items():                          # the page of before finds all of its own, as it was
+            if path.startswith(("v/", "clients/shell/fonts/", "clients/shell/licenses/")):
+                self.assertEqual(two[path], body, path)
+        self.assertEqual((len(fonts(one)), fonts(two), licenses(two)), (2, fonts(one), licenses(one)))
+        self.assertNotIn(build(one).encode(), b"".join(two[p] for p in d.PAGES))
+        _, _, three = pack("three", "--before", self.manifest("two"))
+        self.assertEqual(({p.split("/")[1] for p in three if p.startswith("v/")}, fonts(three), licenses(three)), ({build(two), build(three)}, set(), {}))
+        # the text a font came with stays with it, also where the new fonts have another under the same name
+        self.old_site()
+        _, _, four = pack("four", "--assets", self.dir / "assets", "--before", self.manifest("old"))
+        self.assertEqual(sorted(licenses(four).values()), [b"the license", b"the old license"])
+        self.assertEqual(licenses(four)["clients/shell/licenses/ofl.txt"], b"the license")
+        _, _, five = pack("five", "--assets", self.dir / "assets", "--before", self.manifest("four"))
+        self.assertEqual((fonts(five), list(licenses(five).values())), (fonts(four) - fonts(self.site("old")), [b"the license"]))
+        # and where one went back to an old site, what was tried in between does not come along to the next
+        self.assertEqual(self.run_it("both", "--pages", self.manifest("old"), "--also", self.manifest("four"), "--out", self.dir / "back")[0], 0)
+        _, _, six = pack("six", "--before", self.manifest("back"))
+        self.assertEqual({p.split("/")[1] for p in six if p.startswith("v/")}, {build(six)})
+        self.assertEqual(self.missing(self.site("old"), six), [])
+        # three replacements one after another: every package between two has the programs of these two, and of no other
+        files = {name: self.site(name) for name in ("one", "two", "three")}
+        _, _, files["last"] = pack("last", "--before", self.manifest("three"))
+        for before, after in (("one", "two"), ("two", "three"), ("three", "last")):
+            code, _, err = self.run_it("both", "--pages", self.manifest(before), "--also", self.manifest(after), "--out", self.dir / f"{before}-{after}")
+            between = self.site(f"{before}-{after}")
+            self.assertEqual((code, {p.split("/")[1] for p in between if p.startswith("v/")}), (0, {build(files[before]), build(files[after])}), err)
+            self.assertEqual((self.missing(files[before], between), self.missing(files[after], between)), ([], []))
+            self.assertEqual(self.run_it("check", self.manifest(f"{before}-{after}"), self.dir / f"{before}-{after}" / "shell")[:2], (0, "as listed\n"))
+        # not what it was when it was made, or something else altogether
+        (self.dir / "one/shell" / f"v/{build(one)}/clients/shell/src/view.js").write_text("evil", encoding="utf-8")
+        for args in (("shell", "--site", "https://play.example.net", "--scenes", self.dir / "scenes.json", "--before", self.manifest("one")), ("both", "--pages", self.manifest("one"), "--also", self.manifest("two")), ("both", "--pages", self.manifest("two"), "--also", self.manifest("one"))):
+            code, _, err = self.run_it(*args, "--out", self.dir / "no")
+            self.assertEqual((code, "is not as it was made: different" in err), (2, True), err)
+        code, _, err = self.run_it("both", "--pages", self.pack("scene")[1], "--also", self.manifest("two"), "--out", self.dir / "no")
+        self.assertEqual((code, "is not the manifest that `shell` wrote" in err), (2, True), err)
+
+    def test_between_two_builds_a_scene_is_open_only_where_both_have_it_so(self):
+        """What the new build closed, left out or has another version of is not opened again by the pages of before."""
+        self.assertEqual(self.assets()[0], 0)
+        scene = {"url": f"https://scenes.example/{V1}/index.html", "reviewed": V1, "title": "北港"}
+        other = {"url": f"https://scenes.example/{V2}/index.html", "reviewed": V2, "title": "北港"}
+        unread = {key: value for key, value in scene.items() if key != "reviewed"}
+        before = {"same": scene, "closed": scene, "gone": scene, "another": scene, "unread": scene, "opened": {**scene, "closed": True}}
+        after = {"same": scene, "closed": {**scene, "closed": True}, "another": other, "unread": unread, "opened": scene, "new": scene}
+        for name, scenes in (("before", before), ("after", after)):
+            (self.dir / f"{name}.json").write_text(json.dumps({"scenes": scenes}), encoding="utf-8")
+            code, _, err = self.run_it("shell", "--site", "https://play.example.net", "--scenes", self.dir / f"{name}.json", "--assets", self.dir / "assets", "--out", self.dir / name)
+            self.assertEqual(code, 0, err)
+        for pages, also, shut in (("before", "after", {"closed", "gone", "another", "unread", "opened"}), ("after", "before", {"closed", "another", "unread", "opened", "new"})):
+            code, _, err = self.run_it("both", "--pages", self.manifest(pages), "--also", self.manifest(also), "--out", self.dir / f"{pages}-between")
+            self.assertEqual(code, 0, err)
+            was, now = (json.loads(self.site(name)["clients/shell/scenes.json"])["scenes"] for name in (pages, f"{pages}-between"))
+            self.assertEqual({name for name, one in now.items() if one.get("closed")}, shut)
+            self.assertEqual({name: {**one, "closed": None} for name, one in now.items()}, {name: {**one, "closed": None} for name, one in was.items()})      # nothing else is another
+            for name in shut - {name for name, one in was.items() if one.get("closed")}:
+                self.assertIn(f"note: {name} is closed in what goes up between", err)
+            self.assertNotIn("note: same", err)
+            self.assertEqual(self.run_it("check", self.manifest(f"{pages}-between"), self.dir / f"{pages}-between" / "shell")[:2], (0, "as listed\n"))
+
+    def test_whatever_file_the_site_is_short_of_check_says_which(self):
+        """Each of them once, gone from the place, and gone from the list as well (a package made of a list that was short)."""
+        self.assertEqual(self.assets()[0], 0)
+        covers = sorted(p.relative_to(self.dir / "assets").as_posix() for p in (self.dir / "assets/covers").iterdir())
+        scenes = self.dir / "scenes.json"
+        scenes.write_text(json.dumps({"scenes": {"a": {"url": f"https://scenes.example/{V1}/index.html", "reviewed": V1, "cover": covers}}}), encoding="utf-8")
+        code, _, err = self.run_it("shell", "--site", "https://play.example.net", "--scenes", scenes, "--assets", self.dir / "assets", "--out", self.dir / "all")
+        self.assertEqual(code, 0, err)
+        made, manifest = self.dir / "all/shell", self.manifest("all")
+        said, short = json.loads(manifest.read_text(encoding="utf-8")), self.dir / "short.manifest.json"
+        self.assertEqual(d.check(manifest, str(made)), [])
+        for part in ("shell/window.css", "shell/src/controls.js", "shell/src/lessons.js", "web/src/sends.js", "bridge3d/src/bridge.js"):
+            self.assertEqual(len([path for path in said["files"] if path.endswith(f"/clients/{part}")]), 1, part)
+        for path in said["files"]:
+            body = (made / path).read_bytes()
+            (made / path).unlink()
+            self.assertIn(f"missing    {path}", d.check(manifest, str(made)))
+            short.write_text(json.dumps({**said, "files": {p: is_ for p, is_ in said["files"].items() if p != path}}), encoding="utf-8")
+            told = d.check(short, str(made))
+            self.assertTrue(told and all(line.startswith("short of   ") for line in told), f"{path}: {told}")
+            self.assertTrue(any(Path(path).name in line or ("/licenses/" in path and "license" in line) for line in told), f"{path}: {told}")
+            (made / path).write_bytes(body)
+
+    def test_a_site_whose_page_asks_for_a_file_that_was_not_copied_is_not_made(self):
+        files = d.short_of({"v/x/clients/shell/src/main.js": b"import './new.js';\n", "v/x/clients/shell/shell.css": b"@import 'new.css';"}, set())
+        self.assertEqual([line.split(": ")[1] for line in files], ["loads new.css, which is not in the list", "imports ./new.js, which is not in the list"])
+        scenes = self.dir / "scenes.json"
+        scenes.write_text(json.dumps({"scenes": {}}), encoding="utf-8")
+        clients = self.dir / "clients"
+        shutil.copytree(d.CLIENTS, clients, ignore=shutil.ignore_patterns("tests", "node_modules", "__pycache__", "covers", "fonts"))
+        (clients / "shell/shell.css").write_text((clients / "shell/shell.css").read_text(encoding="utf-8") + "\n@import 'more.css';\n", encoding="utf-8")
+        (clients / "shell/more.css").write_text("b{}", encoding="utf-8")                   # (it is there, and nobody said that it has to come along)
+        with mock.patch.object(d, "CLIENTS", clients):
+            with self.assertRaisesRegex(d.Refused, r"clients/shell/shell\.css:\d+: loads more\.css, which is not in the list"):
+                d.shell_files(scenes, "https://play.example.net")
+
+    def test_where_the_characters_stand_is_packed_only_as_the_server_can_read_it(self):
+        scenes = self.dir / "scenes.json"
+        for i, (spots, right) in enumerate((({"board": "站在告示牌前"}, True), ({}, True), ({"Board": "x"}, False), ({"board": ""}, False), ({"board": "兩\n行"}, False), ({"board": "字" * 61}, False), ({"board": ["x"]}, False),
+                             (["board"], False), ({f"s{i}": "x" for i in range(33)}, False))):
+            scenes.write_text(json.dumps({"scenes": {"a": {"url": f"https://scenes.example/{V1}/index.html", "reviewed": V1, "zone": "zone-001", "npcs": {"guard": {"name": "守門人", "spots": spots}}}}}), encoding="utf-8")
+            code, _, err = self.run_it("shell", "--site", "https://play.example.net", "--scenes", scenes, "--out", self.dir / f"out{i}")
+            self.assertEqual((code, "guard" in err), (0, False) if right else (2, True), f"{spots}: {err}")
+
+    def test_a_version_of_before_that_was_taken_away_is_told_and_closes_nothing(self):
+        """Deleted while it is still looked at: whoever runs it is told; the scene that is shown is not of it. What was changed is another thing."""
+        made, manifest, scenes, how = self.watched()
+        listed = json.loads(scenes.read_text(encoding="utf-8"))
+        now = listed["scenes"]["a"]["url"]
+        old = now[:now.index(made.name)] + made.name + "/"
+        listed["scenes"]["a"]["url"] = now.replace(made.name, V1)
+        scenes.write_text(json.dumps(listed), encoding="utf-8")
+        kept, gone = scenes.read_bytes(), {path: {"status": 404} for path in json.loads(manifest.read_text(encoding="utf-8"))["files"]}
+        for instead in (gone, {"docs/one/main.js": {"status": 410}}):
+            how["instead"] = instead
+            code, said, _ = self.watch(manifest, scenes, "--beside", old)
+            self.assertEqual((code, "missing" in said, "closed" in said, "nothing was changed" in said), (1, True, False, True), said)
+            self.assertEqual(scenes.read_bytes(), kept)
+        for changed in ({"body": b"evil()"}, {"status": 302, "headers": {"Location": "https://elsewhere.example/"}}):
+            scenes.write_bytes(kept)
+            how["instead"] = {**gone, "docs/one/main.js": changed}
+            code, said, _ = self.watch(manifest, scenes, "--beside", old)
+            self.assertEqual((code, "closed: a" in said), (1, True), said)
+
+    def test_a_version_of_before_that_nobody_answers_for_closes_nothing(self):
+        """Two scenes on one site: a look at an old version of the one that finds no answer, however often, says nothing of either. The version
+        that is shown has a look of its own, and that one closes it."""
+        made, manifest, scenes, how = self.watched()
+        listed = json.loads(scenes.read_text(encoding="utf-8"))
+        now = listed["scenes"]["a"]["url"]
+        old = now[:now.index(made.name)] + made.name + "/"
+        listed["scenes"] = {name: {**listed["scenes"]["a"], "url": now.replace(made.name, version)} for name, version in (("a", V1), ("z", V1[::-1]))}
+        scenes.write_text(json.dumps(listed), encoding="utf-8")
+        kept, state = scenes.read_bytes(), self.dir / "last"
+        how["instead"] = {"docs/one/main.js": {"status": 503}}
+        codes = [self.watch(manifest, scenes, "--state", state, "--beside", old) for _ in range(5)]
+        self.assertEqual([code for code, _, _ in codes], [3, 3, 1, 1, 1])
+        self.assertIn("not to be read 3 times after one another", codes[2][1])
+        self.assertEqual(scenes.read_bytes(), kept)
+
+    def test_watch_looks_at_files_side_by_side_and_says_what_it_found_in_their_order(self):
+        made, manifest, scenes, how = self.watched()
+        real, at_once, most, lock = d.look, 0, 0, threading.Lock()
+
+        def look(base, path, said):
+            nonlocal at_once, most
+            with lock:
+                at_once += 1
+                most = max(most, at_once)
+            threading.Event().wait(0.05 if path.endswith("main.js") else 0.02)               # (`watch` below takes the sleeping out)
+            with lock:
+                at_once -= 1
+            return f"different  {path}"
+        d.look = look
+        try:
+            code, said, _ = self.watch(manifest, scenes, "--all")
+        finally:
+            d.look = real
+        named = [line.split()[-1] for line in said.splitlines() if line.startswith("different")]
+        self.assertEqual((code, named), (1, list(json.loads(manifest.read_text(encoding="utf-8"))["files"])))
+        self.assertTrue(1 < most <= d.AT_ONCE, most)
+
+    def test_watch_keeps_every_difference_when_the_second_round_runs_out_of_time(self):
+        files = {"a.js": {}, "b.js": {}}
+        with mock.patch.object(d, "time") as clock, mock.patch.object(d, "look") as look, \
+                mock.patch.object(d, "close_scene", return_value=["a"]) as close:
+            clock.monotonic.side_effect = [0, 0, 0, 0, d.ALL_SECONDS + 1, d.ALL_SECONDS + 1]
+            look.side_effect = lambda base, path, *args, **kw: {"a.js": "missing a.js", "b.js": "different b.js"}[path]
+            code, said = d.watch_copy("old", None, files, None, self.dir / "last", True, True, 0, lambda: 0, "old")
+        self.assertEqual((code, said[-1]), (1, "closed: a"), said)
+        self.assertTrue(any("different b.js" in line for line in said))
+        close.assert_called_once()
+
+    def test_watch_with_no_time_left_says_so_once_and_closes_nothing(self):
+        made, manifest, scenes, how = self.watched()
+        before, real, d.ALL_SECONDS = scenes.read_bytes(), d.ALL_SECONDS, -1
+        try:
+            code, said, _ = self.watch(manifest, scenes)
+        finally:
+            d.ALL_SECONDS = real
+        self.assertEqual((code, said.count("no time left for"), how["asked"], scenes.read_bytes()), (3, 1, [], before), said)
+
+    def test_a_look_is_packed_below_the_build_with_what_it_shows_and_a_scene_that_asks_for_one_that_is_not_there_is_refused(self):
+        look = self.dir / "world"
+        (look / "icons").mkdir(parents=True)
+        (look / "shell.css").write_text('@import "tokens.css";\n@media (max-width: 700px) { [data-hud="phone"] .look.round, .look .icon:not(.x) > path { mask: url(icons/bag.svg) center; } }\n'
+                                        "/* } */ .look::after { content: '}'; }\n@keyframes look-in { from { opacity: 0; } }\n", encoding="utf-8")
+        (look / "tokens.css").write_text(":root { --mine: #142733; }", encoding="utf-8")
+        (look / "icons/bag.svg").write_text('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M4 7h16" fill="none" stroke="currentColor" stroke-width="1.8"/></svg>', encoding="utf-8")
+        (look / "secret.txt").write_text("not of it", encoding="utf-8")
+        scenes = self.dir / "scenes.json"
+        scenes.write_text(json.dumps({"scenes": {"one": {"title": "One", "zone": "z", "url": f"https://scenes.example.org/{V1}/i.html", "reviewed": V1, "appearance": "mist"}}}), encoding="utf-8")
+        go = lambda out, *more: self.run_it("shell", "--site", "https://play.example.net", "--scenes", scenes, "--out", self.dir / out, *more)  # noqa: E731
+        code, _, err = go("a")
+        self.assertEqual((code, "there is no look mist (--look)" in err), (2, True), err)
+        code, said, err = go("b", "--look", f"mist={look / 'shell.css'}")
+        self.assertEqual(code, 0, err)
+        files = json.loads(Path(self.dir / "b/shell.manifest.json").read_text())["files"]
+        there = sorted(path.split("/", 2)[2] for path in files if "/looks/" in path)
+        self.assertEqual(there, [f"clients/shell/looks/mist/{name}" for name in ("icons/bag.svg", "look.css", "tokens.css")])
+        self.assertTrue(all(path.startswith("v/") for path in files if "/looks/" in path))
+        self.assertEqual(d.check(self.dir / "b/shell.manifest.json", str(self.dir / "b/shell")), [])
+        # The pages of that build are given their look too while another one is put in its place
+        scenes.write_text(scenes.read_text().replace(', "appearance": "mist"', ""), encoding="utf-8")
+        code, _, err = go("c", "--before", self.dir / "b/shell.manifest.json")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len([path for path in json.loads((self.dir / "c/shell.manifest.json").read_text())["files"] if "/looks/" in path]), 3)
+
+    def test_look_checks_windows_line_endings_without_changing_the_files(self):
+        sheet = self.dir / "shell.css"
+        sheet.write_bytes(b'@import "tokens.css";\r\n.look { color: red }\r\n')
+        tokens = self.dir / "tokens.css"
+        tokens.write_bytes(b":root { --mine: red }\r\n")
+        self.assertCountEqual(d.look_files("mist", sheet).values(), [sheet.read_bytes(), tokens.read_bytes()])
+        tokens.write_bytes(b".look { background: url(https://other.example/a.svg) }\r\n")
+        with self.assertRaises(d.Refused):
+            d.look_files("mist", sheet)
+
+    def test_nested_look_selectors_obey_the_same_boundary(self):
+        sheet = self.dir / "look.css"
+        for nested in ("& + .plain", "~ .plain", "& .safe, & ~ .plain", "&:hover { & + .plain {color:red} } .safe"):
+            sheet.write_text(".look { @media all { " + nested + " {color:red} } }", encoding="utf-8")
+            with self.subTest(nested), self.assertRaises(d.Refused):
+                d.look_files("mist", sheet)
+        sheet.write_text(".look { color:red; &:hover { .child { & + .peer {color:red} } } }", encoding="utf-8")
+        self.assertTrue(d.look_files("mist", sheet))
+
+    def test_a_look_has_nothing_that_is_about_the_rest_of_the_page_or_comes_from_elsewhere(self):
+        sheet = self.dir / "look.css"
+        def refused(css, svg=None):
+            sheet.write_text(css, encoding="utf-8")
+            if svg is not None:
+                (self.dir / "a.svg").write_text(svg, encoding="utf-8")
+            try:
+                d.look_files("mist", sheet)
+            except d.Refused as failure:
+                return str(failure)
+            return None
+        for css in ("#door { display: none; }", ".consent, .look { color: red; }", ".look ~ #toast { opacity: 0; }", ".look + .door { }", ".look > .a, .look ~ .b .c { }", "#x.look ~ .y ~ .z { }", "body { }", "* { }", ":is(.look, .door) { }", "body:has(.look) .door { }",
+                    ".looks { }", ":root { color: red; }", ":root { --win: #000; }", "@font-face { font-family: x; }", "@media all { .door { } }", "@keyframes opens { }", "@layer a { .look { } }", "@import 'https://x.example/a.css';",
+                    ".look { background: url(//x.example/a.svg); }", ".look { background: url(b.png); }", ".look { background: url(../a.svg); }", ".look { } }", ".look { ", "@charset 'x';", ".look { background: image-set('a.svg' 1x); }"):
+            self.assertIsNotNone(refused(css, "<svg></svg>"), css)
+        for css in (".look { color: red; }", ".look > .win ~ .x { }", "#a.look:not([hidden]) ~ #b.look { }", ".look .a + .b > .c { }", "body[data-hud='side'] .look.menu > .win:not(:has(.ends)) { }", ".look .a, .look.b .c::before { content: '} #door {'; }", "@supports (x: y) { .look { } }"):
+            self.assertIsNone(refused(css), css)
+        for svg in ("<svg><script>1</script></svg>", '<svg onload="x()"></svg>', '<svg><image href="x.png"/></svg>', '<svg><a href="x"></a></svg>', "<svg><style>a{}</style></svg>", "<!DOCTYPE svg><svg></svg>", '<svg><path fill="url(https://x.example)"/></svg>', "<svg><foreignObject></foreignObject></svg>", "<html></html>"):
+            self.assertIsNotNone(refused(".look { background: url(a.svg); }", svg), svg)
+        self.assertIsNone(refused(".look { background: url(a.svg); }", '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 9 9"><g transform="rotate(9)"><circle cx="1" cy="2" r="3" fill="url(#a)"/></g></svg>'))
 
 
 if __name__ == "__main__":

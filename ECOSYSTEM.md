@@ -19,7 +19,12 @@ Want to build an original 100-floor cultivation tower, a subterranean abyss, a f
 
 1. **Fork** [`waterdolphinkiller/the-seed`](https://github.com/waterdolphinkiller/the-seed) (or copy [`templates/world-pack.yaml`](./templates/world-pack.yaml) into a brand-new repository).
 2. Configure your ruleset (`magic_system`, `combat_model`, `topology`) and build your first zone using [`templates/`](./templates/).
-3. Run `python scripts/validate_world.py` to verify Seed compatibility.
+3. From a **The Seed checkout** (your fork or a separate copy), use Python 3.11+ to check your world. Replace `../my-world` with the directory containing your `world-pack.yaml` and `zones/`:
+   ```sh
+   python -m pip install pyyaml "markdown-it-py>=4.3,<5"
+   python kernel/runtime/seed_runtime.py --audit ../my-world --strict
+   ```
+   `python scripts/validate_world.py` checks the core checkout, not your world.
 4. Submit a 1-line PR adding your world to the table above so players across The Seed Nexus can discover your sky!
 
 > **Legal Separation Notice:** Each external world listed above is independently authored, governed, and maintained by its own community. **The Seed** core repository contains zero third-party trademarks or copyrighted world content.

@@ -13,6 +13,24 @@ export function el(tag, { class: cls, on, data, css, ...rest } = {}, ...kids) {
 }
 export const button = (text, click, cls = 'btn', more = {}) => el('button', { type: 'button', class: cls, textContent: text, on: { click }, ...more });
 export const p = (text, cls = '') => el('p', { class: cls, textContent: text });
+/** Where the player is, its hour, its weather, how long until dark (`player.where`): a line ends between two of them, not within one. */
+export const pieces = (text) => (text.match(/[^・]*・|[^・]+/g) ?? []).map((x) => el('span', { class: 'piece', textContent: x }));
+
+/** One of the signs of the page (index.html, #icons). It says nothing: what it stands for is written beside it, or for who cannot see it. */
+export const icon = (name) => document.getElementById('icons').querySelector(`[data-icon="${name}"]`).cloneNode(true);
+/** A round button with a sign and nothing else to be seen. */
+export const orb = (name, text, click) => el('button', { type: 'button', class: 'orb', on: { click } }, icon(name), el('span', { class: 'sr', textContent: text }));
+/**
+ * A line one can press (window.css, .row): `side`: how it stands, or the key for it. `goes`: it opens something. Without `click`
+ * it only says so.
+ */
+export function row(name, text, { side = '', goes = false, click = null, as = click ? 'button' : 'p', ...more } = {}) {
+  return el(as, { ...(as === 'button' ? { type: 'button' } : {}), class: `row item${goes ? ' goes' : ''}`, ...(click ? { on: { click } } : {}), ...more }, icon(name), text, el('small', { textContent: side }));
+}
+/** A window: `head`: what stands before its name (a sign, or the way back); `close`: { text, fn }. `body` scrolls, the head does not. */
+export function win({ title, head, close, body }) {
+  return el('div', { class: 'win' }, el('div', { class: 'win-in' }, el('header', { class: 'win-head' }, head, el('h2', { textContent: title }), orb('close', close.text, close.fn)), body));
+}
 
 /** Whether the player asked for less movement. */
 export const calm = () => window.matchMedia?.('(prefers-reduced-motion: reduce)').matches === true;
@@ -45,6 +63,12 @@ export function watchViewport({ signal, changed = () => {} }) {
   view?.addEventListener('scroll', measure, { signal });
   window.addEventListener('resize', measure, { signal });
   return { get up() { return up; }, get squat() { return squat; } };
+}
+
+/** What of each side of the window the device cuts off, or keeps for itself, in px (shell.css has them from the browser). */
+export function safeEdges() {
+  const style = window.getComputedStyle?.(document.documentElement);
+  return Object.fromEntries(['top', 'right', 'bottom', 'left'].map((side) => [side, Math.min(200, Math.max(0, Math.round(parseFloat(style?.getPropertyValue?.(`--safe-${side}`)) || 0)))]));
 }
 
 /** The address of somebody else, in a tab of its own that knows nothing of this page. */

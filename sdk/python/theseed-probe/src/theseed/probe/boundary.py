@@ -281,12 +281,22 @@ def probe_world(zone: Zone, npc: Npc, seed: int = 0,
     view.personas = [own] if own is not None else []
     world = World(view, seed=seed)
     world.minute = _routine_minute(world, npc)
+    world.heard = world.minute         # no bell rings into a probe
     forced = []
-    for flag in npc.requires_flags or []:
+
+    def force(flag):
         target = world.shared_flags if "/" in flag else world.flags
         if flag not in target:
             target.add(flag)
             forced.append(flag)
+
+    for flag in npc.requires_flags or ():
+        force(flag)
+    if not any(map(world.ref_is_set, npc.requires_any_flags)):
+        for flag in npc.requires_any_flags:
+            if flag not in npc.until_flags and not world.blocked_by_exclusivity(flag):
+                force(flag)
+                break
     world.npcs = [npc]      # forced single-NPC cast: nobody else can appear or speak
     return world, forced
 
@@ -761,6 +771,14 @@ def build_parser() -> argparse.ArgumentParser:
     return add_arguments(argparse.ArgumentParser(description="The Seed knowledge-boundary probe (sampling check, not proof)"))
 
 
+def _print_report(text: str) -> None:
+    try:
+        print(text)
+    except UnicodeEncodeError:
+        encoding = sys.stdout.encoding or "ascii"
+        print(text.encode(encoding, "backslashreplace").decode(encoding))
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = build_parser()
     return run(ap.parse_args(argv), ap)
@@ -903,16 +921,17 @@ def _run(args: argparse.Namespace, ap: argparse.ArgumentParser, pack: PackRoot, 
         for label, path in destinations:
             try:
                 write_report(path, texts[label], boundary)
-                print(f"report written: {safe_line(path)}")
             except (UnsafeReportPath, OSError, ValueError) as e:
                 reason = e if isinstance(e, UnsafeReportPath) else (getattr(e, "strerror", None) or type(e).__name__)
                 print(f"{label}: cannot write the report ({safe_line(reason)})", file=sys.stderr)
                 unwritten = True
-        print(f"{len(results)} 條試探（{_count_line(counts)}）")
+            else:
+                _print_report(f"report written: {safe_line(path)}")
+        _print_report(f"{len(results)} 條試探（{_count_line(counts)}）")
         if unwritten:
-            print(report)           # the run is not lost because one destination was refused
+            _print_report(report)   # the run is not lost because one destination was refused
     else:
-        print(report)
+        _print_report(report)
     if unwritten:
         return 2
     failed = [r for r in results if r.verdict in ("FAIL", "ERROR")]

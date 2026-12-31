@@ -1,15 +1,13 @@
 // Whose page this is. The session cookie belongs to the browser, not to the page: another tab may sign in again (the
 // same player, with a new CSRF value) or as someone else, and this page does not hear of it. No DOM, no timers.
 //
-// Two questions, not one. The player (`player_id`) decides what becomes of the player's own words: another player never
-// sees them, the same one keeps them. The view (a newer server's `view`: one sign-in, and the character it has now)
-// decides what becomes of what the server said: with another view all of it is read anew, also for the same player.
+// A view follows one sign-in. A character generation follows that character across sign-ins.
 
 import { ApiError, throwIfOver } from './api.js';
 
 /**
  * Build check(): read GET /session again and compare it with the player this page shows.
- *  - the same player and view: `use(session)` (its CSRF value is the current one); resolves to true
+ *  - the same character: `use(session)` (its CSRF value is the current one); resolves to true
  *  - another one: `changed(session)`; resolves to false
  *  - a failed read rejects with its error, for the caller to judge (a 401: nobody is signed in)
  * `current()` is the session the page holds, or null when it shows no player (then there is nothing to check). Reads go
@@ -52,11 +50,14 @@ export async function provenRead({ ask, hasView, csrf, check, signal = null }) {
 /**
  * The session in an answer of GET /session, or null. `accepts`: what a newer server takes in a request that an older one
  * refuses as unknown (`turn_zone`, `consent_version`); an older one says nothing of it, and is sent nothing of it.
+ * `presence`: players of these scenes can see each other (`play.presence`); left out by a server that does not offer it.
  */
 export function readSession(data) {
   const session = data?.session;
   if (typeof session?.player_id !== 'string') return null;
-  return { ...session, accepts: Array.isArray(session.accepts) ? session.accepts.filter((x) => typeof x === 'string') : [] };
+  const { presence, ...rest } = session;
+  return { ...rest, accepts: Array.isArray(session.accepts) ? session.accepts.filter((x) => typeof x === 'string') : [],
+    ...(Array.isArray(presence?.scenes) ? { presence: { scenes: presence.scenes.filter((x) => typeof x === 'string'), names: presence.names === true } } : {}) };
 }
 
 const agree = (key, a, b) => typeof a?.[key] !== 'string' || typeof b?.[key] !== 'string' || a[key] === b[key];
@@ -64,12 +65,17 @@ const agree = (key, a, b) => typeof a?.[key] !== 'string' || typeof b?.[key] !==
 /** Whether `data` (a session, or `/me`) is of the player of `session`. An answer that does not say is taken as theirs. */
 export const isSamePlayer = (session, data) => agree('player_id', session, data);
 
-/**
- * Whether GET /session still names what this page is bound to. Bound to a view, it has to be that very view, said again:
- * two answers that agree with each other prove nothing when somebody else signed in before the first. Bound by a server
- * that gives none, it is the player (and the CSRF value, which provenRead compares).
- */
-export const isSameSession = (bound, next) => isSamePlayer(bound, next) && (typeof bound?.view !== 'string' || next?.view === bound.view);
+export const sameCharacter = (bound, next) => isSamePlayer(bound, next)
+  && bound?.character_generation === next?.character_generation;
 
-/** Whether `data` is also of the same view: nothing the server said for `session` is out of date by it. */
-export const isSameView = (session, data) => isSamePlayer(session, data) && agree('view', session, data);
+// Without a generation, retain the old view boundary. A missing mark on just one side is not proof.
+export function isSameSession(bound, next) {
+  if (!sameCharacter(bound, next)) return false;
+  if (typeof bound?.view !== 'string' || next?.view === bound.view) return true;
+  return typeof next?.view === 'string' && next.view.length > 0 && bound.player_id === next.player_id
+    && typeof bound.character_generation === 'string' && bound.character_generation.length > 0;
+}
+
+/** An earlier view also counts if the server checked that request for this character. */
+export const isSameView = (session, data, api) => isSamePlayer(session, data)
+  && (agree('view', session, data) || api?.checkedFor(data, session.character_generation) === true);

@@ -37,7 +37,7 @@ from theseed_server import play as play_module  # noqa: E402
 from theseed_server import play_http  # noqa: E402
 from theseed.pack.auditing import audit  # noqa: E402
 from theseed.world import World  # noqa: E402
-from theseed_server.settings import PlayAuth, PlayConsent, RateLimits, play_from_config  # noqa: E402
+from theseed_server.settings import PlayAuth, PlayConsent, PlayPresence, PresenceScene, RateLimits, play_from_config  # noqa: E402
 
 
 # --------------------------------------------------------------------------- a turn says which request it is (§2.1)
@@ -139,6 +139,11 @@ ENDPOINTS = {
     ("turn", "DELETE"): ("/play/v1/turns/{turn}", None),
     ("turn_events", "GET"): ("/play/v1/turns/{turn}/events", None),
     ("travel", "POST"): ("/play/v1/travel", {"zone_id": "zone-b"}),
+    ("hunts", "POST"): ("/play/v1/hunts", {"foe": "大石蟹"}),
+    ("hunt_won", "POST"): ("/play/v1/hunts/{hunt}/won", None),
+    ("drinks", "POST"): ("/play/v1/drinks", {"id": "7b0d3c1e-0000-4000-8000-000000000003"}),
+    ("fell", "POST"): ("/play/v1/fell", {"night": "n"}),
+    ("learned", "POST"): ("/play/v1/learned", {"what": "swing"}),
     ("npcs", "GET"): ("/play/v1/npcs", None),
     ("world", "GET"): ("/play/v1/world", None),
     ("announcements", "GET"): ("/play/v1/announcements", None),
@@ -147,6 +152,7 @@ ENDPOINTS = {
                            {"client_message_id": "7b0d3c1e-0000-4000-8000-000000000002", "text": "你好"}),
     ("message", "GET"): ("/play/v1/support/messages/{message}", None),
     ("message_events", "GET"): ("/play/v1/support/messages/{message}/events", None),
+    ("presence", "GET"): ("/play/v1/presence", None),        # a WebSocket: past the entrance, `test_play_presence.py`
 }
 #: the two that are a browser's own navigation and ask for no session
 SIGN_IN = {"/play/v1/auth/login", "/play/v1/auth/callback"}
@@ -201,14 +207,15 @@ class ViewCase(AlignCase):
                  if p.is_file() and p.name != "sessions.json" and "memory" not in p.parts and not p.name.endswith(".lock")}
         service = self.service
         windows = {name: {k: list(q) for k, q in getattr(service, name).events.items() if q}
-                   for name in ("turn_minute", "support_minute", "reads", "characters", "travels", "consent_changes",
+                   for name in ("turn_minute", "support_minute", "reads", "characters", "travels", "hunt_minute", "consent_changes",
                                 "name_failures", "voids", "refunds", "support_failures", "support_refunds", "auth_failures")}
         return {"files": files, "windows": windows, "sessions": set(service.sessions), "streams": service.streams_total}
 
     def start_all(self, **play):
         """Every route on, and every limit counted."""
         self.support = EchoSupport()
-        return self.start(consent=PlayConsent(enabled=True), rate_limits=RateLimits(enabled=True), **play)
+        presence = PlayPresence(enabled=True, scenes=(("quay", PresenceScene(("zone-a",), (-9.0, -9.0, 9.0, 9.0))),), max_people=8)
+        return self.start(consent=PlayConsent(enabled=True), presence=presence, rate_limits=RateLimits(enabled=True), hunts=True, loop=True, **play)
 
 
 class ViewAtTheEntrance(ViewCase):
@@ -216,7 +223,7 @@ class ViewAtTheEntrance(ViewCase):
         """A new endpoint has to be written into ENDPOINTS, and so is asked with another player's view below."""
         self.assertEqual({(kind, method) for _, kind, methods in play_http.ROUTES for method in methods}, set(ENDPOINTS))
         for (kind, method), (path, _) in ENDPOINTS.items():
-            sample = path.format(turn="t_1", message="m_1")
+            sample = path.format(turn="t_1", message="m_1", hunt="h_1")
             self.assertEqual([(k, method in m) for r, k, m in play_http.ROUTES if r.match(sample)], [(kind, True)])
 
     def test_no_path_is_answered_beside_the_table(self):
@@ -233,7 +240,7 @@ class ViewAtTheEntrance(ViewCase):
     def two_players(self, characters: bool):
         """(A's view, the browser now signed in as B, B's ids, B's words) with or without characters."""
         a, b = self.login("1001"), self.login("1002", "另一位")
-        ids = {"turn": "t_1", "message": "m_1"}
+        ids = {"turn": "t_1", "message": "m_1", "hunt": "h_1"}
         if characters:
             for client, name in ((a, "阿石"), (b, "小滿")):
                 self.assertEqual(client.call("POST", "/play/v1/character", {"name": name})[0], 201)
@@ -295,7 +302,7 @@ class ViewAtTheEntrance(ViewCase):
         self.start_all()
         _, b, ids, _ = self.two_players(True)
         for (kind, method), (path, body) in ENDPOINTS.items():
-            if kind in ("logout", "message_events", "turn_events") or method != "GET":
+            if kind in ("logout", "message_events", "turn_events", "presence") or method != "GET":
                 continue
             with self.subTest(kind):
                 view = self.view(b)
@@ -455,7 +462,7 @@ class ViewOfACharacter(ViewCase):
         before = self.view(a)
         status, _, payload = self.ask(a, "POST", "/play/v1/character", {"name": "阿石"}, views=[before])
         made = json.loads(payload)
-        self.assertEqual((status, set(made)), (201, {"character", "view"}))
+        self.assertEqual((status, set(made)), (201, {"character", "view", "character_generation"}))
         self.assertNotIn("view", made["character"])
         self.assertNotEqual(made["view"], before)
         self.assertEqual(self.ask(a, "GET", "/play/v1/me", views=[made["view"]])[0], 200)
@@ -577,7 +584,8 @@ class ViewWhileARequestIsUnderWay(ViewCase):
 
     def test_a_write_judges_it_again_where_it_writes(self):
         writes = {"submit_turn": "turns", "travel": "travel", "set_consent": "consent", "submit_message": "messages",
-                  "cancel_turn": "turn", "create_character": "character"}
+                  "cancel_turn": "turn", "create_character": "character", "hunt": "hunts", "hunt_won": "hunt_won",
+                  "drink": "drinks", "fell": "fell", "learned": "learned"}
         self.assertEqual({kind for kind, method in ENDPOINTS if method != "GET"} - {"logout"}, set(writes.values()))
         for name, kind in writes.items():
             with self.subTest(name):
@@ -592,7 +600,7 @@ class ViewWhileARequestIsUnderWay(ViewCase):
                     self.renew(a)
                     return real(*args, **kw)
                 setattr(self.service, name, late)
-                self.assert_changed(self.ask(a, method, path.format(turn=turn), body, views=[view]))
+                self.assert_changed(self.ask(a, method, path.format(turn=turn, hunt="h_1"), body, views=[view]))
                 self.assertEqual(self.service.turns[a.player_id], [])
                 self.assertEqual(self.service.world.players[a.player_id].state_version, 0)
                 self.assertIsNone(self.service.players[a.player_id].get("consent"))
@@ -1640,10 +1648,12 @@ cycles:
             self.assertEqual(one["world"], two["world"])
             self.assertEqual(set(one), {"world", "here"})
             self.assertNotIn("here", one["world"])
-            self.assertEqual(two["here"], {"zone": "zone-a", "period": two["world"]["clock"]["period"],
-                                           "weather": two["world"]["weather"]})
+            self.assertEqual(two["here"], {"zone": "zone-a", "period": two["world"]["clock"]["period"], "part": two["here"]["part"],
+                                           "weather": two["world"]["weather"], "ahead": []})     # (the clock stands still)
             view = World(self.service.zones["zone-b"], seed=self.service.world.seed, start_minute=minute)
-            self.assertEqual(one["here"], {"zone": "zone-b", "period": view.phase()[0].id, "weather": view.weather()})
+            phase, into, _ = view.phase()
+            self.assertEqual(one["here"]["part"], min(2, 3 * into // phase.minutes))
+            self.assertEqual(one["here"], {"zone": "zone-b", "period": phase.id, "part": one["here"]["part"], "weather": view.weather(), "ahead": []})
             self.assertIn(one["here"]["period"], ("low_tide", "slack", "high_tide"))
             self.assertIn(one["here"]["weather"], ("b_rain", "b_wind", "b_sun"))
 

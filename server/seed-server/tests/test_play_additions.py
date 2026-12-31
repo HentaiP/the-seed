@@ -28,7 +28,7 @@ from theseed.llm.contracts import Capability  # noqa: E402
 from theseed_server import play_admin  # noqa: E402
 from theseed_server.app import main as server_main  # noqa: E402
 from theseed.world import opening_text  # noqa: E402
-from theseed_server.play import OPENING_INTRO_CHARS, SupportContext, clean_suggestions  # noqa: E402
+from theseed_server.play import OPENING_INTRO_CHARS, SupportContext, SupportUnavailable, clean_suggestions  # noqa: E402
 from theseed_server.play_support import ModelSupport, PersonaError, load_persona  # noqa: E402
 from theseed_server.settings import PlaySupport  # noqa: E402
 
@@ -60,13 +60,13 @@ class SuggestionTests(PlayCase):
         self.assertNotIn("suggestions", voided)
 
     def test_suggestions_are_filtered(self):
-        """§1: a suggestion too long, with a control character, not text, or repeated is left out; at most 4; none left
+        """§1: a suggestion too long, with a control character, not text, or repeated is left out; at most 5; none left
         is []. Nobody's name is looked for in one (RFC-0003 §2.4)."""
         self.start()
         a = self.player("1001", "阿石")
         self.player("1002", "小滿")
-        choices = [ "Ｘ" * 41, "敲\x07鐘", 7, "看看海", "看看海", "問船家", "回頭", "往北走", "往南走"]
-        self.assertEqual(clean_suggestions(choices), ["看看海", "問船家", "回頭", "往北走"])
+        choices = [ "Ｘ" * 41, "敲\x07鐘", 7, "看看海", "看看海", "問船家", "回頭", "往北走", "往南走", "坐下"]
+        self.assertEqual(clean_suggestions(choices), ["看看海", "問船家", "回頭", "往北走", "往南走"])
         self.assertEqual(clean_suggestions("not a list"), [])
         writer = dict(scene("潮水退了，石階露出一截。"), choices=["去找小滿問問", "沿著石階走"])
         self.model.scripts["#ebb"] = (plan("等潮水退"), writer)
@@ -128,10 +128,10 @@ class OpeningTests(PlayCase):
         two quest titles as suggestions. The main story is listed and offered first, the rest keep their order."""
         from types import SimpleNamespace
         from theseed_server.play import PlayService
-        quests = [SimpleNamespace(meta={"title": "支線一"}, rules={}, flags=[], until_flags=()),
-                  SimpleNamespace(meta={"title": "主線", "type": "main_story"}, rules={}, flags=[], until_flags=()),
-                  SimpleNamespace(meta={"title": "支線二"}, rules={}, flags=[], until_flags=())]
-        zone = SimpleNamespace(quests=quests, name="測試區", readme_body="", world={})
+        quests = [SimpleNamespace(meta={"title": "支線一"}, rules={}, flags=[], until_flags=(), during=()),
+                  SimpleNamespace(meta={"title": "主線", "type": "main_story"}, rules={}, flags=[], until_flags=(), during=()),
+                  SimpleNamespace(meta={"title": "支線二"}, rules={}, flags=[], until_flags=(), during=())]
+        zone = SimpleNamespace(quests=quests, name="測試區", readme_meta={}, readme_body="", world={})
         opening = PlayService._opening_of(SimpleNamespace(zones={"z": zone}, _intros={"z": ""}), "z")
         self.assertEqual(opening["quests"], ["主線", "支線一", "支線二"])
         self.assertEqual(opening["suggestions"][0], "打聽「主線」的事")
@@ -269,6 +269,39 @@ class BuiltInSupportTests(PlayCase):
         item = self.wait_message(a, third)
         self.assertEqual((item["status"], item["reply"], item["error"]), ("answered", "小滿剛剛也問過。", None))
 
+    def test_model_support_budget_includes_escaping_and_retry(self):
+        replies = iter([{}, {"reply": "ok"}])
+        model = SupportModel(lambda messages: next(replies))
+        support = ModelSupport(model, "x" * 65536)
+        pairs = tuple({"text": str(n), "reply": str(n) + "海" * 1998} for n in range(20))
+        turns = tuple({"narration": "海" * 16000} for _ in range(20))
+        context = SupportContext({"hp": 5}, {}, ('"' * 6000,), turns, pairs)
+        self.assertEqual(support.answer({}, "現在呢？", context), ["ok"])
+        self.assertEqual(len(model.calls), 2)
+        for messages, _, _ in model.calls:
+            self.assertLessEqual(len(json.dumps(messages, ensure_ascii=False).encode()), 128 * 1024)
+            self.assertEqual(messages[-1]["content"], "現在呢？")
+            facts = json.loads(messages[1]["content"].split("\n", 1)[1])
+            self.assertEqual(facts["狀態"], context.me)
+            self.assertEqual(facts["最近的回合"], [])
+            history = messages[2:-1]
+            self.assertTrue(history)
+            self.assertEqual(len(history) % 2, 0)
+            expected = pairs[-(len(history) // 2):]
+            self.assertEqual([m["content"] for m in history[::2]], [q["text"] for q in expected])
+            self.assertEqual([json.loads(m["content"])["reply"] for m in history[1::2]],
+                             [q["reply"] for q in expected])
+
+    def test_model_support_budget_keeps_short_facts_or_refuses_before_calling(self):
+        model = SupportModel(lambda messages: {"reply": "ok"})
+        support = ModelSupport(model, "guide")
+        ctx = SupportContext(None, {}, ("a", "b"), ({"seq": 1}, {"seq": 2}))
+        facts = json.loads(support.messages({}, "?", ctx)[1]["content"].split("\n", 1)[1])
+        self.assertEqual((facts["公告"], facts["最近的回合"]), (list(ctx.announcements), list(ctx.turns)))
+        with self.assertRaises(SupportUnavailable):
+            support.answer({}, "?", SupportContext({"x": "海" * 50000}, {}, (), ()))
+        self.assertEqual(model.calls, [])
+
     def test_model_support_retries_a_bad_answer_once_and_cuts_a_long_reply(self):
         context = SupportContext(None, {}, (), (), ())
         model = SupportModel(lambda messages: {"nope": 1})
@@ -356,6 +389,24 @@ class AdminTests(PlayCase):
             time.sleep(0.05)
         thread.join(5)
         return result.get("code"), out.getvalue(), err.getvalue()
+
+    def test_many_commands_do_not_prevent_a_start(self):
+        from theseed.fs import SaveRoot
+        for place in (play_admin.INBOX, play_admin.DONE):
+            with self.subTest(place=place), SaveRoot.open(self.base / place, create=True) as root:
+                folder = root.path / place
+                folder.mkdir(parents=True)
+                for n in range(4097):
+                    path = folder / f"1800000000000-{n:08x}.json"
+                    path.write_bytes(b'{"command":"pause"}')
+                    os.utime(path, (1, 1))
+                inbox = play_admin.Inbox(root)
+                inbox.run(mock.Mock(closing=False), waiting_apart=False)
+                if place == play_admin.INBOX:
+                    self.assertEqual(len(inbox.earlier), 4097 - play_admin.MAX_COMMANDS)
+                    self.assertIn(path.name, inbox.earlier)
+                else:
+                    self.assertFalse(list(folder.iterdir()))
 
     def test_every_command_through_the_cli(self):
         """`seed-server play admin`: each command is carried out by the running server and answered; a refusal says
@@ -515,6 +566,31 @@ class AdminTests(PlayCase):
         self.service.inbox.run(self.service)
         done = json.loads((self.base / "data" / "play" / "admin" / "done" / name).read_text())
         self.assertFalse(done["ok"])
+
+    def test_an_unmovable_head_blocks_the_queue_and_names_the_file_once(self):
+        self.start()
+        inbox = self.base / "data" / "play" / "admin" / "inbox"
+        inbox.mkdir(parents=True, exist_ok=True)
+        names = ["1800000000000-0000000a.json", "1800000000000-0000000b.json"]
+        for name in names:
+            (inbox / name).write_text('{"command":"pause"}', encoding="utf-8")
+        real = play_admin.os.replace
+
+        def busy(*args, **kw):
+            if Path(args[0]).name == names[0]:
+                raise PermissionError("busy")
+            return real(*args, **kw)
+
+        with mock.patch.object(play_admin.os, "replace", busy):
+            for _ in range(2):
+                self.service.inbox.run(self.service)
+        self.assertFalse(self.service.paused)
+        self.assertEqual(sorted(p.name for p in inbox.iterdir()), names)
+        self.assertEqual(self.log.getvalue().count(names[0]), 1)
+        self.assertIn("queue blocked", self.log.getvalue())
+        self.service.inbox.run(self.service)
+        self.assertTrue(self.service.paused)
+        self.assertFalse(list(inbox.glob("*.json")))
 
     def test_a_command_taken_back_in_the_very_moment_is_passed_over_without_a_word(self):
         self.start()

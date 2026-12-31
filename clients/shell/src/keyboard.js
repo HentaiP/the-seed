@@ -31,12 +31,17 @@ export function createKeyboard({ frame, connected, front, hold, stolen, changed 
   let away = false;                                           // the window was left, and has not been come back to
   frame().inert = false;
 
+  /** To the scene. Firefox does not let a frame have it in the very task in which it was inert: then once more, in the next. */
+  function give() {
+    frame().focus();
+    if (document.activeElement !== frame()) setTimeout(() => { if (!over.signal.aborted && holder === 'scene' && connected() && !front() && document.activeElement !== frame()) frame().focus(); }, 0);
+  }
   function set(next) {
     if (over.signal.aborted) return;
     const before = holder;
     holder = next;
     frame().inert = next === 'ours';
-    if (next === 'ours') { if (before !== 'ours') fresh = now(); } else if (connected()) frame().focus();
+    if (next === 'ours') { if (before !== 'ours') fresh = now(); } else if (connected()) give();
     if (before !== next) changed();
   }
   /** After anything of ours opened or closed, or a press was over: whose it is now. */

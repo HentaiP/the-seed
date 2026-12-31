@@ -14,12 +14,19 @@ export function injectWorldWeathering(mat, {
   groundAoStr = 0.28,
   macroStr = 0.14
 } = {}) {
+  const key = JSON.stringify(['seed-weathering', !!isPlaza, groundAoH, groundAoStr, macroStr]);
+  mat.customProgramCacheKey = () => key;
   mat.onBeforeCompile = (shader) => {
     shader.vertexShader = shader.vertexShader
       .replace('#include <common>', '#include <common>\nvarying vec3 vWorldP;')
       .replace(
         '#include <worldpos_vertex>',
-        '#include <worldpos_vertex>\nvWorldP = (modelMatrix * vec4(transformed, 1.0)).xyz;'
+        `#include <worldpos_vertex>
+         vec4 weatherPosition = vec4(transformed, 1.0);
+         #ifdef USE_INSTANCING
+           weatherPosition = instanceMatrix * weatherPosition;
+         #endif
+         vWorldP = (modelMatrix * weatherPosition).xyz;`
       );
 
     const plazaExtra = isPlaza ? `
@@ -51,6 +58,7 @@ export function injectWorldWeathering(mat, {
          roughnessFactor = clamp(roughnessFactor + rWear * 0.11, 0.18, 0.96);`
       );
   };
+  mat.needsUpdate = true;
   return mat;
 }
 
@@ -66,11 +74,17 @@ export function createContactShadowMaterial() {
   ctx.fillStyle = g;
   ctx.fillRect(0, 0, 128, 128);
   const tex = new THREE.CanvasTexture(c);
-  return new THREE.MeshBasicMaterial({
+  const material = new THREE.MeshBasicMaterial({
     map: tex,
     transparent: true,
     depthWrite: false,
     polygonOffset: true,
     polygonOffsetFactor: -1
   });
+  function releaseTexture() {
+    material.removeEventListener('dispose', releaseTexture);
+    tex.dispose();
+  }
+  material.addEventListener('dispose', releaseTexture);
+  return material;
 }

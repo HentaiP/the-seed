@@ -191,9 +191,23 @@ class SaveRoot(PackRoot):
         self._held_locks: dict = {}                   # lock file -> the lock held on it (`hold_lock`)
         self._lockers: dict[str, int] = {}            # and the process that took it
         self._leases: dict[str, Lease] = {}           # lock file -> who may write what it guards (`take_lease`)
-        self._giving = threading.Lock()
+        self._init_mutexes()
+
+    def _init_mutexes(self) -> None:
+        self._handover = threading.Lock()
         self._taking = weakref.WeakValueDictionary()  # only takers and waiters keep the per-file mutex alive
         self._keeping = threading.RLock()             # held while it is said which are held, and while the root is closed
+        self._pid = os.getpid()
+
+    def _local_mutexes(self) -> None:
+        # After fork the parent threads cannot release these copies. File locks still belong to the parent.
+        if self._pid != os.getpid():
+            self._init_mutexes()
+
+    @property
+    def _giving(self):
+        self._local_mutexes()
+        return self._handover
 
     @classmethod
     def open(cls, path, *, create: bool = False) -> "SaveRoot":
@@ -526,6 +540,7 @@ class SaveRoot(PackRoot):
         write."""
         self._live()
         self._not_inherited(rel)
+        self._local_mutexes()
         deadline = time.monotonic() + timeout
         with self._keeping:
             taking = self._taking.setdefault(rel, threading.Lock())       # (its own: whoever waits for another file's holds up nobody)
