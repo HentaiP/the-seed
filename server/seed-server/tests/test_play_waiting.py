@@ -262,7 +262,15 @@ class StagingTests(PlayCase):
         self.assertEqual([WORDS in text for text in asked], [True] * len(asked))
         self.assertFalse(any("守門人" in text or "nobody" in text or "keeper\"" in text for text in asked))
         self.assertIn("坐在石階上補網", self.said(a, {"scene": "harbor", "npcs": {"keeper": "steps"}})[0])
-        self.assertNotIn(WORDS, "".join(p.read_text(encoding="utf-8", errors="replace") for p in (self.base / "data").rglob("*") if p.is_file()))
+        # Shutdown removes the live server descriptor. Read it now, but let go of the two
+        # locks before reading them: on Windows their first byte belongs to the writer.
+        paths = [p for p in (self.base / "data").rglob("*") if p.is_file()]
+        locks = {p for p in paths if p.name in {".lock", "server.lock"}}
+        contents = {p: p.read_text(encoding="utf-8", errors="replace") for p in paths if p not in locks}
+        self.stopper()
+        for p in locks:
+            contents[p] = p.read_text(encoding="utf-8", errors="replace")
+        self.assertNotIn(WORDS, "".join(contents[p] for p in paths))
 
     def test_what_the_list_does_not_have_says_nothing(self):
         """A code of nobody's, a scene that is not there, or one of another zone: the turn is taken, and asked as without it."""

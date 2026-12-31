@@ -296,12 +296,21 @@ class KeptTextsTests(ServiceCase):
     def test_a_check_that_waits_for_its_own_service_is_nobody_who_waits_for_a_text(self):
         calls = ModelCalls(4, per_minute=20)
         _, check = self.turn(calls, FakeDecision({"met": True}))
-        calls.refused(1.0, kind="decision")
-        seen, stop = [], threading.Event()
-        watch = threading.Thread(target=lambda: [seen.append(calls.blocked) for _ in iter(lambda: stop.wait(0.02), True)])
-        watch.start()
-        check.evaluate({}, self.ASKED)
-        stop.set(), watch.join(5)
+        # Observe each wait directly. A separate polling thread may wake too few times
+        # in one second on a busy runner, even when the decision is waiting correctly.
+        seen = []
+        now = time.monotonic()
+
+        def observe(timeout):
+            nonlocal now
+            seen.append(calls.blocked)
+            now += min(timeout, 0.02)  # simulate a wake-up every 20 ms
+            return True
+
+        with mock.patch("theseed_server.play.time", wraps=time) as clock, mock.patch.object(calls.cond, "wait", observe):
+            clock.monotonic.side_effect = lambda: now
+            calls.refused(1.0, kind="decision")
+            check.evaluate({}, self.ASKED)
         self.assertGreater(len(seen), 20)
         self.assertEqual(set(seen), {0})
 
