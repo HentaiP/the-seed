@@ -290,6 +290,8 @@ class BeginTests(FightCase):
                 self.assertFalse(fighting.unclear(world, line))
                 self.assertIsNone(shared.fight_turn(shared.players["alice"], line))
         self.assertTrue(fighting.unclear(world, "不要攻擊石蟹"))
+        self.assertEqual(fighting.named_here(world, "我觀察刺蝟和石蟹。"), "大石蟹")
+        self.assertIsNone(fighting.named_here(world, "我觀察刺蝟和石蟹王。"))
 
     def test_a_name_within_a_name_is_the_longer_one(self):
         self.foes({**CRABS, "foes": [CRAB, {**CRAB, "id": "king", "name": "石蟹王", "aliases": [], "wins": None}]})

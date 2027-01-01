@@ -498,7 +498,7 @@ class PlayRoutes:
                 or [v.strip() for v in said["Sec-WebSocket-Version"]] != ["13"] \
                 or PROTOCOL not in [w.strip() for value in said["Sec-WebSocket-Protocol"] for w in value.split(",")]:
             raise PlayError(426, "upgrade_required", "這個路徑只接受 WebSocket。", headers={"Upgrade": "websocket", "Sec-WebSocket-Version": "13"})
-        wait = self.presence.begin(pid)
+        order, wait = self.presence.begin(pid)
         if wait is not None:
             raise PlayError(429, "rate_limited", "連線太頻繁或人數已滿，請稍後再試。", retry_after=wait)
         h.close_connection = True
@@ -513,7 +513,7 @@ class PlayRoutes:
         except OSError:
             self.presence.drop(pid)
             return
-        self.presence.hold(h.connection, pid, key, h.rfile.taken())
+        self.presence.hold(h.connection, pid, key, h.rfile.taken(), order=order)
 
     # ------------------------------------------------------------------ streams
 

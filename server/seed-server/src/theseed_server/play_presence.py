@@ -248,26 +248,27 @@ class Hub:
 
     # ------------------------------------------------------------------ the request handlers' side
 
-    def begin(self, pid: str) -> int | None:
-        """Let one more connection of a player in (`hold` has to follow, or `drop`): None, or in how many seconds to ask again."""
+    def begin(self, pid: str) -> tuple[int, int | None]:
+        """(Reservation order, retry delay). On success call hold or drop, even if writing 101 fails."""
         now = self.now()
         with self.lock:
             until = self.shut.get(pid, 0.0)
             if now < until:
-                return math.ceil(until - now)
+                return 0, math.ceil(until - now)
             self.shut.pop(pid, None)
             self.comes.prune(now)
             wait = self.comes.retry_after(pid, now)
             if wait is not None:
-                return wait
+                return 0, wait
             # One overlap on reconnect. Count reservations too, from before 101 until drop.
             if self.held[pid] >= 2 or sum(self.held.values()) >= self.connection_limit:
-                return 1
+                return 0, 1
             if self.stopping or pid not in self.held and len(self.held) >= self.cfg.max_people:
-                return 30
+                return 0, 30
             self.comes.take(pid, now)
             self.held[pid] += 1
-        return None
+            self.count += 1
+            return self.count, None
 
     def drop(self, pid: str) -> None:
         with self.lock:
@@ -275,9 +276,9 @@ class Hub:
             if self.held[pid] <= 0:
                 del self.held[pid]
 
-    def hold(self, sock, pid: str, key: str, inbox: bytes = b"") -> None:
+    def hold(self, sock, pid: str, key: str, inbox: bytes = b"", *, order: int) -> None:
         """Give the hub a connection that was answered 101, and wait until it is over; closing the socket is the caller's."""
-        line = _Line(sock, pid, key, inbox, self.now(), 0)
+        line = _Line(sock, pid, key, inbox, self.now(), order)
         try:
             with self.lock:
                 if self.stopping:
@@ -361,8 +362,6 @@ class Hub:
 
     def _take(self, line: _Line) -> None:
         self.lines.add(line)
-        self.count += 1
-        line.turn = self.count       # also orders pending handshakes; the tick compares modulo LOOK_EVERY
         try:
             line.sock.setblocking(False)
             line.sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, SEND_BUFFER)
@@ -458,7 +457,10 @@ class Hub:
         if not same(value["view"], found[2]):
             raise Refused(VIEW_CHANGED)
         for other in [x for x in self.lines if x is not line and x.pid == line.pid and x.closing is None]:
-            if other.scene is None and other.turn > line.turn:
+            # Request threads can hand off their sockets out of order after 101.
+            if other.turn > line.turn:
+                if other.scene is not None:
+                    raise Refused(ELSEWHERE)
                 continue                         # let a newer page finish signing in
             if other.scene is not None and other.key == line.key and other.view != found[2]:
                 self._close(other, VIEW_CHANGED)

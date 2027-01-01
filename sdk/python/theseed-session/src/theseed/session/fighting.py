@@ -239,8 +239,10 @@ def begins(world: World, line: str) -> tuple | None:
 def named_here(world: World, line: str) -> str | None:
     foes = list(world.foes.values())
     targets = _scan(line, foes, objects(world))[1]
-    if targets and any(f == foes[targets[0][0]] for f, _, _ in world.foes_here()):
-        return foes[targets[0][0]].name
+    if targets:
+        visible = {foe.id for foe, _, _ in world.foes_here()}
+        return next((foes[i].name for i, _ in targets if foes[i].id in visible), None)
+    return None
 
 
 def unclear(world, line):

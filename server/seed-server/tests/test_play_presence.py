@@ -410,13 +410,13 @@ class ReservationTests(PresenceCase):
         hub = self.hub
         self.assertEqual(hub.connection_limit, self.service.settings.max_connections - self.service.cfg.max_streams - 1)
         with mock.patch.object(hub, "connection_limit", 3):
-            self.assertIsNone(hub.begin("a"))
-            self.assertIsNone(hub.begin("a"))
-            self.assertIsNotNone(hub.begin("a"))
-            self.assertIsNone(hub.begin("b"))
-            self.assertIsNotNone(hub.begin("c"))
+            self.assertIsNone(hub.begin("a")[1])
+            self.assertIsNone(hub.begin("a")[1])
+            self.assertIsNotNone(hub.begin("a")[1])
+            self.assertIsNone(hub.begin("b")[1])
+            self.assertIsNotNone(hub.begin("c")[1])
             hub.drop("a")
-            self.assertIsNone(hub.begin("c"))
+            self.assertIsNone(hub.begin("c")[1])
             for player in ("a", "b", "c"):
                 hub.drop(player)
             self.assertFalse(hub.held)
@@ -446,6 +446,29 @@ class ReservationTests(PresenceCase):
         fresh.sock.send.assert_not_called()
         partial.sock.send.assert_not_called()
         ready.sock.send.assert_called_once_with(presence.frame(8, presence.STOPPING.to_bytes(2, "big")))
+
+    def test_delayed_socket_handoff_does_not_replace_the_newer_page(self):
+        self.start()
+        client = self.person(0)
+        waiting, release = threading.Event(), threading.Event()
+        original = self.hub.hold
+        def hold(*args, **kwargs):
+            if not waiting.is_set():
+                waiting.set()
+                release.wait(8)
+            original(*args, **kwargs)
+        with mock.patch.object(self.hub, "hold", hold):
+            try:
+                first = self.socket(client)
+                self.assertTrue(waiting.wait(3))
+                second = Player(self, client)
+                self.assertEqual(second.ws.frame(3)[0], 1)
+            finally:
+                release.set()
+            first.say({"scene": "quay7", "csrf": client.csrf, "view": client.view, "name": False})
+            self.assertEqual(first.frame(3), (8, presence.ELSEWHERE.to_bytes(2, "big")))
+            second.ws.raw(0x89, b"here")
+            self.assertEqual(second.ws.frame(3), (10, b"here"))
 
     def test_overlapping_hellos_do_not_cut_off_the_newer_page(self):
         self.start()
