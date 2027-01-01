@@ -159,9 +159,10 @@ def read_message(data: bytes):
 class _Person:
     """One stay of one player in one scene, as others see it. Their connection may be gone for a moment (`line` None)."""
 
-    __slots__ = ("pid", "scene", "zone", "code", "look", "name", "hand", "place", "at", "rev", "jumped", "wanted", "until", "line", "said", "said_at")
+    __slots__ = ("pid", "scene", "zone", "view", "code", "look", "name", "hand", "place", "at", "rev", "jumped", "wanted", "until", "line", "said", "said_at")
 
     def __init__(self, pid: str, scene: str, zone: str, look: int):
+        self.view = None
         self.pid, self.scene, self.zone, self.look = pid, scene, zone, look
         self.code = secrets.token_urlsafe(6)
         self.name = None                        # only when they let it be read
@@ -361,7 +362,7 @@ class Hub:
     def _take(self, line: _Line) -> None:
         self.lines.add(line)
         self.count += 1
-        line.turn = self.count % LOOK_EVERY
+        line.turn = self.count       # also orders pending handshakes; the tick compares modulo LOOK_EVERY
         try:
             line.sock.setblocking(False)
             line.sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, SEND_BUFFER)
@@ -457,12 +458,20 @@ class Hub:
         if not same(value["view"], found[2]):
             raise Refused(VIEW_CHANGED)
         for other in [x for x in self.lines if x is not line and x.pid == line.pid and x.closing is None]:
+            if other.scene is None and other.turn > line.turn:
+                continue                         # let a newer page finish signing in
+            if other.scene is not None and other.key == line.key and other.view != found[2]:
+                self._close(other, VIEW_CHANGED)
+                continue
             other.clean = other.scene != value["scene"]           # (their stay goes on with this one, in the same scene)
             self._close(other, ELSEWHERE)
         line.view = found[2]
         line.scene, line.names_ok = value["scene"], value["name"]
         line.zone, line.name, line.hand = found[0] if found[0] in self.scenes[line.scene].zones else None, found[1], self._hand(found)
         previous = self.people[line.scene].get(line.pid)
+        if previous is not None and previous.view != line.view:
+            self._gone(previous)
+            previous = None
         if previous is not None and previous.name is not None and (not line.names_ok or previous.name != line.name):
             previous.name = None
             previous.code = secrets.token_urlsafe(6)           # observers forget the old code and its name together
@@ -491,6 +500,7 @@ class Hub:
             self.stays[line.pid] = now
             digest = hmac.new(self.key, f"look:{line.pid}:{line.name}".encode("utf-8"), hashlib.sha256).digest()
             person = here[line.pid] = _Person(line.pid, line.scene, line.zone, digest[0] % LOOKS)
+            person.view = line.view
             self._forget(line)
         if person.line is not line:
             person.line = line

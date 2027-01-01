@@ -96,7 +96,17 @@ function enhanceNativePbrMaterial(mat, cfg) {
 
 // Clones share their texture maps. Dispose each discarded resource only once,
 // including a partly assembled rig when a later mesh cannot be converted.
-function disposeObject(root, { textures = true, skeleton } = {}) {
+function mapsOf(material) {
+  return Object.values(material).filter(value => value?.isTexture);
+}
+
+function disposeObject(root, { textures = true, skeleton, keep } = {}) {
+  const shared = new Set();
+  keep?.traverse(node => {
+    for (const material of [node.material].flat()) {
+      if (material) for (const map of mapsOf(material)) shared.add(map);
+    }
+  });
   const resources = new Set();
   if (skeleton) resources.add(skeleton);
   root.traverse(node => {
@@ -106,8 +116,8 @@ function disposeObject(root, { textures = true, skeleton } = {}) {
       if (!material) continue;
       resources.add(material);
       if (textures) {
-        for (const value of Object.values(material)) {
-          if (value?.isTexture) resources.add(value);
+        for (const map of mapsOf(material)) {
+          if (!shared.has(map)) resources.add(map);
         }
       }
     }
@@ -456,7 +466,7 @@ export async function loadSmartGlb(filename, { targetHeight = 1.72, role = 'play
           if (size.y <= 0.001) return discard();
           const rigged = buildAutoSkinnedHumanoid(model, box, size, center, targetHeight, cfg);
           if (!rigged) return discard();
-          disposeObject(model, { textures: false });
+          disposeObject(model, { keep: rigged.group });
           resolve({
             group: rigged.group,
             model: rigged.group,

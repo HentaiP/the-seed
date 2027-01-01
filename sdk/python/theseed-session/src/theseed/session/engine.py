@@ -1846,10 +1846,14 @@ class Session:
                 fault = reply_fault(e, "wrapped")
             except DECODE_ERRORS as e:
                 raw, fault = None, reply_fault(e)
-            except TRANSPORT_ERRORS as e:
-                if optional and isinstance(e, NoRoom):
+            except NoRoom as e:
+                if optional:
                     reason = retries.pop()      # no new attempt: the spare's reason is still the last one
                     break
+                notes.append(f"（模型服務錯誤：{error_category(e)}）")
+                failed, reason = "service", REASON_SERVICE
+                continue
+            except TRANSPORT_ERRORS as e:
                 notes.append(f"（模型服務錯誤：{error_category(e)}）")
                 failed, reason = "service", REASON_SERVICE
                 continue

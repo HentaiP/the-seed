@@ -279,6 +279,18 @@ class BeginTests(FightCase):
         session.act("攻擊石蟹")
         return session.world.fight
 
+    def test_visible_foe_next_to_an_absent_name_does_not_turn_a_noun_into_a_blow(self):
+        hidden = dict(aliases=[], wins=None, requires_flags=["lantern_lit"])
+        self.foes({**CRABS, "foes": [CRAB, dict(CRAB, **hidden, id="king", name="石蟹王"),
+                                       dict(CRAB, **hidden, id="hedgehog", name="刺蝟")]})
+        world = World(self.zones["zone-a"])
+        shared = self.make_world(memory=False)
+        for line in ("我觀察石蟹和刺蝟。", "攻擊石蟹王", "攻擊刺蝟"):
+            with self.subTest(line):
+                self.assertFalse(fighting.unclear(world, line))
+                self.assertIsNone(shared.fight_turn(shared.players["alice"], line))
+        self.assertTrue(fighting.unclear(world, "不要攻擊石蟹"))
+
     def test_a_name_within_a_name_is_the_longer_one(self):
         self.foes({**CRABS, "foes": [CRAB, {**CRAB, "id": "king", "name": "石蟹王", "aliases": [], "wins": None}]})
         world = World(self.zones["zone-a"])

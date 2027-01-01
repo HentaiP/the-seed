@@ -447,6 +447,34 @@ class ReservationTests(PresenceCase):
         partial.sock.send.assert_not_called()
         ready.sock.send.assert_called_once_with(presence.frame(8, presence.STOPPING.to_bytes(2, "big")))
 
+    def test_overlapping_hellos_do_not_cut_off_the_newer_page(self):
+        self.start()
+        client = self.person(0)
+        first, second = self.socket(client), self.socket(client)
+        hello = {"scene": "quay7", "csrf": client.csrf, "view": client.view, "name": False}
+        first.say(hello)
+        self.assertEqual(first.frame(3)[0], 1)
+        first.say(1)
+        second.say(hello)
+        self.assertEqual(second.frame(3)[0], 1)
+        self.assertEqual(first.frame(3), (8, presence.ELSEWHERE.to_bytes(2, "big")))
+
+    def test_replacement_view_ends_the_old_stay_before_the_periodic_check(self):
+        self.start(presence=NAMED)
+        first, observer = self.two(names=(True, True))
+        original = self.hub.ask
+        def changed(asked):
+            keys = {key for pid, key in asked if pid == self.a.player_id}
+            return {key: (*who[:2], "replacement", *who[3:]) if key in keys else who
+                    for key, who in original(asked).items()}
+        old, = observer.seen
+        with mock.patch.object(self.hub, "ask", changed):
+            new = Player(self, self.a, name=True, view="replacement")
+            new.at(100, 0)
+            first.until(lambda p: p.closed is not None)
+            self.assertEqual(first.closed, presence.VIEW_CHANGED)
+            observer.until(lambda p: p.seen and old not in p.seen, 5)
+
     def test_view_change_ends_a_stay_even_with_the_same_name(self):
         self.start(presence=NAMED)
         a = Player(self, self.person(0), name=True).hear(0.2)

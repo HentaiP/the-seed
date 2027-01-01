@@ -245,13 +245,15 @@ def named_here(world: World, line: str) -> str | None:
 
 def unclear(world, line):
     """Only a blow naming a foe the player can see warrants a prompt outside combat."""
-    foes = [foe for foe, _, _ in world.foes_here()]
-    if not foes:
+    visible = {foe.id for foe, _, _ in world.foes_here()}
+    if not visible:
         return False
+    # Segment complete names before interpreting verbs, just as begins() does.
+    foes = list(world.foes.values())
     items = objects(world)
     for row in line.splitlines():
         text, targets, _ = _scan(row, foes, items)
-        if targets and _BLOW.search(text):
+        if any(foes[i].id in visible for i, _ in targets) and _BLOW.search(text):
             return True
     return False
 

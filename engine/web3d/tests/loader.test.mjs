@@ -127,3 +127,15 @@ test('on successful conversion the discarded material releases no live texture',
   assert.equal(rig.material.map, map);
   assert.deepEqual(disposed.sort(), ['geometry', 'material']);
 });
+
+test('conversion only retains maps actually used in the new rig', async () => {
+  const { scene, mesh } = model();
+  const disposed = [];
+  const keep = { isTexture: true, dispose() { disposed.push('keep'); } };
+  const discard = { isTexture: true, dispose() { disposed.push('discard'); } };
+  mesh.material = { map: keep, clone() { return { map: keep }; } };
+  scene.add(Object.assign(new Group(), { isPoints: true, material: { map: discard, alphaMap: keep } }));
+  const rig = await loadSmartGlb(valid);
+  assert.equal(rig.material.map, keep);
+  assert.deepEqual(disposed, ['discard']);
+});

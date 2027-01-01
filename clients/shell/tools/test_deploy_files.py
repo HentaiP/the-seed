@@ -2221,7 +2221,7 @@ print("done")
 
     def test_look_keeps_quoted_punctuation_and_checks_balanced_groups(self):
         sheet = self.dir / "look.css"
-        for quoted in ('"a, ] /* ; ( */"', "'it\\'s; ) , ]'"):
+        for quoted in ('"/* expression */"', '"a, ] /* ; ( */"', "'it\\'s; ) , ]'"):
             css = f'/* note */ .look[data-hint="(,]"] {{ content: {quoted}; }}'
             sheet.write_text(css, encoding="utf-8")
             self.assertEqual(d.look_files("mist", sheet)["clients/shell/looks/mist/look.css"], sheet.read_bytes())

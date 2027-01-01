@@ -1333,7 +1333,8 @@ def look_files(name: str, sheet: Path) -> dict[str, bytes]:
         if not path.endswith(".css"):
             raise Refused(f"{name}: {path}: a look is made of style sheets and .svg")
         plain = "".join(" " if part.startswith("/*") else part for _, part in look_tokens(text))
-        if any(style_reasons(text)) or re.search(r"image-set|\bsrc\(|expression|-moz-binding", plain, re.I):
+        syntax = "".join('""' if part.startswith(("'", '"')) else part for _, part in look_tokens(plain))
+        if any(style_reasons(text)) or re.search(r"image-set|\bsrc\(|expression|-moz-binding", syntax, re.I):
             raise Refused(f"{name}: {path} loads from another site, or in a way that is not looked at")
         for head, inside in rules_of(plain):
             if re.match(r"@import\s", head, re.I) or re.match(r"@(?:-webkit-)?keyframes\s+look-", head, re.I):
