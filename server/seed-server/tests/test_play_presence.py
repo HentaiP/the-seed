@@ -759,7 +759,7 @@ class AttackTests(PresenceCase):
     def test_the_minute_limit_survives_closing_the_last_socket(self):
         self.start(presence=PlayPresence(enabled=True, scenes=SCENES, max_people=1))
         client = self.person(0)
-        with mock.patch.object(self.hub, "now", return_value=time.monotonic()) as clock:
+        with mock.patch.object(self.hub, "now", return_value=int(time.monotonic())) as clock:
             for _ in range(20):
                 ws = self.socket(client)
                 self.assertEqual(ws.status, 101)
