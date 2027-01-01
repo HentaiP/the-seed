@@ -3,7 +3,9 @@
 import unittest
 
 from test_fights import CRAB, CRABS, FightCase
-from theseed.session import fighting
+from test_shared_world import PLAIN, scene, script
+from theseed.session import Session, fighting
+from theseed.world import World
 
 
 class FightTargets(FightCase):
@@ -38,7 +40,9 @@ class FightTargets(FightCase):
                 small = {**CRAB, "name": short, "aliases": []}
                 big = {**CRAB, "name": long, "id": "king", "aliases": [alias], "wins": None, **condition}
                 self.foes({**CRABS, "foes": [small, big]})
-                session = self.alone()
+                model = script(*PLAIN, PLAIN[0], scene("港口傳來浪聲，石階上落了幾滴水。"))
+                session = Session(World(self.zones["zone-a"]), model)
+                session.fight_seed = lambda: 11
                 session.fight_written = "none"
                 world = session.world
                 for name in (long, alias):
@@ -51,7 +55,11 @@ class FightTargets(FightCase):
                         sole = fighting.begins(world, "攻擊牠")
                         self.assertIsNone(sole)
                         if not visible:
-                            self.assertEqual(session.act(line).reason, "fight_move")
+                            before = len(model.calls)
+                            result = session.act(line)
+                            self.assertTrue(result.committed, result.notes)
+                            self.assertIsNone(result.fight)
+                            self.assertEqual(len(model.calls) - before, 2)
                             self.assertIsNone(world.fighting())
                 self.assertTrue(session.act("攻擊" + short).committed)
                 with self.subTest(short=short, condition=condition):

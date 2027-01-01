@@ -25,6 +25,7 @@ from test_play_living import LivingCase  # noqa: E402
 
 from theseed.llm.client import TransportFailure  # noqa: E402
 from theseed.world import combat  # noqa: E402
+from theseed_server import play_sent
 from theseed_server.settings import PlayTravel, RateLimits  # noqa: E402
 
 CRABS = {"schema": "the-seed/foes/v1", "hero": {"level": 3, "hp": 200, "attack": 40, "heavy": 70, "wields": "一把短劍"}, "wakes": "你在港邊的長椅上醒來。", "foes": [
@@ -479,10 +480,11 @@ class FightTests(LivingCase):
         held = self.act(b, "我敲鐘 #bell")[3]["turn"]["id"]
         self.assertTrue(started.wait(10))
         had = self.left(a)
-        self.assert_error(self.act(a, "攻擊石蟹！！！"), 422, "fight_move")
-        # An older request may already be waiting when the bell unlocks its foe.
-        with mock.patch.object(type(self.service.world), "fight_turn", lambda *args, **kw: None):
-            waits = self.act(a, "攻擊石蟹！！！")[3]["turn"]["id"]
+        # The crab is not visible yet. Admit an ordinary turn and let the
+        # queued action encounter the newly unlocked foe when it actually runs.
+        response = self.act(a, "攻擊石蟹！！！")
+        self.assertEqual(response[0], 202, response)
+        waits = response[3]["turn"]["id"]
         self.assertEqual(self.service.turn_index[waits].status, "queued")
         inner, attempts = self.model.chat_json, 0
 
@@ -563,19 +565,27 @@ class FightTests(LivingCase):
         """What README tells to run takes out all that such a one does not know, whatever moment the server was stopped in, and nothing else."""
         env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
         aside = [sys.executable, str(ROOT / "server/keep_bags.py"), "aside"]
+        self.clock[0] = time.time()  # use the same retention window as the offline tool
         self.start(fight_texts_per_minute=0)
         a, b = self.player("1001", "阿石"), self.player("1002", "小滿")
         self.play_turn(b, "我看看海面 #look")
         self.play_turn(a, "我看看海面 #look")
         where = self.base / "data" / "play" / "world" / "players"
+        fight_ids = []
         for line in ("攻擊石蟹", "攻擊", "攻擊", "逃跑", "逃跑", "逃跑", "逃跑"):
             if line != "攻擊石蟹" and "fight" not in self.me(a):
                 break
-            self.play_turn(a, line)
+            fight_ids.append(self.play_turn(a, line)["client_turn_id"])
             shutil.rmtree(self.base / "copy", ignore_errors=True)
             copy = shutil.copytree(where.parents[1], self.base / "copy/play", ignore=shutil.ignore_patterns("server.lock", ".lock")) / "world" / where.name       # (world.json lies beside them)
             subprocess.run([*aside, str(self.base / "copy")], env=env, encoding="utf-8", check=True, capture_output=True)
-            self.assertFalse((self.base / "copy/play/kept-bags.json").exists())      # (a world that counts nothing has nothing to put by)
+            kept = json.loads((self.base / "copy/play/kept-bags.json").read_text("utf-8"))
+            self.assertEqual(set(kept["players"]), {a.player_id})  # not the player who only spoke
+            ledger = kept["players"][a.player_id]
+            self.assertTrue(ledger["sent_only"])
+            self.assertNotIn("bag", ledger)
+            for cid in fight_ids:
+                self.assertTrue(play_sent.holds(ledger["sent"], cid, self.clock[0]))
             states = {path.name: json.loads(path.read_text("utf-8")) for path in copy.glob("*.json")}
             self.assertEqual((copy / f"{b.player_id}.json").read_bytes(), (where / f"{b.player_id}.json").read_bytes())
             mine = json.dumps(states[f"{a.player_id}.json"], ensure_ascii=False)
@@ -622,11 +632,18 @@ class FightTests(LivingCase):
         self.foes({**CRABS, "foes": [{**CRABS["foes"][0], "phases": ["night"]}]})
         self.start(rate_limits=RateLimits(enabled=True))
         a = self.player("1001", "阿石")
-        left = self.left(a)
-        error = self.assert_error(self.act(a, "攻擊石蟹"), 422, "fight_move")
-        self.assertEqual(error["details"]["moves"], ["四處看看"])
-        self.assertEqual((self.left(a), self.model.calls), (left, []))
-        self.assertEqual(a.call("GET", "/play/v1/turns")[3]["items"], [])
+        # A night-only foe in daytime and an unknown name are ordinary turns.
+        for name in ("石蟹", "飛魚"):
+            with self.subTest(name):
+                left, calls = self.left(a), len(self.model.calls)
+                response = self.act(a, "攻擊" + name + " #look")
+                self.assertEqual(response[0], 202, response)
+                turn = self.wait_turn(a, response[3]["turn"]["id"])
+                self.assertEqual(turn["status"], "committed")
+                self.assertNotIn("fight", turn["state"])
+                self.assertNotIn("fight", self.me(a))
+                self.assertEqual((left - self.left(a), len(self.model.calls) - calls), (1, 2))
+        self.assertEqual(len(a.call("GET", "/play/v1/turns")[3]["items"]), 2)
 
     def test_nobody_walks_out_of_a_fight_but_by_the_operator(self):
         self.start()

@@ -761,10 +761,23 @@ class AttackTests(PresenceCase):
         first, second = self.person(0), self.person(1)
         keep = Player(self, first).hear(0.2)
         self.assertEqual(self.socket(second).status, 429)
+        # One connection stays up. Release each overlap before testing the
+        # next admission, so only the minute limit can reject the last one.
+        self.assertEqual(presence.COMES_A_MINUTE, 20)
         for _ in range(presence.COMES_A_MINUTE - 1):
-            self.assertEqual(self.socket(first).status, 101)
+            overlap = self.socket(first)
+            self.assertEqual(overlap.status, 101)
+            self.assertEqual(self.socket(first).status, 429)
+            overlap.close()
+            deadline = time.monotonic() + 5
+            while True:
+                with self.hub.lock:
+                    if self.hub.held[first.player_id] == 1:
+                        break
+                self.assertLess(time.monotonic(), deadline, "the overlap was not released")
+                time.sleep(0.01)
         self.assertEqual(self.socket(first).status, 429)
-        keep.hear(0.1)
+        self.assertIsNone(keep.hear(0.1).closed)
 
     def test_blocking_goes_both_ways_and_a_guessed_code_says_nothing(self):
         self.start()
