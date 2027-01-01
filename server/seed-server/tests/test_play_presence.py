@@ -772,7 +772,9 @@ class AttackTests(PresenceCase):
                     self.assertLess(time.monotonic(), deadline, "the last socket was not released")
                     time.sleep(0.01)
             self.assertEqual(self.socket(client).status, 429)
-            clock.return_value += 61
+            clock.return_value += 59
+            self.assertEqual(self.socket(client).status, 429)
+            clock.return_value += 1
             self.assertEqual(self.socket(client).status, 101)
 
     def test_connecting_again_and_again_is_slowed_down_and_the_house_is_full_once(self):

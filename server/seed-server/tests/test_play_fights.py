@@ -580,11 +580,15 @@ class FightTests(LivingCase):
             copy = shutil.copytree(where.parents[1], self.base / "copy/play", ignore=shutil.ignore_patterns("server.lock", ".lock")) / "world" / where.name       # (world.json lies beside them)
             turn_file = self.base / "copy/play/turns" / f"{a.player_id}.json"
             turns = json.loads(turn_file.read_text("utf-8"))
-            expired = self.clock[0] - 48 * 3600
-            turns["sent"] = play_sent.with_turns({}, [(str(uuid.uuid4()), expired)], expired)
-            self.assertTrue(turns["sent"])
+            expired, recent = self.clock[0] - 48 * 3600, self.clock[0] - 3600
+            # The two compacted turns no longer occur in the readable history.
+            old_id, recent_id = str(uuid.uuid4()), str(uuid.uuid4())
+            turns["sent"] = play_sent.with_turns({}, [(old_id, expired)], expired)
+            turns["sent"].update(play_sent.with_turns({}, [(recent_id, recent)], self.clock[0]))
+            self.assertEqual(len(turns["sent"]), 2)
             turn_file.write_text(json.dumps(turns), "utf-8")
-            expected = play_sent.with_turns({}, [(t["client_turn_id"], t["created_at"]) for t in turns["turns"]], self.clock[0])
+            readable = [(t["client_turn_id"], t["created_at"]) for t in turns["turns"]]
+            expected = play_sent.with_turns({}, [(recent_id, recent), *readable], self.clock[0])
             subprocess.run([*aside, str(self.base / "copy")], env=env, encoding="utf-8", check=True, capture_output=True)
             kept = json.loads((self.base / "copy/play/kept-bags.json").read_text("utf-8"))
             self.assertEqual(set(kept["players"]), {a.player_id})  # not the player who only spoke
@@ -640,12 +644,24 @@ class FightTests(LivingCase):
         self.foes({**CRABS, "foes": [{**CRABS["foes"][0], "phases": ["night"]}]})
         self.start(rate_limits=RateLimits(enabled=True))
         a = self.player("1001", "阿石")
+        # Match the current action, never a name from a previous turn in the history.
+        answer, replies = self.model.chat_json, self.model.scripts["#look"]
+        seen = []
+
+        def current_action(messages, schema, name, *args, **kwargs):
+            prompt = next(m["content"] for m in reversed(messages) if m["role"] == "user")
+            current = prompt.rpartition("【玩家行動】\n")[2].splitlines()
+            word = current[0] if current else ""
+            seen.append((word, name))
+            return answer([{"role": "user", "content": word}], schema, name, *args, **kwargs)
+
+        self.model.chat_json = current_action
         # A night-only foe in daytime and an unknown name are ordinary turns.
         for name in ("石蟹", "飛魚"):
             with self.subTest(name):
                 left, calls = self.left(a), len(self.model.calls)
                 action = "攻擊" + name
-                self.model.scripts[action] = self.model.scripts["#look"]
+                self.model.scripts = {action: replies}
                 response = self.act(a, action)
                 self.assertEqual(response[0], 202, response)
                 turn = self.wait_turn(a, response[3]["turn"]["id"])
@@ -653,6 +669,9 @@ class FightTests(LivingCase):
                 self.assertNotIn("fight", turn["state"])
                 self.assertNotIn("fight", self.me(a))
                 self.assertEqual((left - self.left(a), len(self.model.calls) - calls), (1, 2))
+                expected = [(action, "turn_plan"), (action, "turn")]
+                self.assertEqual(seen[calls:], expected)
+                self.assertEqual(self.model.calls[calls:], expected)
         self.assertEqual(len(a.call("GET", "/play/v1/turns")[3]["items"]), 2)
 
     def test_nobody_walks_out_of_a_fight_but_by_the_operator(self):
