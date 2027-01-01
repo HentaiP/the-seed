@@ -1210,6 +1210,41 @@ class SaveTests(BagCase):
         self.assertFalse((self.save_dir / "world.json").exists())
         self.assertEqual(take(self.zones)["made_up"], {"pearl": 1})
 
+    def test_deferred_import_preserves_world_reward_ownership(self):
+        for public in (True, False):
+            with self.subTest(public=public):
+                self.setUp()
+                flag = "relic_found" if public else "keepsake_received"
+                self.stock_up([{"id": "earn", "name": "拿灰珠", "flag": flag, "gets": {"pearl": 1}}],
+                              zone_b=[{"id": "show", "name": "出示信物", "flag": "keepsake_shown", "gives": {"pearl": 1}}])
+                self.put_back(self.before_counting("zone-a", plan("收下信物", (), [flag]), shop("信物有點涼。", ()), lines=["我收下信物。"]))
+                self.read()
+                single = self.base / "save"
+                source = {f: f.read_bytes() for f in single.rglob("*.json")}
+
+                def take():
+                    w = SharedWorld.import_save(self.zones, single, self.save_dir, player_id="alice", memory=False)
+                    self.addCleanup(w.close)
+                    return w
+
+                with mock.patch("theseed.world.bag._SEARCH_STEPS", 0):
+                    if public:
+                        with self.assertRaisesRegex(SaveError, "world reward search deferred"):
+                            take()
+                        self.assertFalse(self.save_dir.exists())
+                    else:
+                        w = take()
+                        self.assertEqual(w.players["alice"].living["bag"]["once"], [])
+                if public:
+                    w = take()
+                self.assertEqual({f: f.read_bytes() for f in single.rglob("*.json")}, source)
+                w.close()
+                w = SharedWorld.open(self.zones, self.save_dir, memory=False)
+                self.addCleanup(w.close)
+                bag = w._living_of(w.players["alice"], w.layer, "zone-a")["bag"]
+                self.assertEqual(bag["items"]["pearl"], 1)
+                self.assertEqual(bag["once"].count("zone-a/earn"), 1)
+
     def test_a_partial_pack_can_need_only_part_of_one_reward(self):
         self.stock_up([{"id": "earn", "name": "收下信物", "flag": "keepsake_received", "gets": {"pearl": 1, "rope": 1}},
                        {"id": "local", "name": "交繩子", "flag": "lantern_lit", "gives": {"rope": 1}}],

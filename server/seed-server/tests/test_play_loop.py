@@ -443,6 +443,69 @@ class HandTests(LoopCase):
             self.assertEqual(unlocked(lambda: service.presence_of([(pid, key)])[key][-1]), "青銅劍")
             self.assertEqual(search.call_count, 2)
 
+    def test_clock_ticks_during_preview_do_not_starve_a_turn(self):
+        a = self.pending_weapon()
+        w = self.service.world
+        search, judge = w._bag_now, w.fight_turn
+        judged = []
+
+        def tick(*args, **kw):
+            if not judged:
+                w.advance_clock(1)
+            return search(*args, **kw)
+
+        def check(state, line, layer, living):
+            judged.append((layer.minute, living["bag"]["items"].get("bronze")))
+            return judge(state, line, layer, living)
+
+        minute = w.layer.minute
+        with mock.patch.object(w, "_bag_now", side_effect=tick), mock.patch.object(w, "fight_turn", side_effect=check):
+            turn = self.play_turn(a, "#hide 我買野豬皮。")
+        self.assertEqual(turn["status"], "committed")
+        self.assertEqual(judged, [(minute + 1, 1)])
+
+    def test_preview_joins_current_events_but_rechecks_world_flags(self):
+        a = self.pending_weapon()
+        service, pid = self.service, a.player_id
+        w = service.world
+        first = w.layer
+        later = first.copy()
+        later.minute += 3000
+        later.set_living("zone-a", {"event": {"id": "tide"}})
+        changed = later.copy()
+        changed.world_flags.setdefault("zone-a", set()).add("relic_found")
+        changed.set_living("zone-a", {})
+        with mock.patch.object(service, "_committed_world", side_effect=[first, later, later, changed, changed, changed]), \
+                mock.patch.object(w, "_bag_now", wraps=w._bag_now) as search:
+            with service._with_bag(pid, hunt=True) as (_, layer, living):
+                self.assertIs(layer, later)
+                self.assertEqual(living["event"], {"id": "tide"})
+                self.assertEqual(living["bag"]["items"]["bronze"], 1)
+            self.assertEqual(search.call_count, 1)
+            with service._with_bag(pid) as (_, layer, living):
+                self.assertIs(layer, changed)
+                self.assertNotIn("event", living)
+            self.assertEqual(search.call_count, 2)
+            self.assertIn("relic_found", search.call_args.args[3]["zone-a"])
+
+    def test_preview_cache_does_not_pin_old_layers(self):
+        import gc
+        import weakref
+
+        a = self.pending_weapon()
+        w = self.service.world
+        layers = []
+        for i in range(8):
+            player = w.players[a.player_id].copy()
+            player.player_id = f"reader{i}"
+            layer = w.layer.copy()
+            layer.minute += i
+            layers.append(weakref.ref(layer))
+            self.assertEqual(w.bag_reader(player, layer)()["items"]["bronze"], 1)
+        del layer
+        gc.collect()
+        self.assertTrue(all(ref() is None for ref in layers))
+
     def test_pre_save_world_keeps_its_pre_save_helper(self):
         a = self.pending_weapon()
         b = self.player("1002", "小滿")

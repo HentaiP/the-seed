@@ -3348,7 +3348,7 @@ class PlayService:
                 if self.cfg.loop:
                     hands[key] = state, world.bag_reader(state, layer, prior)
         for key, (state, read) in hands.items():
-            road = world.on_the_road(state, layer, read() if read else None)
+            road = world.on_the_road(state, layer, world.living_with_bag(state, layer, read()) if read else None)
             out[key] += ((road or {}).get("hand"),)
         return out
 
@@ -4108,14 +4108,17 @@ class PlayService:
                 if read is None:
                     yield state, layer, None
                     return
-            living = read()
+            bag = read()
             with self.lock:
-                if (self.world is world and world.players.get(pid) is player and self._committed_world() is layer
-                        and self._prior_player() is prior and world.current_reader(state, read)
+                if self.world is not world:
+                    continue
+                layer = self._committed_world()
+                if (world.players.get(pid) is player and self._prior_player() is prior
+                        and world.current_reader(state, layer, read)
                         and (not hunt or self._shown_layer(pid).state_version == state.state_version)):
                     if hunt:
                         self._may_hunt(pid, still)
-                    yield state, layer, living
+                    yield state, layer, world.living_with_bag(state, layer, bag)
                     return
         raise self._layer_unknown()
 
@@ -4268,7 +4271,7 @@ class PlayService:
             read = world.bag_reader(state, layer, self._prior_player())
             consent = self._consent_view(rec) if self.cfg.consent.enabled else None
             learned = self._learned_of(character) if self.cfg.loop else None
-        living = read() if read else None
+        living = world.living_with_bag(state, layer, read()) if read else None
         bag = world.bag_of(state, layer, living)
         fight = world.fight_of(state, layer, living)
         hunts = world.hunts_of(state, layer, living) if self.cfg.hunts else None

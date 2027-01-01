@@ -1967,6 +1967,7 @@ class SharedWorld:
         # player references under this leaf lock; never wait for the world, a callback or I/O here.
         self._roster_lock = threading.Lock()
         self._read_roster = None
+        self._read_flags = None
         self._bag_reads = {}
         #: zone id -> a World of the zone with no flags, for `_zone_as_seen` alone; as old as this object, as its zones are
         self._bare_zones: dict[str, World] = {}
@@ -2356,12 +2357,24 @@ class SharedWorld:
                 from None
         _check_store(memory)
         place, store, owned = None, None, False
-        try:
-            place = target = SharedSave.open(save_dir, create=True)
-            if target.root.same_directory(legacy):
+
+        def prepare_target(*, create):
+            nonlocal place
+            try:
+                place = SharedSave.open(save_dir, create=create)
+            except FileNotFoundError:
+                if create:
+                    raise
+                return
+            if place.root.same_directory(legacy):
                 raise SharedWorldError("the target directory is the single-player save's own: a save is imported into a "
                                        "directory of its own, and stays as it is")
-            _check_import_place(target, player_id)
+            _check_import_place(place, player_id)
+
+        try:
+            # Pin an existing destination as usual. When a reward search may
+            # defer, do not even create a missing directory before it finishes.
+            prepare_target(create=not any(t.flag is not None for zone in zones.values() for t in zone.trades))
             stack = contextlib.ExitStack()
             stack.callback(legacy.close)
             try:
@@ -2380,9 +2393,14 @@ class SharedWorld:
                 # Only at import do we know who set a world flag.
                 if any(layer.world_flags.get(zid) and not zone.trades_known for zid, zone in zones.items()):
                     raise SaveError("the pack is incomplete: restore trades in zones with world flags before importing")
-                if pending_trades(zones, layer.world_flags, set(imported["once"]) if imported else set()) and not pack_complete(zones):
+                pending = pending_trades(zones, layer.world_flags, set(imported["once"]) if imported else set())
+                if pending and not pack_complete(zones):
                     raise SaveError("the pack is incomplete: restore all zones before importing a pending world reward")
-                bag = cls._bag_now(imported, zones, *cls._flags_of(personal, layer, all_theirs=True))
+                bag = cls._bag_now(imported, zones, *cls._flags_of(personal, layer.world_flags, all_theirs=True))
+                # A completed search accounts for every pending trade, even if
+                # nothing is owed. Only personal flags can be retried after import.
+                if pending and (bag is None or not set(bag["once"]).issuperset(ref for ref, _ in pending)):
+                    raise SaveError("world reward search deferred: cannot import until pending world rewards are resolved")
                 layer.version = 1
                 # what `open` refuses is never written: a single-player save holds two flags of one layer (its zones'
                 # own pairs, the world layer or this player's layer across zones) that exclude each other when each
@@ -2396,6 +2414,8 @@ class SharedWorld:
                                      last_replies=last_replies, living={} if bag is None else {BAG_KEY: bag})
                 _check_player(packed, layer, player, "the imported player")
                 sources = _memory_places(legacy) if _has_memory(legacy) else []
+                if place is None:
+                    prepare_target(create=True)
                 target = place.hold()                    # only now: a save that is refused leaves nothing there, not even
                 _check_import_place(target, player_id)   # a lock file; and the place judged again, held
                 if sources:
@@ -3093,29 +3113,35 @@ class SharedWorld:
         return bag if next(iter(zones.values())).items is None else caught_up(bag, zones, theirs, held, multiplayer=True, fights=fights, helpers=helpers)
 
     @staticmethod
-    def _flags_of(personal: dict, layer: WorldLayer, *, all_theirs: bool = False) -> tuple[dict, dict]:
+    def _flags_of(personal: dict, world_flags: dict, *, all_theirs: bool = False) -> tuple[dict, dict]:
         """(the flags a player set, every flag that holds for them), by zone. Who set a flag of the world nobody wrote down, so it is not
         theirs; in a game of one it was nobody else (`all_theirs`)."""
-        held = {zid: set(personal.get(zid, ())) | set(layer.world_flags.get(zid, ())) for zid in {*personal, *layer.world_flags}}
+        held = {zid: set(personal.get(zid, ())) | set(world_flags.get(zid, ())) for zid in {*personal, *world_flags}}
         return held if all_theirs else personal, held
 
     def _invalidate_reads(self):
         # Under _roster_lock. Player writes (including moves and resets)
         # can change who can help without changing the world version.
         self._read_roster = None
+        self._read_flags = None
         self._bag_reads.clear()
 
     def bag_reader(self, state: PlayerState, layer: WorldLayer, prior: PlayerState | None = None):
         """Capture a read-only preview under the host lock; call it after releasing that lock.
         Use the pre-save helper with a pre-save layer even if the writer has just installed its player.
-        The host and turns replace layers rather than mutating them. Cache only the latest read per
-        player and share one roster tuple, never a per-player copy of the whole roster."""
+        Cache only the bag: multiplayer reachability uses flags and fights, not the current
+        clock or events. Keep just one generation of immutable world flags and helper roster,
+        never the layers themselves. Join the bag to the requested layer with living_with_bag."""
         if not self._pending_bag(state):
             return None
         with self._roster_lock:
+            if self._read_flags != layer.world_flags:
+                self._bag_reads.clear()
+                self._read_flags = layer.world_flags
+            flags = self._read_flags
             old = self._bag_reads.get(state.player_id)
-            if old and old[0] is state and old[1] is layer and old[2] is prior:
-                return old[3]
+            if old and old[0] is state and old[1] is prior:
+                return old[2]
             if self._read_roster is None:
                 self._read_roster = tuple(self.players.values())
             roster = self._read_roster
@@ -3133,16 +3159,22 @@ class SharedWorld:
                 # Only readers of this exact preview wait on each other.
                 with lock:
                     if result is None:
-                        result = self._living_of(state, layer, state.zone_id, helpers())
+                        result = self._bag_now(state.living.get(BAG_KEY), self.zones, *self._flags_of(state.personal_flags, flags),
+                                               fights={state.zone_id: state.living.get("fight")}, helpers=helpers())
                     return result
 
-            self._bag_reads[state.player_id] = state, layer, prior, read
+            self._bag_reads[state.player_id] = state, prior, read
             return read
 
-    def current_reader(self, state: PlayerState, read) -> bool:
+    def current_reader(self, state: PlayerState, layer: WorldLayer, read) -> bool:
         with self._roster_lock:
             entry = self._bag_reads.get(state.player_id)
-            return entry is not None and entry[3] is read
+            return entry is not None and entry[2] is read and self._read_flags == layer.world_flags
+
+    @staticmethod
+    def living_with_bag(state: PlayerState, layer: WorldLayer, bag: dict) -> dict:
+        """Combine a preview with this snapshot's event, weather and stock, even across a clock tick."""
+        return {**layer.living.get(state.zone_id, {}), **state.living_in(state.zone_id), BAG_KEY: bag}
 
     def _pending_bag(self, state: PlayerState):
         bag = state.living.get(BAG_KEY)
@@ -3164,7 +3196,7 @@ class SharedWorld:
             helpers = self._bag_helpers(state)
         if helpers is None and BAG_KEY in living:
             return living
-        if (bag := self._bag_now(living.get(BAG_KEY), self.zones, *self._flags_of(state.personal_flags, layer),
+        if (bag := self._bag_now(living.get(BAG_KEY), self.zones, *self._flags_of(state.personal_flags, layer.world_flags),
                                  fights={state.zone_id: living.get("fight")}, helpers=helpers or ())) is not None:
             living[BAG_KEY] = bag
         return living
