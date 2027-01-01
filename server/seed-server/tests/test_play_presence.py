@@ -756,6 +756,25 @@ class AttackTests(PresenceCase):
         b.at(210, 0)
         a.until(lambda p: next(iter(p.seen.values()))[1] == 210)
 
+    def test_the_minute_limit_survives_closing_the_last_socket(self):
+        self.start(presence=PlayPresence(enabled=True, scenes=SCENES, max_people=1))
+        client = self.person(0)
+        with mock.patch.object(self.hub, "now", return_value=time.monotonic()) as clock:
+            for _ in range(20):
+                ws = self.socket(client)
+                self.assertEqual(ws.status, 101)
+                ws.close()
+                deadline = time.monotonic() + 5
+                while True:
+                    with self.hub.lock:
+                        if client.player_id not in self.hub.held:
+                            break
+                    self.assertLess(time.monotonic(), deadline, "the last socket was not released")
+                    time.sleep(0.01)
+            self.assertEqual(self.socket(client).status, 429)
+            clock.return_value += 61
+            self.assertEqual(self.socket(client).status, 101)
+
     def test_connecting_again_and_again_is_slowed_down_and_the_house_is_full_once(self):
         self.start(presence=PlayPresence(enabled=True, scenes=SCENES, max_people=1))
         first, second = self.person(0), self.person(1)

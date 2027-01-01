@@ -578,12 +578,20 @@ class FightTests(LivingCase):
             fight_ids.append(self.play_turn(a, line)["client_turn_id"])
             shutil.rmtree(self.base / "copy", ignore_errors=True)
             copy = shutil.copytree(where.parents[1], self.base / "copy/play", ignore=shutil.ignore_patterns("server.lock", ".lock")) / "world" / where.name       # (world.json lies beside them)
+            turn_file = self.base / "copy/play/turns" / f"{a.player_id}.json"
+            turns = json.loads(turn_file.read_text("utf-8"))
+            expired = self.clock[0] - 48 * 3600
+            turns["sent"] = play_sent.with_turns({}, [(str(uuid.uuid4()), expired)], expired)
+            self.assertTrue(turns["sent"])
+            turn_file.write_text(json.dumps(turns), "utf-8")
+            expected = play_sent.with_turns({}, [(t["client_turn_id"], t["created_at"]) for t in turns["turns"]], self.clock[0])
             subprocess.run([*aside, str(self.base / "copy")], env=env, encoding="utf-8", check=True, capture_output=True)
             kept = json.loads((self.base / "copy/play/kept-bags.json").read_text("utf-8"))
             self.assertEqual(set(kept["players"]), {a.player_id})  # not the player who only spoke
             ledger = kept["players"][a.player_id]
             self.assertTrue(ledger["sent_only"])
             self.assertNotIn("bag", ledger)
+            self.assertEqual(ledger["sent"], expected)
             for cid in fight_ids:
                 self.assertTrue(play_sent.holds(ledger["sent"], cid, self.clock[0]))
             states = {path.name: json.loads(path.read_text("utf-8")) for path in copy.glob("*.json")}
@@ -636,7 +644,9 @@ class FightTests(LivingCase):
         for name in ("石蟹", "飛魚"):
             with self.subTest(name):
                 left, calls = self.left(a), len(self.model.calls)
-                response = self.act(a, "攻擊" + name + " #look")
+                action = "攻擊" + name
+                self.model.scripts[action] = self.model.scripts["#look"]
+                response = self.act(a, action)
                 self.assertEqual(response[0], 202, response)
                 turn = self.wait_turn(a, response[3]["turn"]["id"])
                 self.assertEqual(turn["status"], "committed")
