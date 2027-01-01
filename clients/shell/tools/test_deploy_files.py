@@ -2219,6 +2219,20 @@ print("done")
         with self.assertRaises(d.Refused):
             d.look_files("mist", sheet)
 
+    def test_look_keeps_quoted_punctuation_and_checks_balanced_groups(self):
+        sheet = self.dir / "look.css"
+        for quoted in ('"a, ] /* ; ( */"', "'it\\'s; ) , ]'"):
+            css = f'/* note */ .look[data-hint="(,]"] {{ content: {quoted}; }}'
+            sheet.write_text(css, encoding="utf-8")
+            self.assertEqual(d.look_files("mist", sheet)["clients/shell/looks/mist/look.css"], sheet.read_bytes())
+            self.assertEqual(d.split_outside(quoted + ";end", ";"), [quoted, "end"])
+            self.assertIn((0, quoted), list(d.look_tokens(quoted)))
+        self.assertEqual(d.split_outside('a[b="]"],:is(c,d)', ','), ['a[b="]"]', ':is(c,d)'])
+        self.assertIsNone(d.look_depth('[title=".look"]', None))
+        for bad in ("([)]", "unclosed(", "]", '"', "/*"):
+            with self.subTest(bad), self.assertRaises(d.Refused):
+                d.split_outside(bad, ",")
+
     def test_nested_look_selectors_obey_the_same_boundary(self):
         sheet = self.dir / "look.css"
         for nested in ("& + .plain", "~ .plain", "& .safe, & ~ .plain", "&:hover { & + .plain {color:red} } .safe"):

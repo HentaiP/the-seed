@@ -1230,12 +1230,43 @@ def rules_of(css: str, *, nested=False) -> list[tuple[str, str]]:
     return out
 
 
+def look_tokens(text: str):
+    """Keep strings (including escapes) whole, both here and inside selectors."""
+    i = 0
+    while i < len(text):
+        if text[i] in "'\"" or text.startswith("/*", i):
+            piece = CSS_PIECE.match(text, i)
+            if not piece:
+                raise Refused("a comment or string of the look is not closed")
+            yield i, piece[0]
+            i = piece.end()
+        else:
+            yield i, text[i]
+            i += 1
+
+
+def outside(text: str):
+    """Positions outside paired brackets; one neutral marker per opaque part."""
+    ends = []
+    for i, token in look_tokens(text):
+        if token in ("(", "["):
+            if not ends:
+                yield i, ":"
+            ends.append(")" if token == "(" else "]")
+        elif token in (")", "]"):
+            if not ends or ends.pop() != token:
+                raise Refused("mismatched brackets in a look")
+        elif not ends:
+            yield i, token if len(token) == 1 else "_"
+    if ends:
+        raise Refused("unclosed brackets in a look")
+
+
 def split_outside(text: str, at: str) -> list[str]:
-    """`text` at each of the signs `at` that is in no bracket."""
-    out, depth, last = [], 0, 0
-    for i, ch in enumerate(text):
-        depth += (ch in "([") - (ch in ")]")
-        if ch in at and not depth:
+    """Split only where the separator belongs to the surrounding rule."""
+    out, last = [], 0
+    for i, ch in outside(text):
+        if ch in at:
             out.append(text[last:i])
             last = i + 1
     return [*out, text[last:]]
@@ -1243,9 +1274,9 @@ def split_outside(text: str, at: str) -> list[str]:
 
 def look_depth(selector: str, parent: int | None) -> int | None:
     """Minimum depth below .look, or None when the selector may reach outside."""
-    if parent is not None and "&" not in selector:
-        selector = "& " + selector
-    bare = re.sub(r"\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)|\[[^\]]*\]", "", selector)         # (in brackets it says when, or what not)
+    bare = "".join(ch for _, ch in outside(selector))
+    if parent is not None and "&" not in bare:
+        bare = "& " + bare
     deep = None                                                  # how far below the nearest part with that class, None: in none
     for how, one in re.findall(r"(\s*[>+~]\s*|\s+|^)([^\s>+~]+)", bare.strip()):
         if re.search(r"\.look(?![\w-])", one):
@@ -1301,7 +1332,7 @@ def look_files(name: str, sheet: Path) -> dict[str, bytes]:
             continue
         if not path.endswith(".css"):
             raise Refused(f"{name}: {path}: a look is made of style sheets and .svg")
-        plain = re.sub(r"/\*[\s\S]*?\*/", " ", text)
+        plain = "".join(" " if part.startswith("/*") else part for _, part in look_tokens(text))
         if any(style_reasons(text)) or re.search(r"image-set|\bsrc\(|expression|-moz-binding", plain, re.I):
             raise Refused(f"{name}: {path} loads from another site, or in a way that is not looked at")
         for head, inside in rules_of(plain):

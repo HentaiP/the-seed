@@ -200,7 +200,7 @@ test('another player on this page, or none: the connection of the one before is 
 
 test('what the server says is judged field by field, and so is what the scene says of its player', () => {
   for (const bad of ['', 'x', '1', 'null', '[]', '{"t":1.5}', '{"t":"1"}']) assert.equal(readPicture(bad), null, bad);
-  const odd = readPicture(JSON.stringify({ t: 1, all: true, g: [1, '', 'a'], p: [['a', 1, 2, 3, 4], ['a', 1, 2, 3, 256, 0, 0], ['a', 1, 2, 3, 4, 9, 0], ['a', '1', 2, 3, 4, 0, 0], [5, 1, 2, 3, 4, 0, 0], ['a', 1, 2, 3, 4, 0, 0, 2]], n: { a: '一‮二', b: 3 } }));
+  const odd = readPicture(JSON.stringify({ t: 1, all: true, g: [1, '', 'a'], p: [['a', 1, 2, 3, 4], ['a', 1, 2, 3, 256, 0, 0], ['a', 1, 2, 3, 4, 9, 0], ['a', '1', 2, 3, 4, 0, 0], [5, 1, 2, 3, 4, 0, 0], ['a', 1, 2, 3, 4, 0, 0, 2]], n: { a: '一\u202e二', b: 3 } }));
   assert.deepEqual(odd, { t: 1, all: false, gone: ['a'], moved: [{ who: 'a', place: [1, 2, 3, 4, 0], age: 0, look: 2 }], names: [['a', '一二']] });
   assert.equal(readPicture(JSON.stringify({ t: 1, p: Array.from({ length: 500 }, (_, i) => [`c${i}`, 0, 0, 0, 0, 0, 0, 1]) })).moved.length, 60);
   for (const bad of [undefined, 1, 'x', [], [1, 2, 3, 4], [1, 2, 3, 4, 5, 6], [1.5, 0, 0, 0, 0], [NaN, 0, 0, 0, 0], [0, 0, 0, 256, 0], [0, 0, 0, 0, 8], [1e9, 0, 0, 0, 0], { 0: 1, length: 5 }]) {
