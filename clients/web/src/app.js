@@ -1495,7 +1495,8 @@ async function sendSupport() {
     if (handleAuthError(err)) return;
     supportBusy = false;
     ui.supportSend.disabled = false;
-    ui.supportError.textContent = err instanceof ApiError && err.code === 'support_unavailable' ? t('support.unavailable')
+    ui.supportError.textContent = supportSends.uncertain(v.text) ? t('support.uncertain')
+      : err instanceof ApiError && err.code === 'support_unavailable' ? t('support.unavailable')
       : err?.code === 'aged' ? t('support.aged') : errorText(err);
     ui.supportError.hidden = false;
     return;

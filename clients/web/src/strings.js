@@ -390,6 +390,7 @@ export const STRINGS = {
   'error.stopped.unsure': '已停止重送。',
   'error.late': '等待逾時，已停止重送。',
   'error.aged': '上次結果不明，可能已生效。\n再按送出只查詢紀錄，不會重送。',
+  'support.uncertain': '訊息可能已送達。請先核對紀錄，修改文字再送會算新訊息。',
   'support.aged': '上次訊息可能已送達。這次未送出，再送會算新訊息。',
   'error.known': '先前已送達，未重複執行。',
   'error.world_paused': '維護中，無法行動或換區。',

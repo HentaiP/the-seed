@@ -2458,6 +2458,19 @@ test('R11: an expired unknown action only checks history, including on the next 
   }
 });
 
+test('only uncertain support sends warn that changed words make a new message', async () => {
+  for (const before of ['network', [500, 'internal'], [422, 'invalid_message']]) {
+    const api = playApi({ ids: true }); api.signIn('p_a');
+    const p = await open(api);
+    p.$('btn-support').click(); await settle();
+    api.rule('POST /support/messages', { times: 5, before });
+    p.$('support-input').write('在嗎');
+    p.$('support-input').key('Enter'); await settle(200);
+    assert.equal(p.$('support-error').hidden, false);
+    assert.equal(/可能已送達.*新訊息/.test(p.$('support-error').textContent), before[0] !== 422);
+  }
+});
+
 test('R11: expired support messages do not promise a turn lookup', async (ctx) => {
   const api = playApi({ ids: true });
   api.signIn('p_a');
