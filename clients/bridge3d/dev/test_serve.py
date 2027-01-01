@@ -25,6 +25,24 @@ PAGE = ('<!doctype html><script type="importmap">{"imports":{"three":"https://cd
 CODE = "import * as T from 'three';\nimport { L } from 'three/addons/loaders/L.js';\nconst m = import('./three.js'); // from 'three-ish'\n"
 
 
+class UpgradeTests(unittest.TestCase):
+    def test_handshake_and_first_frame_are_preserved(self):
+        reply = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n\x81\x02ok"
+        a, b = socket.socketpair()
+        with a, b:
+            a.sendall(reply)
+            code, received = serve.Handler.upgrade_reply(b)
+            self.assertEqual(code, 101)
+            self.assertEqual(received, reply[:len(received)])
+            self.assertIn(b"\r\n\r\n", received)
+
+    def test_declined_upgrade_does_not_become_a_tunnel(self):
+        a, b = socket.socketpair()
+        with a, b:
+            a.sendall(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 5\r\n\r\n")
+            self.assertEqual(serve.Handler.upgrade_reply(b), (429, [("Retry-After", "5")]))
+
+
 class ServeTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -85,6 +103,12 @@ class ServeTests(unittest.TestCase):
             return r.status, dict(r.getheaders()), r.read()
         finally:
             c.close()
+
+    def test_presence_upgrade_requires_get_without_a_body(self):
+        self.start()
+        for method, body, status in (("POST", None, 405), ("GET", {"data": 1}, 400)):
+            with self.subTest(method):
+                self.assertEqual(self.call(method, serve.PRESENCE, body, Upgrade="websocket")[0], status)
 
     def test_each_site_has_its_own_files(self):
         """No scene on the shell's site, and nothing of a player on the scenes'."""

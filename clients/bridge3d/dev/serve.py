@@ -56,6 +56,7 @@ import secrets
 import socket
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlsplit
@@ -170,7 +171,12 @@ class Handler(BaseHTTPRequestHandler):
                 self.close_connection = True                    # whatever follows it was not read
                 self.answer(*refused, headers=[("Connection", "close")])
             elif self.site.play and path == PRESENCE and "websocket" in (self.headers.get("Upgrade") or "").lower():
-                self.tunnel()
+                if self.command != "GET" or int(self.headers.get("Content-Length", "0")):
+                    self.close_connection = True
+                    self.answer(405 if self.command != "GET" else 400, b"expected a GET without a body\n",
+                                headers=[("Connection", "close")])
+                else:
+                    self.tunnel()
             elif self.site.play and (path.startswith("/play/") or path == "/__fake_discord"):
                 self.proxy()
             elif self.command not in ("GET", "HEAD"):
@@ -286,6 +292,40 @@ class Handler(BaseHTTPRequestHandler):
             upstream.close()
 
 
+    @staticmethod
+    def upgrade_reply(upstream):
+        """Read one bounded header block, preserving any first frame received with it."""
+        deadline = time.monotonic() + READ_SECONDS
+        data = bytearray()
+        while b"\r\n\r\n" not in data:
+            left = deadline - time.monotonic()
+            if left <= 0 or len(data) >= 65536:
+                raise OSError("incomplete upgrade")
+            upstream.settimeout(left)
+            part = upstream.recv(4096)
+            if not part:
+                raise OSError("no upgrade answer")
+            data.extend(part)
+        header = data.partition(b"\r\n\r\n")[0]
+        lines = header.decode("latin-1").split("\r\n")
+        status = re.fullmatch(r"HTTP/1\.[01] ([1-5][0-9]{2})(?: .*)?", lines[0])
+        if not status or len(header) > 65536:
+            raise OSError("bad upgrade response")
+        code = int(status[1])
+        headers = {}
+        for line in lines[1:]:
+            key, sep, value = line.partition(":")
+            if not sep or not key or key.strip() != key or "\r" in value or "\n" in value:
+                raise OSError("bad upgrade header")
+            headers.setdefault(key.lower(), []).append(value.strip().lower())
+        if code != 101:
+            retry = headers.get("retry-after", [""])[0]
+            return code if code >= 400 else 502, [("Retry-After", retry)] if re.fullmatch("[0-9]+", retry) else []
+        if headers.get("upgrade") != ["websocket"] or "upgrade" not in [
+                w.strip() for v in headers.get("connection", []) for w in v.split(",")]:
+            raise OSError("missing upgrade confirmation")
+        return 101, data
+
     def tunnel(self):
         """A WebSocket: the request as it came, and from then on the bytes of both sides."""
         self.close_connection = True
@@ -297,7 +337,16 @@ class Handler(BaseHTTPRequestHandler):
         with upstream:
             lines = [f"GET {PRESENCE} HTTP/1.1", *(f"{k}: {v}" for k, v in self.headers.items() if k.lower() != "x-forwarded-for"),
                      f"X-Forwarded-For: {self.client_address[0]}"]
-            upstream.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("latin-1"))
+            try:
+                upstream.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("latin-1"))
+                status, answer = self.upgrade_reply(upstream)
+            except OSError:
+                self.answer(502, b"no WebSocket response\n")
+                return
+            if status != 101:
+                self.answer(status, b"upgrade declined\n", headers=answer)
+                return
+            self.connection.sendall(answer)
             self.connection.settimeout(None)
             upstream.settimeout(None)
 
