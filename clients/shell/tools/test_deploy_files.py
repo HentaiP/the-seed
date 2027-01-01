@@ -2209,15 +2209,54 @@ print("done")
         self.assertEqual(code, 0, err)
         self.assertEqual(len([path for path in json.loads((self.dir / "c/shell.manifest.json").read_text())["files"] if "/looks/" in path]), 3)
 
-    def test_look_checks_windows_line_endings_without_changing_the_files(self):
+    def test_look_packs_the_checked_line_endings_without_changing_the_sources(self):
         sheet = self.dir / "shell.css"
         sheet.write_bytes(b'@import "tokens.css";\r\n.look { color: red }\r\n')
         tokens = self.dir / "tokens.css"
         tokens.write_bytes(b":root { --mine: red }\r\n")
-        self.assertCountEqual(d.look_files("mist", sheet).values(), [sheet.read_bytes(), tokens.read_bytes()])
+        self.assertCountEqual(d.look_files("mist", sheet).values(), [b'@import "tokens.css";\n.look { color: red }\n', b":root { --mine: red }\n"])
+        self.assertEqual(sheet.read_bytes(), b'@import "tokens.css";\r\n.look { color: red }\r\n')
+        self.assertEqual(tokens.read_bytes(), b":root { --mine: red }\r\n")
         tokens.write_bytes(b".look { background: url(https://other.example/a.svg) }\r\n")
         with self.assertRaises(d.Refused):
             d.look_files("mist", sheet)
+
+    def test_look_strings_end_at_every_css_newline(self):
+        sheet = self.dir / "look.css"
+        for head in (b".look", b":root"):
+            for quote in (b'"', b"'"):
+                for newline in (b"\r", b"\f", b"\r\n", b"\n"):
+                    for rule in (b"#door { display:none }", b":root { --win:black }", b".look { background:image-set(url(a.svg)) }"):
+                        sheet.write_bytes(head + b" { --mine: " + quote + b"x" + newline + b"; } " + rule + b" /*" + quote + b"; }")
+                        with self.subTest(head=head, quote=quote, newline=newline, rule=rule), self.assertRaises(d.Refused):
+                            d.look_files("mist", sheet)
+
+    def test_look_comments_and_nulls_are_packed_as_checked(self):
+        sheet = self.dir / "look.css"
+        sheet.write_bytes(b"/* a\rb\fc\r\nd\x00 */ .look { content:'a\x00b' }")
+        self.assertEqual(d.look_files("mist", sheet)["clients/shell/looks/mist/look.css"],
+                         "/* a\nb\nc\nd\ufffd */ .look { content:'a\ufffdb' }".encode())
+
+    def test_look_refuses_escaped_css_newlines(self):
+        sheet = self.dir / "look.css"
+        for newline in (b"\r", b"\f", b"\r\n"):
+            sheet.write_bytes(b'.look { content: "a\\' + newline + b'b" }')
+            with self.subTest(newline=newline), self.assertRaises(d.Refused):
+                d.look_files("mist", sheet)
+
+    def test_look_checks_at_rules_in_imported_sheets_after_preprocessing(self):
+        sheet = self.dir / "look.css"
+        sheet.write_bytes(b'@import "more.css";')
+        (self.dir / "more.css").write_bytes(b'@supports (content: "a\fb") { .look {} }')
+        with self.assertRaises(d.Refused):
+            d.look_files("mist", sheet)
+
+    def test_look_refuses_encoding_declarations(self):
+        sheet = self.dir / "look.css"
+        for encoding in (b"utf-8", b"iso-8859-1"):
+            sheet.write_bytes(b'@charset "' + encoding + b'";\r\n.look {}')
+            with self.subTest(encoding=encoding), self.assertRaises(d.Refused):
+                d.look_files("mist", sheet)
 
     def test_look_keeps_quoted_punctuation_and_checks_balanced_groups(self):
         sheet = self.dir / "look.css"

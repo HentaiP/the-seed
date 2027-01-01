@@ -213,7 +213,7 @@ def looked(reasons, text: str) -> list[tuple[int, str]]:
 
 
 #: one piece of a style: a comment, a string, an address without quotes (or the beginning of one with), or a character that begins none of them
-CSS_PIECE = re.compile(r"""/\*[\s\S]*?\*/|"((?:[^"\\\n]|\\[^\n])*)"|'((?:[^'\\\n]|\\[^\n])*)'|(?<![-\w#@\x80-\U0010ffff])url\([ \t\n]*(?![ \t\n])(?:(?=["'])|([^\s"'()\\]*)[ \t\n]*\))"""
+CSS_PIECE = re.compile(r"""/\*[\s\S]*?\*/|"((?:[^"\\\n\r\f]|\\[^\n\r\f])*)"|'((?:[^'\\\n\r\f]|\\[^\n\r\f])*)'|(?<![-\w#@\x80-\U0010ffff])url\([ \t\n]*(?![ \t\n])(?:(?=["'])|([^\s"'()\\]*)[ \t\n]*\))"""
                        r"""|(?:(?<=[-\w#@\x80-\U0010ffff])u|u(?!rl\()|/(?!\*)|<(?!!--)|[^"'\\/u<\x00-\x08\x0b-\x1f])""", re.I | re.A)
 #: what begins with these loads its strings, or gives them to something that may (a variable)
 CSS_LOADS = re.compile(r"(?:@import|initial-value)(?![-\w])|--", re.I)
@@ -1332,9 +1332,12 @@ def look_files(name: str, sheet: Path) -> dict[str, bytes]:
             continue
         if not path.endswith(".css"):
             raise Refused(f"{name}: {path}: a look is made of style sheets and .svg")
+        # CSS Syntax §3.3, after text_of folded CRLF. Pack exactly what we check.
+        text = text.replace("\r", "\n").replace("\f", "\n").replace("\0", "\ufffd")
+        out[put_as] = text.encode("utf-8")
         plain = "".join(" " if part.startswith("/*") else part for _, part in look_tokens(text))
         syntax = "".join('""' if part.startswith(("'", '"')) else part for _, part in look_tokens(plain))
-        if any(style_reasons(text)) or re.search(r"image-set|\bsrc\(|expression|-moz-binding", syntax, re.I):
+        if looked(style_reasons, text) or re.search(r"image-set|\bsrc\(|expression|-moz-binding", syntax, re.I):
             raise Refused(f"{name}: {path} loads from another site, or in a way that is not looked at")
         for head, inside in rules_of(plain):
             if re.match(r"@import\s", head, re.I) or re.match(r"@(?:-webkit-)?keyframes\s+look-", head, re.I):
