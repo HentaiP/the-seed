@@ -1537,7 +1537,7 @@ class Session:
         """Give a day of this world, counted from 1 as a request counts them, a weather of the zone, or take it back with None
         (`World.set_weather`): the host's to say, no player's. The next write of the save has it."""
         with self.changing():
-            self.world.set_weather(day - 1 if isinstance(day, int) else day, weather)
+            self.world.set_weather(day - 1 if isinstance(day, int) and not isinstance(day, bool) else day, weather)
 
     def resume(self, snapshot: dict, turn: int, consolidated_day: int | None = None,
                shared_flags=None, *, memory_turn: int | None = None,

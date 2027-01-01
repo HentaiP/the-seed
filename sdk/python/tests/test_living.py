@@ -584,6 +584,14 @@ class WeatherTests(LivingCase):
         w.set_weather("zone-a", 1, "still_clear")
         self.assertEqual(w.zone_now("zone-a").weather(), "still_clear")
 
+    def test_a_boolean_is_not_a_day_in_a_game_of_one(self):
+        self.weather()
+        session = Session(World(self.zones["zone-a"]), None)
+        for day in (True, False):
+            with self.subTest(day=day), self.assertRaises(ValueError):
+                session.set_weather(day, "still_clear")
+        self.assertEqual(session.world.set_days, {})
+
     def test_a_game_of_one_keeps_it_in_its_save_and_a_shared_world_does_not_take_it_over(self):
         self.weather()
         session = Session(World(self.zones["zone-a"]), None)
