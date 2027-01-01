@@ -185,7 +185,12 @@ class Data:
                 doc = {"seq": 0, "turns": []}
             # A plain world with no bag and no marks needs no v1 ledger for its dialogue alone.
             existing = _together(doc.get("sent", {}))
-            sent = _together(existing, *_marks(doc, pid)) if records_alone or existing else {}
+            # A fight-only world may have no marks yet: those are normally made
+            # when a turn leaves the file, possibly while the old version runs.
+            marks = list(_marks(doc, pid))
+            fought = any(isinstance(turn.get("state"), dict) and "fight" in turn["state"]
+                         for turn in doc["turns"])
+            sent = _together(existing, *marks) if records_alone or existing or fought else {}
             merged = _together(doc.get("sent", {}), more)
         except (ValueError, TypeError, KeyError, AttributeError, OverflowError, OSError) as failure:
             sys.exit(f"{path} 或 {KEPT} 的回合紀錄或 sent 無法讀取（{type(failure).__name__}），未完成，請修復後重跑，勿刪除 {KEPT}。")

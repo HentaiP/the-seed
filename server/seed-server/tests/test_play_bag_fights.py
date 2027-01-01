@@ -288,6 +288,32 @@ class FightingBagTests(BagCase):
         self.assertEqual(self.things(a)[0], 300)
         self.assertNotIn("fight", self.me(a))
 
+    def test_fight_record_alone_survives_ordinary_aside_before_any_mark_exists(self):
+        for rel in self.COUNTED[:2]:
+            (self.pack / rel).unlink()
+        (self.pack / "world-pack.yaml").write_text(self.plain, "utf-8")
+        self.clock[0] = time.time()
+        self.start(fight_texts_per_minute=0)
+        a, cid = self.player("1001", "阿石"), str(uuid.uuid4())
+        turn = self.wait_turn(a, self.act(a, "攻擊石蟹", cid)[3]["turn"]["id"])
+        self.assertTrue(turn["state"]["fight"])
+        self.stopper()
+        data = self.base / "data"
+        path = data / f"play/turns/{a.player_id}.json"
+        doc = json.loads(path.read_text("utf-8"))
+        self.assertNotIn("sent", doc)
+        self.tool("aside", data)
+        kept = data / "play/kept-bags.json"
+        self.assertTrue(kept.exists())
+        self.tool("aside", data)
+        doc["turns"] = []       # The old version no longer has the original turn.
+        path.write_text(json.dumps(doc), "utf-8")
+        self.tool("back", data)
+        self.start(fight_texts_per_minute=0)
+        self.assertNotIn("bag", self.me(a))
+        self.assertNotIn("fight", self.me(a))
+        self.assert_error(self.act(a, "攻擊石蟹", cid), 409, "turn_gone")
+
     def test_fight_marks_without_a_bag_survive_an_older_turn_file(self):
         for rel in self.COUNTED[:2]:
             (self.pack / rel).unlink()
