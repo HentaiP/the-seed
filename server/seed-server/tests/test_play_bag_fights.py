@@ -254,6 +254,82 @@ class FightingBagTests(BagCase):
                     self.assertEqual(mine.get("living", {}), without, (line, name))
             self.assertIn("沒有收著的帳", self.tool("back", copy))
 
+    def test_only_the_server_may_finish_a_pack_change_before_a_downgrade(self):
+        self.start(fight_texts_per_minute=0)
+        a = self.player("1001", "阿石")
+        self.play_turn(a, "#sword 我買短劍。")
+        self.play_turn(a, "攻擊石蟹")
+        data, world = self.base / "data", self.service.world
+        # The last world write succeeded, but the server never got to change_is_over.
+        payload = world.save.keep_before_change([world.players[a.player_id]], world.pack_lock, world._world_json())
+        world.save.write_world_bytes(payload)
+        self.stopper()
+        record = data / "play/world/pack-change/.change"
+        self.assertTrue(record.is_file())
+
+        def snapshot():
+            return {path: path.read_bytes() for path in data.rglob("*") if path.is_file()}
+
+        before = snapshot()
+        for action in ("aside", "aside-79d87bf", "before-wait", "back"):
+            with self.subTest(action):
+                self.assertRegex(self.tool(action, data, ok=False), "pack-change.*復原")
+                self.assertEqual(snapshot(), before)
+        tool = self.loaded()
+        with self.assertRaisesRegex(SystemExit, "復原"):
+            tool.Data(data)
+        self.start(fight_texts_per_minute=0)                  # the refusal released the lock
+        self.assertFalse(record.exists())
+        self.assertEqual(self.things(a)[0], 300)
+        self.stopper()
+        self.tool("aside-79d87bf", data)
+        self.tool("back", data)
+        self.start(fight_texts_per_minute=0)
+        self.assertEqual(self.things(a)[0], 300)
+        self.assertNotIn("fight", self.me(a))
+
+    def test_fight_marks_without_a_bag_survive_an_older_turn_file(self):
+        for rel in self.COUNTED[:2]:
+            (self.pack / rel).unlink()
+        (self.pack / "world-pack.yaml").write_text(self.plain, "utf-8")
+        self.clock[0] = time.time()
+        self.start(fight_texts_per_minute=0)
+        a, cid = self.player("1001", "阿石"), str(uuid.uuid4())
+        self.assertNotIn("bag", self.me(a))
+        self.wait_turn(a, self.act(a, "攻擊石蟹", cid)[3]["turn"]["id"])
+        self.service.delete_actions(a.player_id)
+        self.assert_error(self.act(a, "攻擊石蟹", cid), 409, "turn_gone")
+        self.stopper()
+        data = self.base / "data"
+        path = data / f"play/turns/{a.player_id}.json"
+        marks = json.loads(path.read_text("utf-8"))["sent"]
+        original = shutil.copytree(data, self.base / "original")
+        for action in ("aside", "aside-79d87bf"):
+            with self.subTest(action):
+                self.tool(action, data)
+                kept = data / "play/kept-bags.json"
+                saved = kept.read_bytes()
+                self.assertEqual(json.loads(saved)["players"][a.player_id]["sent"], marks)
+                self.tool(action, data)
+                self.assertEqual(kept.read_bytes(), saved)
+                doc = json.loads(path.read_text("utf-8"))
+                del doc["sent"]                              # the old server drops marks when it writes
+                path.write_text(json.dumps(doc), "utf-8")
+                newer = self.older(self.COUNTED[2])
+                self.assertEqual(self.play_turn(a, "#look 看看海。")["status"], "committed")
+                newer()
+                old = json.loads(path.read_text("utf-8"))
+                self.assertNotIn("sent", old)
+                self.tool("back", data)
+                self.assertEqual(json.loads(path.read_text("utf-8")), {**old, "sent": marks})
+                self.start(fight_texts_per_minute=0)
+                self.assertNotIn("bag", self.me(a))
+                self.assertNotIn("fight", self.me(a))
+                self.assert_error(self.act(a, "攻擊石蟹", cid), 409, "turn_gone")
+                self.stopper()
+                shutil.rmtree(data)
+                shutil.copytree(original, data)
+
     def test_before_living_keeps_the_whole_layer_even_for_a_player_without_a_bag(self):
         self.start(fight_texts_per_minute=0)
         a, b = self.player("1001", "阿石"), self.player("1002", "小滿")

@@ -10,7 +10,7 @@ DATA is the directory a server is given as `--data`; no server may be running on
 
 `aside` writes everybody's bag, and what was sold in each zone, to <data>/play/kept-bags.json, which no server reads, and takes out of the save
 what an older server does not know: those two, and a fight that is on, with its rounds (nobody lost it: it never was). Flags, dialogue and all
-else stay as they are. With each bag go the marks of the turns it was made by (`sent`, `theseed_server.play_sent`: a part of a hash of each id),
+else stay as they are. Even without a bag, keep a player's existing marks and the turns with them (`sent`, `theseed_server.play_sent`: a part of a hash of each id),
 for an older server drops them, and the records of those turns as they get old: without them a turn sent again within the day would be paid
 once more. `back` gives each player theirs again and puts the file away, as kept-bags-<time>-<hex>.json, which nothing reads any more: whoever runs
 the server deletes it with the backups. Who began anew meanwhile (a reset) gets nothing of the
@@ -134,6 +134,16 @@ class Data:
         self.held = None
         try:
             self._nobody_else()
+            # Recovery compares the exact world and player files, even after the last write.
+            change = self.world / "pack-change"
+            try:
+                pending = os.listdir(change)
+            except FileNotFoundError:
+                pending = []
+            except OSError as failure:
+                sys.exit(f"{change} 列不出來（{failure.strerror}），無法確認換包已完成，什麼都沒改。")
+            if pending:
+                sys.exit(f"{change} 尚有換包檔案，什麼都沒改。請先用換包時的版本與世界包完成復原，再停機重跑。")
             players = _read(self.play / "players.json")["players"]
             self.characters = {pid: (player.get("character") or {}).get("created_at") for pid, player in players.items()}
         except BaseException:
@@ -164,7 +174,7 @@ class Data:
         except OSError:
             sys.exit("伺服器還開著，什麼都沒改：先停掉再執行。")
 
-    def sent(self, pid, more):
+    def sent(self, pid, more, *, records_alone=True):
         """The marks of every turn a player's turn file knows of, of its records too, for an older server may drop those; with `more`, those are
         put to the file's own. Only an absent file means none: a broken one must not cost anybody their marks."""
         path = self.play / "turns" / f"{pid}.json"
@@ -173,7 +183,9 @@ class Data:
                 doc = _read(path)
             except FileNotFoundError:
                 doc = {"seq": 0, "turns": []}
-            sent = _together(doc.get("sent", {}), *_marks(doc, pid))
+            # A plain world with no bag and no marks needs no v1 ledger for its dialogue alone.
+            existing = _together(doc.get("sent", {}))
+            sent = _together(existing, *_marks(doc, pid)) if records_alone or existing else {}
             merged = _together(doc.get("sent", {}), more)
         except (ValueError, TypeError, KeyError, AttributeError, OverflowError, OSError) as failure:
             sys.exit(f"{path} 或 {KEPT} 的回合紀錄或 sent 無法讀取（{type(failure).__name__}），未完成，請修復後重跑，勿刪除 {KEPT}。")
@@ -219,8 +231,12 @@ def aside(at, baseline=False):
         elif not baseline and "bag" in now:
             fields = {"bag": now["bag"], "before": was.get("bag")}
         else:
-            continue
-        kept["players"][pid] = {"character": at.characters.get(pid), "commit": state["commit"], **fields, "sent": at.sent(pid, {})}
+            if pid in kept["players"]:            # already cleaned on a previous run; never replace its bag with marks alone
+                continue
+            fields = {"sent_only": True}
+        sent = at.sent(pid, {}, records_alone=baseline or "sent_only" not in fields)
+        if sent or "sent_only" not in fields:
+            kept["players"][pid] = {"character": at.characters.get(pid), "commit": state["commit"], **fields, "sent": sent}
     for zone, living in world.get("living", {}).items():
         if "stock" in living:
             kept["stock"][zone] = living["stock"]
@@ -233,7 +249,7 @@ def aside(at, baseline=False):
         zones = {zone: _without(living, "stock") for zone, living in world.get("living", {}).items()}
         _put(world, {} if baseline else {zone: living for zone, living in zones.items() if living})
     changed = sum(at.changed(path, lambda state: _clean(state, baseline)) for path in at.files) + at.changed(at.world / "world.json", shop)
-    what = "進度" if baseline else "錢和東西"
+    what = "進度與重送標記" if baseline else "錢和東西或重送標記"
     _report(f"收好 {len(kept['players'])} 個人的{what}（{KEPT}）。看過 {len(at.files)} 個玩家檔與世界檔，改了 {changed} 個。")
 
 
@@ -254,6 +270,10 @@ def back(at):
             count["重置過角色，不給"] += 1
             continue
 
+        if mine.get("sent_only"):
+            at.sent(pid, mine["sent"])
+            count["還給"] += 1
+            continue
         if kept["schema"] == BEFORE_LIVING:
             now, was = mine["living"], mine["before"]
         else:
