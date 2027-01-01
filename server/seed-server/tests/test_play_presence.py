@@ -396,6 +396,68 @@ class SeeingTests(PresenceCase):
         self.assertEqual(self.person(0).call("GET", "/play/v1/session")[3]["session"]["presence"], {"scenes": ["quay7"], "names": True})
 
 
+class ReservationTests(PresenceCase):
+    def test_one_overlap_while_reconnecting(self):
+        self.start(presence=PlayPresence(enabled=True, scenes=SCENES, max_people=1))
+        first = self.person(0)
+        self.assertEqual(self.socket(first).status, 101)
+        self.assertEqual(self.socket(first).status, 101)
+        self.assertEqual(self.socket(first).status, 429)
+        self.assertEqual(self.hub.held[first.player_id], 2)
+
+    def test_capacity_counts_reservations_and_releases_them(self):
+        self.start()
+        hub = self.hub
+        self.assertEqual(hub.connection_limit, self.service.settings.max_connections - self.service.cfg.max_streams - 1)
+        with mock.patch.object(hub, "connection_limit", 3):
+            self.assertIsNone(hub.begin("a"))
+            self.assertIsNone(hub.begin("a"))
+            self.assertIsNotNone(hub.begin("a"))
+            self.assertIsNone(hub.begin("b"))
+            self.assertIsNotNone(hub.begin("c"))
+            hub.drop("a")
+            self.assertIsNone(hub.begin("c"))
+            for player in ("a", "b", "c"):
+                hub.drop(player)
+            self.assertFalse(hub.held)
+
+    def test_a_closed_line_has_no_more_input_or_output(self):
+        self.start()
+        sock = mock.Mock()
+        line = presence._Line(sock, "a", "k", b"pending", 0, 0)
+        hub = self.hub
+        with mock.patch.object(hub, "lines", {line}), mock.patch.object(hub.selector, "unregister"):
+            hub._over(line)
+            self.assertFalse(line.inbox)
+            self.assertTrue(line.done.is_set())
+            hub._send(line, b"later")
+            sock.send.assert_not_called()
+
+    def test_shutdown_only_writes_between_frames_on_registered_connections(self):
+        import collections
+        hub = object.__new__(presence.Hub)
+        fresh, partial, ready = [presence._Line(mock.Mock(), pid, "key", b"", 0, 0) for pid in "abc"]
+        partial.outbox.extend(b"unfinished")
+        hub.new = collections.deque([fresh])
+        hub.lines = {partial, ready}
+        hub._end_lines()
+        for line in (fresh, partial, ready):
+            self.assertTrue(line.done.is_set())
+        fresh.sock.send.assert_not_called()
+        partial.sock.send.assert_not_called()
+        ready.sock.send.assert_called_once_with(presence.frame(8, presence.STOPPING.to_bytes(2, "big")))
+
+    def test_view_change_ends_a_stay_even_with_the_same_name(self):
+        self.start(presence=NAMED)
+        a = Player(self, self.person(0), name=True).hear(0.2)
+        original = self.hub.ask
+        def changed(asked):
+            return {key: (*who[:2], "new-view", *who[3:]) for key, who in original(asked).items()}
+        with mock.patch.object(self.hub, "ask", changed):
+            a.until(lambda p: p.closed is not None)
+        self.assertEqual(a.closed, presence.VIEW_CHANGED)
+
+
 class ComingAndGoingTests(PresenceCase):
     def test_a_page_not_looked_at_stands_a_while_is_told_nothing_and_comes_back(self):
         self.start()

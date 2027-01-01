@@ -174,7 +174,10 @@ class PlayRoutes:
         self.presence = None
         if self.cfg.presence.enabled:
             from .play_presence import Hub
-            self.presence = Hub(self.cfg.presence, ask=service.presence_of, csrf_for=service.csrf_for, key=service.key, blocks=service.blocks, log=service.log)
+            # Leave room for the configured streams and at least one ordinary HTTP request.
+            limit = service.settings.max_connections - self.cfg.max_streams - 1
+            self.presence = Hub(self.cfg.presence, connection_limit=limit, ask=service.presence_of,
+                                csrf_for=service.csrf_for, key=service.key, blocks=service.blocks, log=service.log)
 
     def close(self) -> None:
         if self.presence is not None:

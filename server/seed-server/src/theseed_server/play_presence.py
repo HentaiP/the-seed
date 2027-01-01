@@ -5,7 +5,7 @@ browsers of whoever stands near, and to nobody besides: no engine, no model, no 
 play service; `PlayService.presence_of`, which only reads, is all it asks. A turn is the same whoever walks around it. What is
 kept is whom somebody does not want to see, and that alone (`play_store.Blocks`).
 
-One WebSocket (RFC 6455, `GET /play/v1/presence`) a player. The request is judged as every other one of /play is
+One active presence (RFC 6455, `GET /play/v1/presence`) per player. A second connection may overlap during reconnect. The request is judged as every other one of /play is
 (`play_http`: the session cookie, the membership), and has to name an allowed Origin; the first message then brings the
 session's CSRF token and view, which a page of another site does not have. All the sockets belong to one thread (`Hub`):
 its state has no lock, and a client that reads slowly holds up nobody.
@@ -179,7 +179,7 @@ class _Person:
 class _Line:
     """One connection."""
 
-    __slots__ = ("sock", "pid", "key", "inbox", "outbox", "began", "heard", "asked", "person", "scene", "zone", "place", "left", "name", "names_ok", "hand", "hands",
+    __slots__ = ("sock", "pid", "key", "inbox", "outbox", "began", "heard", "asked", "person", "view", "scene", "zone", "place", "left", "name", "names_ok", "hand", "hands",
                  "budget", "budget_at", "extra", "known", "named", "shown", "turn", "stuck", "closing", "clean", "done", "away", "away_at", "fresh", "wants_write")
 
     def __init__(self, sock, pid: str, key: str, inbox: bytes, now: float, turn: int):
@@ -192,6 +192,7 @@ class _Line:
         self.zone = None                        # where their player is, when that is one of its zones
         self.place = None                       # where they last said they are, as long as they are to be seen there
         self.left: dict[str, str] = {}          # code → player, of those they were shown last
+        self.view = None
         self.name, self.names_ok = "", False
         self.hand = None
         self.hands: dict[str, str] = {}         # code → what they were told that one holds
@@ -214,8 +215,9 @@ class Hub:
     its key (for the look of a character). `begin` and `hold` are the request handlers' (any thread); everything else is this
     thread's alone."""
 
-    def __init__(self, cfg, *, ask, csrf_for, key: bytes, blocks, log=lambda line: None, now=time.monotonic):
+    def __init__(self, cfg, *, connection_limit: int, ask, csrf_for, key: bytes, blocks, log=lambda line: None, now=time.monotonic):
         self.cfg, self.ask, self.csrf_for, self.key, self.blocks, self.log, self.now = cfg, ask, csrf_for, key, blocks, log, now
+        self.connection_limit = connection_limit
         self.scenes = dict(cfg.scenes)
         self.radius = cfg.radius_m * 100
         self.lock = threading.Lock()                    # of the three below, and a leaf: nothing is taken while holding it
@@ -257,7 +259,9 @@ class Hub:
             wait = self.comes.retry_after(pid, now)
             if wait is not None:
                 return wait
-            # (their own older one is about to go: it does not count against them)
+            # One overlap on reconnect. Count reservations too, from before 101 until drop.
+            if self.held[pid] >= 2 or sum(self.held.values()) >= self.connection_limit:
+                return 1
             if self.stopping or pid not in self.held and len(self.held) >= self.cfg.max_people:
                 return 30
             self.comes.take(pid, now)
@@ -274,7 +278,10 @@ class Hub:
         """Give the hub a connection that was answered 101, and wait until it is over; closing the socket is the caller's."""
         line = _Line(sock, pid, key, inbox, self.now(), 0)
         try:
-            self.new.append(line)
+            with self.lock:
+                if self.stopping:
+                    return
+                self.new.append(line)
             self._wake()
             while not line.done.wait(5):
                 if not self.thread.is_alive():
@@ -329,19 +336,27 @@ class Hub:
         finally:
             with self.lock:
                 self.stopping = True
-            while self.new:
-                self.lines.add(self.new.popleft())
-            for line in list(self.lines):
-                if line.closing is None:
-                    try:
-                        line.sock.send(frame(8, STOPPING.to_bytes(2, "big")))
-                    except OSError:
-                        pass
-                line.done.set()
+            self._end_lines()
             self._keep_blocks()
             self.selector.close()
             self.wake_in.close()
             self.wake_out.close()
+
+    def _end_lines(self) -> None:
+        # Only registered sockets are non-blocking. Never append a close
+        # frame in the middle of a partially written data frame.
+        try:
+            for line in self.lines:
+                if line.closing is None and not line.outbox:
+                    try:
+                        line.sock.send(frame(8, STOPPING.to_bytes(2, "big")))
+                    except OSError:
+                        pass
+        finally:
+            for line in self.lines:
+                line.done.set()
+            while self.new:
+                self.new.popleft().done.set()
 
     def _take(self, line: _Line) -> None:
         self.lines.add(line)
@@ -376,7 +391,7 @@ class Hub:
 
     def _hear(self, line: _Line) -> None:
         try:
-            while line.closing is None and (found := take_frame(line.inbox)) is not None:
+            while line in self.lines and line.closing is None and (found := take_frame(line.inbox)) is not None:
                 opcode, payload = found
                 if opcode == 8:
                     line.clean = True
@@ -441,9 +456,10 @@ class Hub:
             raise Refused(NOT_IN)
         if not same(value["view"], found[2]):
             raise Refused(VIEW_CHANGED)
-        for other in [x for x in self.lines if x is not line and x.pid == line.pid and x.closing is None and x.scene is not None]:
+        for other in [x for x in self.lines if x is not line and x.pid == line.pid and x.closing is None]:
             other.clean = other.scene != value["scene"]           # (their stay goes on with this one, in the same scene)
             self._close(other, ELSEWHERE)
+        line.view = found[2]
         line.scene, line.names_ok = value["scene"], value["name"]
         line.zone, line.name, line.hand = found[0] if found[0] in self.scenes[line.scene].zones else None, found[1], self._hand(found)
         previous = self.people[line.scene].get(line.pid)
@@ -589,6 +605,7 @@ class Hub:
         if line not in self.lines:
             return
         self.lines.discard(line)
+        line.inbox.clear()
         if line.closing is None:
             self._leave(line, None)
         try:
@@ -598,6 +615,8 @@ class Hub:
         line.done.set()
 
     def _send(self, line: _Line, data: bytes) -> None:
+        if line not in self.lines:
+            return
         line.outbox += data
         self._flush(line)
 
@@ -611,6 +630,9 @@ class Hub:
             except OSError:
                 self._over(line)
                 return
+        if line.closing is not None and not line.outbox:
+            self._over(line)
+            return
         line.stuck = None if not line.outbox else line.stuck or self.now()
         if bool(line.outbox) != line.wants_write and line in self.lines:
             line.wants_write = bool(line.outbox)
@@ -635,7 +657,7 @@ class Hub:
             elif line.scene is None:
                 if now >= line.began + HELLO_SECONDS:
                     self._close(line, BAD)
-            elif who[1] != line.name:
+            elif who[2] != line.view or who[1] != line.name:
                 self._close(line, VIEW_CHANGED)
             else:
                 zone, line.hand = who[0] if who[0] in self.scenes[line.scene].zones else None, self._hand(who)
