@@ -148,6 +148,18 @@ test('a turn under way: the character goes once it is over; its answer, and a dr
   await meet(p, 'smith'); assert.equal(input(p).value, '等一下再說');
 });
 
+test('a busy turn without an id: read the place and wait before moving again', async () => {
+  const p = await inside();
+  const reads = p.api.count('GET /me');
+  p.api.rule('POST /travel', { before: [409, 'turn_in_progress'] });
+  await go(p, 'mill');
+  assert.deepEqual(p.moves(), [['z-2', 409]]);
+  assert.ok(p.api.count('GET /me') > reads);
+  assert.deepEqual(p.timers.map(([, ms]) => ms), [5000]);
+  p.timers[0][0](); await pass(200);
+  assert.deepEqual([where(p), p.moves().length], ['z-2', 2]);
+});
+
 test('the server has no time for it (too many moves): after as long as it says, once', async () => {
   const p = await inside();
   p.api.rule('POST /travel', { before: [429, 'rate_limited', { retry_after: 7 }] });

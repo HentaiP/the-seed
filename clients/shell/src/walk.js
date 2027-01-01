@@ -91,7 +91,7 @@ export function createWalk({ scene, bridge, may, came = () => {}, shut = () => {
       if (along && (err?.network || err?.writeReceived)) unconfirmed = zone;
       if (err?.code === 'invalid_destination' && scene.zone === zone) { along = false; closed = true; shut(); }
       else if (err?.code === 'in_fight') { along = false; fights(); }
-      else if (err?.code !== 'turn_in_progress') pause = (err?.retryAfter ?? 0) * 1000 || AGAIN_MS;
+      else if (err?.code !== 'turn_in_progress' || !bridge.state.turnActive) pause = (err?.retryAfter ?? 0) * 1000 || AGAIN_MS;
     } finally { moving = false; }
     settle();
     if (pause && along) wait(pause); else step();             // (they may have walked on meanwhile, or back)
