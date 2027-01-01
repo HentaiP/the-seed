@@ -993,6 +993,7 @@ async function submitAction(text, retry = false) {
   dispatch({ type: 'submit', action: v.action });
   if (!retry || returnedSend === sent) { forgetDraft(); takeOut(v.action); }
   scrollToBottom(true);
+  const entry = liveEntry;
   let result;
   try {
     result = await sends.run(sent, { signal: mine.signal,
@@ -1007,8 +1008,9 @@ async function submitAction(text, retry = false) {
     if (mine.signal.aborted || handleAuthError(err)) return;
     const maybe = sends.uncertain(v.action);
     if (err?.code === 'known') {                           // the turn of before stands: there is no second one
+      entry.article.remove();
+      if (liveEntry !== entry) return;
       openEntries.delete(v.action);
-      liveEntry.article.remove();
       liveEntry = liveSaid = null;
       turn = initialTurnState();
       renderTurnControls();
@@ -1025,7 +1027,7 @@ async function submitAction(text, retry = false) {
     if (maybe) lookForSent();
     return;
   }
-  if (turn.turnId !== null) return;                      // (it is over, and said so, by another answer)
+  if (turn.turnId !== null || liveEntry !== entry) return;  // another answer may already have finished or removed this entry
   openEntries.delete(v.action);
   if (result.kind === 'in_progress') {
     if (giveBack(v.action)) liveEntry.article.remove();

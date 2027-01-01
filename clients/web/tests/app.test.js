@@ -1161,6 +1161,28 @@ test('stopped after an answer was lost: not that it was cancelled, for the serve
   assert.match(p.$('story-log').textContent, words('error.stopped.unsure', 'turn.uncertain')); assert.ok(!p.text().includes(t('error.stopped')));
 });
 
+test('a correction during a send: a voided repeat stays removed when the post returns', async () => {
+  const api = playApi({ ids: true }); api.signIn('p_a');
+  api.otherTab('p_a', '往前走'); api.void('t_1');
+  const history = api.rule('GET /turns', { hold: true });
+  const p = await open(api);
+  const timeout = globalThis.setTimeout, later = [];
+  globalThis.setTimeout = (fn, ms, ...a) => ms === 5000 ? later.push(fn) : timeout(fn, ms, ...a);
+  let reply;
+  globalThis.fetch = (url, init) => init?.method === 'POST' && String(url).endsWith('/turns')
+    ? new Promise((resolve) => { reply = resolve; }) : api.fetch(url, init);
+  await p.say('往前走');
+  history.release(); await settle(80);
+  api.commit('t_1', '已經走了', { corrected: { code: 'corrected' } });
+  later[0](); await settle(80);
+  assert.match(p.$('story-log').textContent, /已經走了/);
+  reply(Response.json({ turn: { id: 't_2', seq: 2, status: 'voided', error: { code: 'cancelled' } } },
+    { headers: { 'X-Seed-View-Checked': '1' } }));
+  await settle(80);
+  assert.deepEqual(p.story(), [['往前走', 'ok']]);
+  assert.deepEqual([p.$('action-input').value, p.$('btn-send').disabled], ['', false]);
+});
+
 test('voided for no reason of theirs, said again, and refused meanwhile: the first turns out to stand, and there is no second', async () => {
   for (const told of [false, true]) {
     const api = playApi({ ids: true }); api.signIn('p_a');
