@@ -244,11 +244,13 @@ def named_here(world: World, line: str) -> str | None:
 
 
 def unclear(world, line):
-    """Only the combination of a named foe and a blow warrants a prompt outside combat."""
-    if not world.foes:
+    """Only a blow naming a foe the player can see warrants a prompt outside combat."""
+    foes = [foe for foe, _, _ in world.foes_here()]
+    if not foes:
         return False
+    items = objects(world)
     for row in line.splitlines():
-        text, targets, _ = _scan(row, world.foes.values(), objects(world))
+        text, targets, _ = _scan(row, foes, items)
         if targets and _BLOW.search(text):
             return True
     return False

@@ -1829,7 +1829,8 @@ class Session:
             reason = REASON_FORMAT          # why this attempt is no turn, until something else is found
             self._still_ours()
             try:
-                llm = spared(self.llm) if spare is not None and retries[-1:] == [REASON_TOLD_DONE] else self.llm      # (nobody waits for another where there is one)
+                optional = spare is not None and retries[-1:] == [REASON_TOLD_DONE]
+                llm = spared(self.llm) if optional else self.llm      # (nobody waits for another where there is one)
                 raw = normalize_names(self.world, unwrap(llm.chat_json(msgs, schema, "turn")), ("present", "dialogue"))
             except DuplicateKeyError:
                 notes.append("（敘事輸出損壞：JSON 物件含重複的鍵）")
@@ -1846,6 +1847,9 @@ class Session:
             except DECODE_ERRORS as e:
                 raw, fault = None, reply_fault(e)
             except TRANSPORT_ERRORS as e:
+                if optional and isinstance(e, NoRoom):
+                    reason = retries.pop()      # no new attempt: the spare's reason is still the last one
+                    break
                 notes.append(f"（模型服務錯誤：{error_category(e)}）")
                 failed, reason = "service", REASON_SERVICE
                 continue

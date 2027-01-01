@@ -202,6 +202,39 @@ class StoreTests(AheadCase):
                     self.assertEqual(store.recall(FERRY, query).notes, [])
                     self.assertEqual([text for call in model.calls for text in call], ["燈籠"] if cached else ["燈籠", memory.text])
 
+    def test_bad_vectors_never_enter_the_cache(self):
+        for sizes in ((0, 0), (16, 0), (16, 8), (8, 8)):
+            for label, store in self.stores():
+                with self.subTest(label, sizes=sizes):
+                    self.filled(store, 1)
+                    model = Meaning()
+                    model.embed = mock.Mock(return_value=[[1.] * size for size in sizes])
+                    query = self.together(store, RecallQuery(Meaning.QUERY, now_minute=500, embedding=model), (FERRY,))
+                    found = store.recall(FERRY, query)
+                    self.assertEqual(list(found), [])
+                    self.assertIn("只用關鍵字", found.notes[0])
+                    model = Meaning()
+                    valid = self.together(store, RecallQuery(Meaning.QUERY, now_minute=500, embedding=model), (FERRY,))
+                    self.assertEqual(model.calls, [[Meaning.QUERY, Meaning.SAME]])
+                    self.assertEqual([r.text for r in store.recall(FERRY, valid)], [Meaning.SAME])
+
+    def test_retry_must_match_the_vectors_held_by_the_turn(self):
+        for size in (0, 8, 16385):
+            for label, store in self.stores():
+                with self.subTest(label, size=size):
+                    self.filled(store, 1)
+                    budget = RecallBudget()
+                    first = self.together(store, RecallQuery(Meaning.QUERY, now_minute=500, embedding=Meaning()), (FERRY,), budget)
+                    self.assertEqual([r.text for r in store.recall(FERRY, first)], [Meaning.SAME])
+                    model = Meaning()
+                    model.embed = mock.Mock(return_value=[[1.] * size])
+                    again = self.together(store, RecallQuery("鯨往哪去", now_minute=500, embedding=model), (FERRY,), budget)
+                    model.embed.assert_called_once_with(["鯨往哪去"])
+                    found = store.recall(FERRY, again)
+                    self.assertEqual(list(found), [])
+                    expected = "向量維度" if size != 8 else "ValueError"
+                    self.assertIn(expected, found.notes[0])
+
     def test_a_turn_played_again_asks_for_its_query_alone_and_compares_what_it_chose(self):
         for label, store in self.stores():
             with self.subTest(label):

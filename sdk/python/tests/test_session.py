@@ -113,22 +113,25 @@ def completion(reply) -> str:
 
 
 class SessionTests(unittest.TestCase):
-    def test_only_the_turn_after_an_absent_foe_consolidates_the_previous_day(self):
-        from test_fights import foe
+    def test_an_absent_foe_but_not_an_unclear_fight_order_consolidates_the_previous_day(self):
+        from test_fights import HERO, foe
         from theseed.memory import InMemoryStore
 
         here = world()
         crab = foe(phases=frozenset({here.phase()[0].id}))
-        here.foes = {crab.id: crab}
+        wolf = foe(id="wolf", name="野狼")
+        here.hero = HERO
+        here.foes = {crab.id: crab, wolf.id: wolf}
         session = Session(here, Scripted(PLAN, SCENE), memory=InMemoryStore())
         self.assertTrue(session.remembers())
         session.advance(here.cycle_minutes() + here.cycle_minutes() // 2)
         day = here.phase()[2]
         self.assertLess(session.consolidated_day, day)
-        result = session.act("攻擊石蟹")
+        self.assertEqual([f.id for f, _, _ in here.foes_here()], ["wolf"])
+        result = session.act("不要攻擊野狼")
         self.assertEqual((result.committed, result.reason), (False, "fight_move"))
         self.assertLess(session.consolidated_day, day)
-        self.assertTrue(session.act("看看四周").committed)
+        self.assertTrue(session.act("攻擊石蟹").committed)
         self.assertEqual(session.consolidated_day, day)
 
     def test_resume_leaves_nothing_of_the_abandoned_turn(self):

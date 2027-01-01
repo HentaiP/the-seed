@@ -166,6 +166,19 @@ class FlagTests(unittest.TestCase):
         decision = Asked(True)
         s, turn, text = play(Full([RELIGHT[0], LIT]), decision)
         self.assertEqual((turn.committed, turn.told_done, turn.rewrite_failed, len(text.calls)), (True, "flag", True, 2), turn.notes)
+        self.assertEqual(turn.retries, ("told_done",))
+        self.assertNotIn("模型服務錯誤", "".join(turn.notes))
+        self.assertIn(LIT["reply"]["narration"], turn.text)
+
+    def test_a_real_timeout_during_a_rewrite_is_still_reported(self):
+        class Slow(FakeText):
+            def for_spare(self):
+                return mock.Mock(chat_json=mock.Mock(side_effect=TimeoutError()))
+        _, turn, _ = play(Slow([RELIGHT[0], LIT]), Asked(True))
+        self.assertTrue(turn.committed and turn.rewrite_failed)
+        self.assertIn("模型服務錯誤", "".join(turn.notes))
+        self.assertEqual(turn.retries[0], "told_done")
+        self.assertEqual(len(turn.retries), 2)
 
     def test_one_the_rules_refuse_is_asked_of_too_and_the_engine_says_it(self):
         """The player is told that it is not finished, and nothing of one they are not to know of; and the writer nothing that no request had: neither

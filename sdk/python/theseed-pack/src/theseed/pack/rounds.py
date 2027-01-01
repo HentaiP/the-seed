@@ -128,7 +128,9 @@ def _worths(nets: dict[int, dict[str, int]], charge) -> frozenset[int] | None:
     for key in wanted:
         if key in worth:
             continue
-        worth[key] = Fraction(1) if not worth else 1 + sum(worth.values()) * 10 ** 12
+        # An integer upper bound suffices here; unrelated prices need no common denominator.
+        upper = sum(w.numerator // w.denominator + 1 for w in worth.values())
+        worth[key] = Fraction(1 + upper * 10 ** 12)
         look = dict.fromkeys(asks.get(key, ()))
         while look:
             at = next(iter(look))

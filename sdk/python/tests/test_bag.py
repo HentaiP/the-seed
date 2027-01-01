@@ -16,6 +16,7 @@ import threading
 import tracemalloc
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from fractions import Fraction
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -39,6 +40,7 @@ from theseed.pack.loader import load_zone_at  # noqa: E402
 from theseed.session import Session, trading  # noqa: E402
 from theseed.session.gate import plan_schema, turn_schema  # noqa: E402
 from theseed.pack.analysis import cross_zone_validate  # noqa: E402
+from theseed.pack.rounds import rounds  # noqa: E402
 from theseed.pack.trades import MAX_ITEMS, trades_across  # noqa: E402
 from theseed.session.save import _bag_now as bag_now  # noqa: E402
 from theseed.session.save import NOT_KEPT, SaveError, SaveGame, pack_lock  # noqa: E402
@@ -278,6 +280,20 @@ class PackTests(BagCase):
         self.assertLess(len(said), 200)
         self.assertLess(peak, 32 * 2 ** 20)
         self.assertEqual(unfinished, [])
+
+    def test_unrelated_prices_start_with_integer_bounds_and_keep_exact_ratios(self):
+        def exchange(a, b, n):
+            return SimpleNamespace(gives={a: 1}, gets={b: n})
+        trades = [exchange("a", "b", 3), exchange("a", "c", 7), exchange("d", "e", 5)]
+        with mock.patch("theseed.pack.rounds.Fraction", wraps=Fraction) as price:
+            self.assertEqual(rounds(trades), ([], True))
+            first, second = [call.args[0] for call in price.call_args_list]
+            self.assertEqual(first, 1)
+            self.assertIsInstance(second, int)
+            self.assertGreater(second, 1 + Fraction(1, 3) + Fraction(1, 7))
+        for returned, expected in ((1, []), (2, [(2, 3)])):
+            sell = SimpleNamespace(gives={"e": 5}, gets={"d": returned})
+            self.assertEqual(rounds([*trades, sell]), (expected, True))
 
     def test_a_price_parted_by_very_many_flags_is_looked_at(self):
         """Two trades that wait for, and end by, the same flags beside a way round that pays: neither deep nor long."""

@@ -73,7 +73,8 @@ class TurnVectors:
                 if self._again:
                     raise RecallBudgetSpent("本回合的嵌入呼叫")
                 self._again = True
-                (self._query,) = self._made([query], budget)
+                assert self._query is not None
+                (self._query,) = self._made([query], budget, len(self._query))
                 return
             size = getattr(self._model.capabilities(), "dimensions", 0) or 0
             turns = chain.from_iterable(zip_longest(*([(one, key) for key in one.events] for one in wanted)))
@@ -86,10 +87,8 @@ class TurnVectors:
                            if text not in made]
                 if not missing:
                     break
-                made.update(zip(missing, self._made(missing[:batch], budget)))
+                made.update(zip(missing, self._made(missing[:batch], budget, size)))
                 batch = EMBED_BATCH
-                if len(made[query]) > LONGEST:
-                    raise RecallBudgetSpent("向量維度")
                 if not size:
                     size = len(made[query])
                     for one in wanted:
@@ -108,12 +107,19 @@ class TurnVectors:
         for one in wanted:
             keep(one, {key: vector for key, (_, vector) in chosen[one.npc_id].items() if key not in one.held})
 
-    def _made(self, texts: list[str], budget: RecallBudget) -> list[array]:
+    def _made(self, texts: list[str], budget: RecallBudget, size: int) -> list[array]:
         budget.spend()
         made = self._model.embed(texts)
         if len(made) != len(texts):
             raise ValueError("the embedding returned another number of vectors than texts")
-        return [array("d", vector) for vector in made]
+        vectors = [array("d", vector) for vector in made]
+        size = size or len(vectors[0])
+        for vector in vectors:
+            if not 1 <= len(vector) <= LONGEST:
+                raise RecallBudgetSpent("向量維度")
+            if len(vector) != size:
+                raise ValueError("the embedding changed size between calls")
+        return vectors
 
     def similarity(self, npc_id: str, events: dict[str, MemoryEvent]) -> dict[str, float]:
         """How close to the query each memory of the NPC is that was chosen and is still there as it was."""

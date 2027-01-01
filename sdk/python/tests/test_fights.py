@@ -849,14 +849,30 @@ class ElsewhereTests(FightCase):
 
     def test_one_at_another_hour_is_not_here_either_and_of_one_still_to_come_nothing_is_said(self):
         self.foes(self.one(phases=["night"]))
-        session = Session(World(self.zones["zone-a"]), None)
-        self.assertEqual(session.act("攻擊石蟹").reason, "fight_move")
+        model = script(*PLAIN)
+        session = Session(World(self.zones["zone-a"]), model)
+        result = session.act("攻擊石蟹")
+        self.assertEqual((result.committed, result.fight, len(model.calls)), (True, None, 2), result.notes)
         self.foes(self.one(requires_flags=["lantern_lit"]))
         for zone, who in (("zone-a", "alice"), ("zone-b", "bob")):
             w = self.make_world(memory=False, save=False)
             model = script(*PLAIN)
+            self.assertIsNone(w.fight_turn(w.players[who], "攻擊石蟹"), zone)
             result = w.act(who, "攻擊石蟹", model)
-            self.assertEqual((result.fight, len(model.calls)), (None, 0 if zone == "zone-a" else 2), zone)
+            self.assertEqual((result.committed, result.fight, len(model.calls)), (True, None, 2), zone)
+
+    def test_only_visible_names_prompt_for_an_unclear_order(self):
+        wolf = {**CRAB, "id": "wolf", "name": "野狼", "aliases": [], "wins": None}
+        self.foes({**CRABS, "foes": [wolf, {**CRAB, "requires_flags": ["lantern_lit"]}]})
+        w = self.make_world(memory=False)
+        for name in ("大石蟹", "螃蟹", "飛魚", "野狼"):
+            with self.subTest(name=name):
+                line = "我停下來。\n不要攻擊" + name
+                self.assertEqual(w.fight_turn(w.players["alice"], line), "fight_move" if name == "野狼" else None)
+        world = World(self.zones["zone-a"])
+        self.assertFalse(fighting.unclear(world, "不要攻擊螃蟹"))
+        world.flags.add("lantern_lit")
+        self.assertTrue(fighting.unclear(world, "不要攻擊螃蟹"))
 
     def test_a_pack_without_foes_is_asked_as_ever(self):
         (self.zone_dir("zone-a") / "foes.json").unlink()
