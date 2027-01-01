@@ -288,6 +288,49 @@ class FightingBagTests(BagCase):
         self.assertEqual(self.things(a)[0], 300)
         self.assertNotIn("fight", self.me(a))
 
+    def test_interrupted_fight_requires_the_world_commit_before_keeping_a_mark(self):
+        for rel in self.COUNTED[:2]:
+            (self.pack / rel).unlink()
+        (self.pack / "world-pack.yaml").write_text(self.plain, "utf-8")
+        self.clock[0] = time.time()
+        self.start(fight_texts_per_minute=0)
+        a, cid = self.player("1001", "阿石"), str(uuid.uuid4())
+        data = self.base / "data"
+        path = data / f"play/turns/{a.player_id}.json"
+        snapshots, write = [], self.service._write_turns
+
+        def capture(pid):
+            write(pid)
+            if pid == a.player_id:
+                snapshots.append(path.read_bytes())
+
+        with mock.patch.object(self.service, "_write_turns", capture):
+            turn = self.wait_turn(a, self.act(a, "攻擊石蟹", cid)[3]["turn"]["id"])
+            self.assertTrue(turn["state"]["fight"])
+        self.stopper()
+        # Keep the committed world, but lose the final turn write.
+        saved = next(raw for raw in snapshots if json.loads(raw)["turns"] and
+                     (json.loads(raw)["turns"][-1].get("commit_state") or {}).get("fight"))
+        doc = json.loads(saved)
+        self.assertNotIn("sent", doc)
+        self.assertIsNone(doc["turns"][-1]["state"])
+        world = json.loads((data / "play/world/world.json").read_bytes())
+        self.assertEqual(doc["turns"][-1]["commit_mark"], world["commits"][a.player_id])
+        other = shutil.copytree(data, self.base / "not-committed")
+        doc["turns"][-1]["commit_mark"] = "different"
+        (other / path.relative_to(data)).write_text(json.dumps(doc), "utf-8")
+        self.tool("aside", other)
+        self.assertFalse((other / "play/kept-bags.json").exists())
+
+        path.write_bytes(saved)
+        self.tool("aside", data)
+        self.assertTrue((data / "play/kept-bags.json").exists())
+        self.tool("aside", data)
+        path.write_text(json.dumps({"player_id": a.player_id, "seq": doc["seq"], "turns": []}), "utf-8")
+        self.tool("back", data)
+        self.start(fight_texts_per_minute=0)
+        self.assert_error(self.act(a, "攻擊石蟹", cid), 409, "turn_gone")
+
     def test_fight_record_alone_survives_ordinary_aside_before_any_mark_exists(self):
         for rel in self.COUNTED[:2]:
             (self.pack / rel).unlink()

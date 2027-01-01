@@ -174,7 +174,7 @@ class Data:
         except OSError:
             sys.exit("伺服器還開著，什麼都沒改：先停掉再執行。")
 
-    def sent(self, pid, more, *, records_alone=True):
+    def sent(self, pid, more, *, records_alone=True, world_mark=None):
         """The marks of every turn a player's turn file knows of, of its records too, for an older server may drop those; with `more`, those are
         put to the file's own. Only an absent file means none: a broken one must not cost anybody their marks."""
         path = self.play / "turns" / f"{pid}.json"
@@ -188,8 +188,16 @@ class Data:
             # A fight-only world may have no marks yet: those are normally made
             # when a turn leaves the file, possibly while the old version runs.
             marks = list(_marks(doc, pid))
-            fought = any(isinstance(turn.get("state"), dict) and "fight" in turn["state"]
-                         for turn in doc["turns"])
+            # The world can have committed before the final turn record was
+            # written. Match the same player and mark as PlayService._world_holds.
+            def has_fight(turn):
+                state = turn.get("state")
+                if isinstance(state, dict) and "fight" in state:
+                    return True
+                pending = turn.get("commit_state")
+                return (isinstance(world_mark, str) and turn.get("commit_mark") == world_mark
+                        and isinstance(pending, dict) and "fight" in pending)
+            fought = any(has_fight(turn) for turn in doc["turns"])
             sent = _together(existing, *marks) if records_alone or existing or fought else {}
             merged = _together(doc.get("sent", {}), more)
         except (ValueError, TypeError, KeyError, AttributeError, OverflowError, OSError) as failure:
@@ -239,7 +247,7 @@ def aside(at, baseline=False):
             if pid in kept["players"]:            # already cleaned on a previous run; never replace its bag with marks alone
                 continue
             fields = {"sent_only": True}
-        sent = at.sent(pid, {}, records_alone=baseline or "sent_only" not in fields)
+        sent = at.sent(pid, {}, records_alone=baseline or "sent_only" not in fields, world_mark=commits.get(pid))
         if sent or "sent_only" not in fields:
             kept["players"][pid] = {"character": at.characters.get(pid), "commit": state["commit"], **fields, "sent": sent}
     for zone, living in world.get("living", {}).items():
