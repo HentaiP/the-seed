@@ -278,8 +278,8 @@ class Hub:
 
     def hold(self, sock, pid: str, key: str, inbox: bytes = b"", *, order: int) -> None:
         """Give the hub a connection that was answered 101, and wait until it is over; closing the socket is the caller's."""
-        line = _Line(sock, pid, key, inbox, self.now(), order)
         try:
+            line = _Line(sock, pid, key, inbox, self.now(), order)
             with self.lock:
                 if self.stopping:
                     return

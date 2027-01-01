@@ -435,6 +435,15 @@ class SeeingTests(PresenceCase):
 
 
 class ReservationTests(PresenceCase):
+    def test_a_failed_handoff_releases_the_reservation(self):
+        self.start()
+        h = mock.Mock()
+        h.headers.get_all.side_effect = lambda name: [self.headers()[name]]
+        h.rfile.taken.side_effect = ValueError("no inbox")
+        with self.assertRaises(ValueError):
+            self.app.play_routes.do_presence(h, "GET", "pid", "key", None, {}, None)
+        self.assertFalse(self.hub.held)
+
     def test_one_overlap_while_reconnecting(self):
         self.start(presence=PlayPresence(enabled=True, scenes=SCENES, max_people=1))
         first = self.person(0)

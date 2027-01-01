@@ -501,8 +501,9 @@ class PlayRoutes:
         order, wait = self.presence.begin(pid)
         if wait is not None:
             raise PlayError(429, "rate_limited", "連線太頻繁或人數已滿，請稍後再試。", retry_after=wait)
-        h.close_connection = True
+        handed = False
         try:
+            h.close_connection = True
             h.connection.settimeout(h.app.settings.read_timeout_seconds)
             h.send_response(101)
             for name, value in (("Upgrade", "websocket"), ("Connection", "Upgrade"), ("Sec-WebSocket-Accept", answer),
@@ -510,10 +511,14 @@ class PlayRoutes:
                 h.send_header(name, value)
             h.end_headers()
             h.wfile.flush()
+            sock, inbox = h.connection, h.rfile.taken()
+            handed = True
         except OSError:
-            self.presence.drop(pid)
             return
-        self.presence.hold(h.connection, pid, key, h.rfile.taken(), order=order)
+        finally:
+            if not handed:
+                self.presence.drop(pid)
+        self.presence.hold(sock, pid, key, inbox, order=order)
 
     # ------------------------------------------------------------------ streams
 
