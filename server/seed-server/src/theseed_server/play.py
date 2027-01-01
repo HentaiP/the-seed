@@ -1055,40 +1055,50 @@ def unfinished_of(players, removing=()) -> list[dict]:
         raise StoreError(f"<data>/{PLAY_DIR}/players.json is not the play API's record")
     out = [{"player_id": pid, "kind": kind, "operation": work["id"], "begun": rfc3339(work["at"]), "step": work.get("step"), "error": work.get("error")}
            for pid, rec in sorted(players.items()) for kind, work in sorted((rec.get("unfinished") or {}).items())]
-    return out + [{"player_id": pid, "kind": "reset", "operation": None, "begun": None, "step": None, "error": None}
-                  for pid in sorted(set(removing) - {one["player_id"] for one in out})]
+    return out + [_pending("reset", pid) for pid in sorted(set(removing) - {one["player_id"] for one in out})]
 
+def _pending(kind, pid=None) -> dict:
+    return {"player_id": pid, "kind": kind, "operation": None, "begun": None, "step": None, "error": None}
 
-def unfinished_on_disk(files: Files) -> list[dict]:
-    """`unfinished_of` what the files say, with no server running: players.json, and the `removing` of every player file of the
-    world. Read alone. StoreError when any of them, or world.json, cannot be read, when a world has players and no world.json, or
-    when there is neither a players record nor a world, which
-    is no play API's directory: that nothing is unfinished is never said of what was not looked at."""
+def _world_recovery(files: Files) -> list[dict]:
+    out = []
+    if patiently(lambda: files.there("world/memory/.return")) is not None:
+        out.append(_pending("world/memory/.return"))
+    if files.root.listdir("world/pack-change"):
+        out.append(_pending("world/pack-change"))
+    return out
+
+def unfinished_on_disk(files: Files, *, report_recovery: bool = False) -> list[dict]:
+    """What still needs the current server, with none running. As at a start, world.json decides whether a void
+    needs correcting. A save that cannot be read is never taken for a clean one."""
+    from .play_admin import TAKEN
     where = f"<data>/{PLAY_DIR}"
-    for marker in (RESTORE, CONFLICTS, "world/import.json", "world/memory/.return"):
+    for marker in (RESTORE, CONFLICTS, "world/import.json"):
         try:
             if patiently(lambda: files.there(marker)) is not None:
                 raise StoreError(f"{where}/{marker} is still there: recovery is unfinished")
         except OSError as failure:
             raise StoreError(f"{where}/{marker} could not be checked ({_word_of(failure)})") from None
     try:
-        if files.root.listdir("world/pack-change"):
-            raise StoreError(f"{where}/world/pack-change is not empty: recovery is unfinished")
+        recovery = _world_recovery(files)
+        if recovery and not report_recovery:
+            raise StoreError(f"{where}/{recovery[0]['kind']}: recovery is unfinished")
         world = files.there("world/world.json") is not None
         if files.there("players.json") is None and not world:
             raise StoreError(f"{where} holds no players record and no world: it is not the data of a server that had the play API")
-        removing, ids = set(), []
+        removing, ids, commits = set(), {}, {}
         if files.there("world") is not None:
             save = SharedSave.open(files.root.path / "world", create=False)
             try:
                 players = save.player_files()
                 if world:
-                    save.read_world()
+                    commits = save.read_world()["commits"]
                 elif players:                     # (whose files these are, and as of when, nobody can say)
                     raise StoreError(f"{where}/world is not whole: its players are there, and world.json is not")
                 for pid, place in players:
-                    ids.append(pid)
-                    if save.read_player(pid, where=place).get("removing"):
+                    state = save.read_player(pid, where=place)
+                    ids[pid] = state["commit"]
+                    if state.get("removing"):
                         removing.add(pid)
             finally:
                 save.close()
@@ -1098,7 +1108,28 @@ def unfinished_on_disk(files: Files) -> list[dict]:
         raise StoreError(f"{where}/world could not be read ({_word_of(failure)})") from None
     if ids and files.there("players.json") is None:
         raise StoreError(f"{where}/players.json is not there, though the world has players")
-    return unfinished_of(files.read("players.json", {"players": {}}).get("players"), removing)
+    records = files.read("players.json", {"players": {}}).get("players")
+    out = unfinished_of(records, removing) + recovery
+    for pid, mark in ids.items():
+        if pid not in records:
+            out.append(_pending("orphan", pid))
+        elif pid not in removing and mark is None and records[pid].get("character") is None and not records[pid].get("unfinished"):
+            out.append(_pending("never made", pid))
+    if files.root.listdir(TAKEN):               # only offline: the live check itself is in taken/
+        out.append(_pending(TAKEN))
+    for pid in sorted(files.names("turns")):
+        try:
+            turns = files.read_there(f"turns/{pid}.json", limit=PLAYER_FILE_BYTES).get("turns")
+        except StoreError:
+            raise StoreError(f"{where}/turns contains an unreadable record") from None
+        if not isinstance(turns, list) or not all(isinstance(t, dict) and t.get("status") in ("queued", "running", *TERMINAL) for t in turns):
+            raise StoreError(f"{where}/turns is not the play API's record")
+        if any(t.get("commit_unknown") for t in turns):
+            raise PlayError(503, "not_known", "回合提交狀態未定，請先用新版重新開啟世界。")
+        if any(t["status"] not in TERMINAL or t["status"] == "voided" and pid in commits and t.get("commit_mark") == commits[pid]
+               for t in turns):
+            out.append(_pending("turns", pid))
+    return out
 
 
 #: how every line of `play.erasure_log` begins (`PlayService._note_erasure`)
@@ -2764,13 +2795,25 @@ class PlayService:
                 self._save_players()
 
     def unfinished_work(self) -> dict:
-        """What was begun of players and is not done (`unfinished_of`); a removal only the world knows of too, as an earlier version
-        left it. PlayError `not_known` while the world waits to be opened again: what is held of it is of before."""
+        """Check the on-disk recovery markers without holding up play, then the running server's own work."""
+        recovery = _world_recovery(self.files)
         with self.lock:
             if self.world_down is not None or self.world.needs_reopen is not None:
                 raise PlayError(503, "not_known", "世界正在重新開啟，現在無法確定，請稍後再查。", retry_after=REOPEN_RETRY_SECONDS)
-            removing = self.world.removing | {pid for pid, state in list(self.world.players.items()) if state.removing}
-            return {"unfinished": unfinished_of(self.players, removing)}
+            if self.saving or self.world.unsure:
+                raise PlayError(503, "not_known", "存檔結果未定，請稍後再查。")
+            states = list(self.world.players.items())
+            removing = self.world.removing | {pid for pid, state in states if state.removing}
+            out = unfinished_of(self.players, removing) + recovery
+            out.extend(_pending("never made", pid) for pid, _ in states if self._owed(pid) == ["never made"])
+            for kind, pending in (("unwritten", self.unwritten), ("message_ends", self.message_ends),
+                                  ("players_unsaved", self.players_unsaved)):
+                if pending:
+                    out.append(_pending(kind))
+            with self.inbox.lock:
+                if self.inbox.queue:
+                    out.append(_pending("admin/queue"))
+            return {"unfinished": out}
 
     def _owed(self, pid: str) -> list[str]:
         """(holding the lock) What is to be gone on with of the player as things are now, [] when nothing is: what their record

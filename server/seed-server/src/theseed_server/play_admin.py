@@ -643,7 +643,7 @@ def _print_answer(result, out) -> None:
 def _unfinished(root: SaveRoot, wait: float, out, err) -> int:
     """`unfinished`: the answer of the server that runs, or, with none, what the files say. Whoever steps back to an earlier version
     goes by its exit status, so 0 is said of nothing but an answer that there are none."""
-    from .play import unfinished_on_disk
+    from .play import PlayError, unfinished_on_disk
 
     def told(found) -> int:
         if not isinstance(found, dict) or not isinstance(found.get("unfinished"), list):
@@ -675,10 +675,12 @@ def _unfinished(root: SaveRoot, wait: float, out, err) -> int:
             take_back(root, name)                 # (an answer to it that comes yet is nobody's: it goes in a day)
             if runs:
                 return not_known("the server did not answer in that time")
-        found = {"unfinished": unfinished_on_disk(Files(root))}
+        found = {"unfinished": unfinished_on_disk(Files(root), report_recovery=True)}
         if _server_holds(root):
             return not_known("a server started while the files were read")
         return told(found)
+    except PlayError as failure:
+        return not_known(failure.message)
     except (StoreError, ValueError) as failure:
         print(f"seed-server play admin: {failure}", file=err)
     except OSError as failure:

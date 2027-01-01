@@ -762,6 +762,87 @@ class ToldTests(StepCase):
                 self.service.tick()
         return caught.exception
 
+    def live_check(self):
+        self.done = False
+        thread = threading.Thread(target=lambda: wait_for(lambda: self.service.inbox.run(self.service) or self.answered()), daemon=True)
+        thread.start()
+        try:
+            return self.admin("--wait", "20", "unfinished")[0]
+        finally:
+            self.done = True
+            thread.join(10)
+
+    def test_a_clean_server_and_its_files_agree(self):
+        self.start()
+        self.talked()
+        self.assertEqual(self.live_check(), 0)       # this command is itself in taken/
+        self.stopper()
+        self.assertEqual(self.admin("unfinished")[0], 0)
+
+    def test_work_only_the_running_server_knows_about(self):
+        service = self.start()
+        for owner, field, value, code in (
+                (service, "unwritten", {object()}, 4), (service, "saving", {object()}, 3),
+                (service.world, "unsure", {"pid": ()}, 3), (service, "message_ends", {"id": ()}, 4),
+                (service, "players_unsaved", True, 4), (service.inbox, "queue", [("name", {}, "pid")], 4)):
+            with self.subTest(field), mock.patch.object(owner, field, value):
+                self.assertEqual(self.live_check(), code)
+
+    def test_recovery_left_on_disk_is_seen_both_times(self):
+        self.start()
+        self.login("1001")
+        paths = [self.data / "play/world" / name for name in ("memory/.return", "pack-change/pending")]
+        for live in (True, False):
+            if not live:
+                self.stopper()
+            for path in paths:
+                with self.subTest(live=live, marker=path.name):
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text("{}", "utf-8")
+                    try:
+                        self.assertEqual(self.live_check() if live else self.admin("unfinished")[0], 4)
+                    finally:
+                        path.unlink()
+
+    def test_a_command_interrupted_by_a_stop(self):
+        self.start()
+        self.login("1001")
+        self.stopper()
+        path = self.data / "play" / TAKEN / "1234567890123-12345678.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{}", "utf-8")
+        self.assertEqual(self.admin("unfinished")[0], 4)
+
+    def test_a_world_player_never_made_or_missing_from_the_record(self):
+        service = self.start()
+        pid = self.player("1001", "阿石").player_id
+        service.players[pid]["character"] = None
+        self.assertEqual(self.live_check(), 4)
+        self.stopper()
+        path = self.data / "play/players.json"
+        data = json.loads(path.read_text("utf-8"))
+        data["players"][pid]["character"] = None
+        for orphan in (False, True):
+            with self.subTest(orphan=orphan):
+                if orphan:
+                    del data["players"][pid]
+                path.write_text(json.dumps(data), "utf-8")
+                self.assertEqual(self.admin("unfinished")[0], 4)
+
+    def test_turns_awaiting_an_end_or_a_correction(self):
+        self.start()
+        self.talked()
+        self.stopper()
+        path = self.data / "play/turns" / f"{self.a.player_id}.json"
+        data = json.loads(path.read_text("utf-8"))
+        [turn] = data["turns"]
+        for changes, code in (({"status": "queued"}, 4), ({"status": "running"}, 4),
+                              ({"status": "running", "commit_unknown": True}, 3),
+                              ({"status": "voided"}, 4), ({"status": "voided", "commit_mark": None}, 0)):
+            with self.subTest(changes):
+                path.write_text(json.dumps(dict(data, turns=[dict(turn, **changes)])), "utf-8")
+                self.assertEqual(self.admin("unfinished")[0], code)
+
     def test_offline_unfinished_refuses_restore_and_conflict_markers(self):
         self.start()
         self.login("1001")
