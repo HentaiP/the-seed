@@ -93,6 +93,14 @@ const GOT = { got: '皮', left: '' };
 const LOST = { lost: true };
 const after = async (answers, more) => { const one = alone(answers, more); one.hunts.began('豬'); one.hunts.beaten('豬'); await pass(); return one; };
 
+test('a failed early hunt leaves a diagnostic but no message to the player', async () => {
+  const errors = [];
+  const one = alone(['forbidden'], { logError: (text) => errors.push(text) });
+  one.hunts.began('豬'); await pass();
+  assert.deepEqual(errors, ['hunt: forbidden']);
+  assert.deepEqual(one.log, ['+豬']);
+});
+
 test('told to come later, or cut off: the same one is asked again, and given once', async () => {
   const one = await after([{ id: 'a' }, 'hunt_too_soon', 'network', 'turn_in_progress', GOT]);
   assert.deepEqual([one.log, one.waits], [['+豬', 'a', 'a', 'a', 'a', '皮'], [2000, 3000, 4500]]);

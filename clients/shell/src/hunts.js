@@ -20,7 +20,7 @@ const LATER = new Set(['hunt_too_soon', 'turn_in_progress', 'server_busy', 'worl
  * `zone()`: where the player's character is. The server gives what a foe leaves by the zone the fight began in: one that began in another zone is no other's of the same name.
  * `falls`: name → so many ms its end takes in the scene: until then nothing at all is said of it. What it left is asked for at once all the same.
  */
-export function createHunts({ bridge, zone = () => null, got, enough, signal, falls = new Map(), now = () => Date.now(), wait = (ms) => new Promise((r) => { setTimeout(r, ms); }) }) {
+export function createHunts({ bridge, zone = () => null, got, enough, signal, logError = (text) => console.error('[shell]', text), falls = new Map(), now = () => Date.now(), wait = (ms) => new Promise((r) => { setTimeout(r, ms); }) }) {
   let held = [];                                              // { name, zone, at, id }: a promise of the id, null when it was not to be had
   let owed = 0;
   let line = Promise.resolve();                               // one after another
@@ -108,7 +108,10 @@ export function createHunts({ bridge, zone = () => null, got, enough, signal, fa
       held = held.filter((x) => now() - x.at < GOOD_MS);
       const here = zone();
       if (held.length >= HELD) { if (held.some((x) => x.name === name && x.zone === here)) return; held.shift(); }      // (one that ran away left its own behind: that does for the next)
-      held.push({ name, zone: here, at: now(), id: ask(name).catch(() => null) });
+      held.push({ name, zone: here, at: now(), id: ask(name).catch((err) => {
+        if (!signal.aborted && !err?.network && !LATER.has(err?.code) && err?.code !== 'hunt_enough') logError(`hunt: ${err?.code ?? err?.name ?? 'unknown'}`);
+        return null;
+      }) });
     },
     /** ... and that it is over: they beat it. */
     beaten(name) {
