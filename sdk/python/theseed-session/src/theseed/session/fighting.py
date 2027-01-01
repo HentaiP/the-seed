@@ -250,7 +250,7 @@ def unclear(world, line):
     visible = {foe.id for foe, _, _ in world.foes_here()}
     if not visible:
         return False
-    # Segment complete names before interpreting verbs, just as begins() does.
+    # Scanning hidden names too avoids reading part of a name as a blow, at the cost of letting overlaps affect the prompt when a foe is visible.
     foes = list(world.foes.values())
     items = objects(world)
     for row in line.splitlines():
