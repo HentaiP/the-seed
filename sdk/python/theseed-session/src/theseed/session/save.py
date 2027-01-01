@@ -39,6 +39,9 @@ the manifest it held into every such zone's lock, so that zone keeps the manifes
 shared flags, each written `<owner zone>/<flag>`: the owner zone's snapshot and this list are written together, in one
 atomic replace. `current_zone` is the zone last played, for `seed play --save DIR` without a zone.
 
+A v2 index with a top-level bag cannot be opened by pre-bag 0.2.0 builds. Back up the entire save, including
+memory, before upgrading; restore that backup to downgrade. The schema name alone does not imply compatibility.
+
 The SDK reads both v1 and v2: a v1 save (`world.json`) is wrapped in memory as a one-zone v2 (its zone id is the
 snapshot's `zone_id`, "" for a zone that states none, its `shared_flags` empty, its `consolidated_day` absent when the
 v1 save had none), and is written back as v2 on the first write, the v1 file kept as `world.v1.json`. Every v2 save has a
@@ -1309,7 +1312,7 @@ class SaveGame:
         of an earlier layout) are written to zone files of new names, then index.json is replaced (the commit), then
         the files the index no longer points to are removed (and world.json of an earlier layout, kept as its
         backup, says where the save is now)."""
-        index_bytes, payloads, files, legacy, data, unread = self._prepared(session, lock, held.mark)
+        index_bytes, payloads, files, legacy, data, unread, first_bag = self._prepared(session, lock, held.mark)
         limit = self._limit()
         if legacy is not None:                    # kept before anything replaces it
             _keep_backup(held.root, *legacy)
@@ -1335,12 +1338,17 @@ class SaveGame:
                 raise failure                 # the index on disk is the one before: nothing was committed
             # else: the replace happened before the call failed: the save is the new one
         self._sweep(held.root, {name for name, _ in files.values()}, legacy is not None, limit)
+        if first_bag:
+            with contextlib.suppress(Exception):     # a logging failure must not roll back a committed save
+                logging.getLogger(__name__).warning(
+                    "This the-seed/save/v2 index.json now contains bag. Older 0.2.0 builds without bag support "
+                    "cannot open it. To downgrade, restore a complete pre-upgrade backup including memory/.")
         return _digest(index_bytes), committed_turns({**data, UNREAD: unread}), _clocks(data)
 
     def _prepared(self, session, lock: dict, expected: str | None) -> tuple:
         """All that a write of `session` will be, checked whole, and nothing written: (the bytes of the index, the zone files to be
         written, every zone's file as the index names it, the earlier layout to be kept, the save as one object, the zones
-        that were not read). SaveError when it may not be, or when the save on disk is another than `expected` says
+        that were not read, whether this is the first index with a bag). SaveError when it may not be, or when the save on disk is another than `expected` says
         (`SaveLease.mark`)."""
         if _there(self.root, INDEX_FILE) not in (None, "file"):
             raise SaveError(f"{INDEX_FILE} is not a regular file: the save was not written")
@@ -1431,7 +1439,7 @@ class SaveGame:
         if len(index_bytes) > limit:
             raise SaveError(f"{INDEX_FILE} would be {len(index_bytes)} bytes, and one is read back up to {limit}: it "
                             "was not written (the last one stays)")
-        return index_bytes, payloads, files, legacy, data, unread
+        return index_bytes, payloads, files, legacy, data, unread, BAG_KEY in index and (current is None or BAG_KEY not in current)
 
     @staticmethod
     def _sweep(root: SaveRoot, kept: set[str], legacy: bool, limit: int) -> None:

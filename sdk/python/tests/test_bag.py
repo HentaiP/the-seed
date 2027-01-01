@@ -1329,6 +1329,20 @@ class SaveTests(BagCase):
         self.assertEqual(self.has(back.world), (220, {"oil": 1}))
         self.assertEqual(self.has(self.on("zone-b").world), (220, {"oil": 1}))
 
+    def test_only_the_first_bag_warns_of_the_one_way_change_to_v2(self):
+        self.stock_up(zone_b=[EAT])
+        with self.assertNoLogs("theseed.session.save"):
+            files = self.before_counting()
+        self.put_back(files)
+        with self.assertLogs("theseed.session.save", level="WARNING") as log:
+            self.on("zone-a", accept=True)
+        self.assertEqual(self.index()["schema"], "the-seed/save/v2")
+        self.assertIn("bag", self.index())
+        for word in ("0.2.0", "bag", "downgrade", "backup", "memory/"):
+            self.assertIn(word, log.output[0])
+        with self.assertNoLogs("theseed.session.save"):
+            self.on("zone-a")
+
     def test_a_save_from_before_anybody_counted_opens_its_account_once(self):
         files = {rel: (self.pack / rel).read_text("utf-8") for rel in ("items.yaml", "zones/zone-a/trades.yaml", "world-pack.yaml")}
         for rel in ("items.yaml", "zones/zone-a/trades.yaml"):

@@ -2,7 +2,8 @@
 """What players have, put by for as long as a server runs that knows no bag, and given back after (server/README.md, 「退回沒有戰鬥與背包的舊版」).
 
     python3 server/keep_bags.py before-wait DATA  # instead, for a server with fights but no drink_at
-    python3 server/keep_bags.py aside DATA      # before the older server starts
+    python3 server/keep_bags.py aside DATA      # 497e7bf: knows living, but no bag
+    python3 server/keep_bags.py aside-79d87bf DATA  # before living: put its other fields by too
     python3 server/keep_bags.py back DATA       # before the newer one starts again
 
 DATA is the directory a server is given as `--data`; no server may be running on it. Python 3.9 or later, and nothing else.
@@ -22,11 +23,13 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
 
 SCHEMA = "the-seed/kept-bags/v1"
+BEFORE_LIVING = "the-seed/kept-bags/v2"   # do not let an older back archive fields it does not know
 KEPT = "kept-bags.json"
 
 
@@ -70,9 +73,9 @@ def _put(doc, living):
         doc.pop("living", None)
 
 
-def _clean(state):
+def _clean(state, baseline=False):
     """A player's state as an older server reads it: no bag, no fight and no round of one; in the state before the last turn too."""
-    _put(state, _without(state.get("living", {}), "fight", "bag"))
+    _put(state, {} if baseline else _without(state.get("living", {}), "fight", "bag"))
     for zone in state.get("zones", {}).values():
         for name in ("history", "planner_history"):
             if name not in zone:
@@ -81,7 +84,7 @@ def _clean(state):
             gone = {i for i, m in enumerate(old) if m.pop("round", False)}
             zone[name] = [m for i, m in enumerate(old) if i not in gone and i + 1 not in gone]
     if isinstance(state.get("previous"), dict):
-        _clean(state["previous"])
+        _clean(state["previous"], baseline)
 
 
 def _together(*sent):
@@ -89,7 +92,11 @@ def _together(*sent):
     that hour, 16 characters each, as a turn file has them."""
     hours = {}
     for some in sent:
+        if not isinstance(some, dict):
+            raise ValueError("sent")
         for hour, marks in some.items():
+            if not re.fullmatch(r"[1-9][0-9]{0,9}", hour) or not re.fullmatch(r"(?:[A-Za-z0-9_-]{16})+", marks):
+                raise ValueError("sent")
             if (int(hour) + 1) * 3600 + 86400 > time.time():
                 hours.setdefault(hour, {}).update(dict.fromkeys(marks[i:i + 16] for i in range(0, len(marks), 16)))
     return {hour: "".join(hours[hour]) for hour in sorted(hours, key=int)}
@@ -97,6 +104,20 @@ def _together(*sent):
 
 def _mark(turn):
     return {str(int(turn["created_at"] // 3600)): base64.urlsafe_b64encode(hashlib.sha256(turn["client_turn_id"].encode()).digest())[:16].decode()}
+
+
+def _marks(doc, pid):
+    """Check the turn envelope and fields needed for marks, without a pack or an installed SDK."""
+    if doc.get("player_id", pid) != pid or type(doc["seq"]) is not int or doc["seq"] < 0 or not isinstance(doc["turns"], list):
+        raise ValueError("turns")
+    for turn in doc["turns"]:
+        if turn["player_id"] != pid or not isinstance(turn["id"], str) or not isinstance(turn["action"], str) \
+                or not isinstance(turn["zone"], str) or turn["status"] not in ("queued", "running", "committed", "voided") \
+                or type(turn["seq"]) is not int or turn["seq"] < 0 or type(turn["created_at"]) not in (int, float) \
+                or not 0 <= turn["created_at"] < 253402300800:
+            raise ValueError("turn")
+        if turn.get("client_turn_id") is not None:
+            yield _mark(turn)
 
 
 class Data:
@@ -133,17 +154,22 @@ class Data:
         except OSError:
             sys.exit("伺服器還開著，什麼都沒改：先停掉再執行。")
 
-    def sent(self, pid, more=None):
+    def sent(self, pid, more):
         """The marks of every turn a player's turn file knows of, of its records too, for an older server may drop those; with `more`, those are
-        put to the file's own. A file that is not there, or that no server could read (it is set aside at a start), knows of none."""
+        put to the file's own. Only an absent file means none: a broken one must not cost anybody their marks."""
         path = self.play / "turns" / f"{pid}.json"
         try:
-            doc = _read(path) if path.exists() else {"seq": 0, "turns": []}
-            sent = _together(doc.get("sent", {}), *(_mark(turn) for turn in doc["turns"] if turn.get("client_turn_id")))
-        except (ValueError, TypeError, KeyError, AttributeError):
-            return {}
+            try:
+                doc = _read(path)
+            except FileNotFoundError:
+                doc = {"seq": 0, "turns": []}
+            sent = _together(doc.get("sent", {}), *_marks(doc, pid))
+            merged = _together(doc.get("sent", {}), more)
+        except (ValueError, TypeError, KeyError, AttributeError, OverflowError, OSError) as failure:
+            sys.exit(f"{path} 或 {KEPT} 的回合紀錄或 sent 無法讀取（{type(failure).__name__}），未完成，請修復後重跑，勿刪除 {KEPT}。")
         if more:
-            _write(path, {**doc, "sent": _together(doc.get("sent", {}), more)}, 0o600)
+            path.parent.mkdir(exist_ok=True)
+            _write(path, {**doc, "sent": merged}, 0o600)
         return sent
 
     def changed(self, path, change):
@@ -165,28 +191,40 @@ def _report(message):
         print(message)
 
 
-def aside(at):
-    kept = _read(at.kept) if at.kept.exists() else {"schema": SCHEMA, "players": {}, "stock": {}}
-    commits = _read(at.world / "world.json")["commits"]
+def aside(at, baseline=False):
+    schema = BEFORE_LIVING if baseline else SCHEMA
+    kept = _read(at.kept) if at.kept.exists() else {"schema": schema, "players": {}, "stock": {}}
+    if kept.get("schema") != schema:
+        sys.exit(f"{at.kept} 不是這次退版的帳，請先用原來的工具 back。")
+    world = _read(at.world / "world.json")
+    commits = world["commits"]
     for path in at.files:
         state = _read(path)
         pid, before = state["player_id"], state.get("previous") or {}
-        bags = {"bag": state.get("living", {}).get("bag"), "before": before.get("living", {}).get("bag"), "commit": state["commit"]}
-        if state["commit"] != commits.get(pid) and before.get("commit") == commits.get(pid):       # (a turn that never committed: a server goes back too)
-            bags["bag"] = bags["before"]
-        if bags["bag"] is not None:
-            kept["players"][pid] = {"character": at.characters.get(pid), **bags, "sent": at.sent(pid)}
-    for zone, living in _read(at.world / "world.json").get("living", {}).items():
+        now, was = (_without(turn.get("living", {}), "fight") for turn in (state, before))
+        if state["commit"] != commits.get(pid) and before.get("commit") == commits.get(pid):
+            now = was                              # the server also rolls back an uncommitted turn
+        if baseline and (now or was):
+            fields = {"living": now, "before": was}
+        elif not baseline and "bag" in now:
+            fields = {"bag": now["bag"], "before": was.get("bag")}
+        else:
+            continue
+        kept["players"][pid] = {"character": at.characters.get(pid), "commit": state["commit"], **fields, "sent": at.sent(pid, {})}
+    for zone, living in world.get("living", {}).items():
         if "stock" in living:
             kept["stock"][zone] = living["stock"]
-    if kept["players"] or kept["stock"]:
+        if baseline and (other := _without(living, "stock")):
+            kept.setdefault("living", {})[zone] = other
+    if kept["players"] or kept["stock"] or kept.get("living"):
         _write(at.kept, kept, 0o600)
 
     def shop(world):
         zones = {zone: _without(living, "stock") for zone, living in world.get("living", {}).items()}
-        _put(world, {zone: living for zone, living in zones.items() if living})
-    changed = sum(at.changed(path, _clean) for path in at.files) + at.changed(at.world / "world.json", shop)
-    _report(f"收好 {len(kept['players'])} 個人的錢和東西（{KEPT}）。看過 {len(at.files)} 個玩家檔與世界檔，改了 {changed} 個。")
+        _put(world, {} if baseline else {zone: living for zone, living in zones.items() if living})
+    changed = sum(at.changed(path, lambda state: _clean(state, baseline)) for path in at.files) + at.changed(at.world / "world.json", shop)
+    what = "進度" if baseline else "錢和東西"
+    _report(f"收好 {len(kept['players'])} 個人的{what}（{KEPT}）。看過 {len(at.files)} 個玩家檔與世界檔，改了 {changed} 個。")
 
 
 def back(at):
@@ -194,7 +232,7 @@ def back(at):
         _report(f"沒有收著的帳（{KEPT}），什麼都沒改。")
         return
     kept = _read(at.kept)
-    if kept.get("schema") != SCHEMA:
+    if kept.get("schema") not in (SCHEMA, BEFORE_LIVING):
         sys.exit(f"{at.kept} 不是這個工具寫的，什麼都沒改。")
     count = {"還給": 0, "已經有帳，沒有動": 0, "重置過角色，不給": 0}
     for path in at.files:
@@ -206,23 +244,34 @@ def back(at):
             count["重置過角色，不給"] += 1
             continue
 
-        def give(state, mine=mine):
-            same = state["commit"] == mine["commit"]       # (no turn since: what was before the last one is as it was, too)
-            for some, bag in ((state, mine["bag"]), (state.get("previous"), mine["before"] if same else mine["bag"])):
-                if isinstance(some, dict) and bag is not None and "bag" not in some.get("living", {}):
-                    some["living"] = {**some.get("living", {}), "bag": bag}
-        at.sent(pid, mine.get("sent"))
-        had = "bag" in _read(path).get("living", {})
-        at.changed(path, give)
-        count["已經有帳，沒有動" if had else "還給"] += 1
+        if kept["schema"] == BEFORE_LIVING:
+            now, was = mine["living"], mine["before"]
+        else:
+            now = {"bag": mine["bag"]}
+            was = {} if mine["before"] is None else {"bag": mine["before"]}
+
+        def give(state):
+            same = state["commit"] == mine["commit"]
+            for some, fields in ((state, now), (state.get("previous"), was if same else now)):
+                if isinstance(some, dict) and fields:
+                    living = some.setdefault("living", {})
+                    for key, value in fields.items():
+                        living.setdefault(key, value)
+        at.sent(pid, mine.get("sent", {}))
+        changed = at.changed(path, give)
+        count["還給" if changed else "已經有帳，沒有動"] += 1
 
     count["重置過角色，不給"] += len(kept["players"])     # (and nobody made anew yet)
 
     def shop(world):
+        for zone, fields in kept.get("living", {}).items():
+            living = world.setdefault("living", {}).setdefault(zone, {})
+            for key, value in fields.items():
+                living.setdefault(key, value)
         for zone, stock in kept["stock"].items():
             living = world.setdefault("living", {}).setdefault(zone, {})
             living.setdefault("stock", stock)
-    if kept["stock"]:
+    if kept["stock"] or kept.get("living"):
         at.changed(at.world / "world.json", shop)
     away = at.kept.with_name(f"kept-bags-{time.strftime('%Y%m%d-%H%M%S')}-{os.urandom(4).hex()}.json")      # (never the name of another)
     at.kept.rename(away)
@@ -239,7 +288,7 @@ def before_wait(at):
 
 
 if __name__ == "__main__":
-    actions = {"aside": aside, "back": back, "before-wait": before_wait}
+    actions = {"aside": aside, "aside-79d87bf": lambda at: aside(at, baseline=True), "back": back, "before-wait": before_wait}
     if len(sys.argv) != 3 or sys.argv[1] not in actions:
-        sys.exit("用法：python3 keep_bags.py aside|back|before-wait DATA（DATA 是啟動時 --data 的那個目錄）")
+        sys.exit("用法：python3 keep_bags.py aside|aside-79d87bf|back|before-wait DATA（DATA 是啟動時 --data 的那個目錄）")
     actions[sys.argv[1]](Data(sys.argv[2]))

@@ -254,6 +254,87 @@ class FightingBagTests(BagCase):
                     self.assertEqual(mine.get("living", {}), without, (line, name))
             self.assertIn("沒有收著的帳", self.tool("back", copy))
 
+    def test_before_living_keeps_the_whole_layer_even_for_a_player_without_a_bag(self):
+        self.start(fight_texts_per_minute=0)
+        a, b = self.player("1001", "阿石"), self.player("1002", "小滿")
+        for player in (a, b):
+            self.play_turn(player, "#sword 我買短劍。")
+            self.play_turn(player, "攻擊石蟹")
+        self.stopper()
+        data = self.base / "data"
+        world = data / "play/world/world.json"
+        layer = json.loads(world.read_text("utf-8"))
+        layer["living"]["zone-a"]["weather_days"] = {"1": "clear"}
+        world.write_text(json.dumps(layer), "utf-8")
+        expected = {}
+        for who in (a, b):
+            path = world.parent / f"players/{who.player_id}.json"
+            doc = json.loads(path.read_text("utf-8"))
+            for i, state in enumerate((doc, doc["previous"])):
+                living = state.setdefault("living", {})
+                if who is b:
+                    living.pop("bag", None)
+                living["heard"] = {"zone-a": 2 - i}
+                expected[who.player_id, i] = {k: v for k, v in living.items() if k != "fight"}
+            path.write_text(json.dumps(doc), "utf-8")
+        self.tool("aside-79d87bf", data)
+        kept = data / "play/kept-bags.json"
+        saved = kept.read_bytes()
+        self.tool("aside-79d87bf", data)
+        self.assertEqual(kept.read_bytes(), saved)
+        for doc in self.saved(data).values():
+            self.assertNotIn("living", doc)
+            self.assertNotIn("living", doc.get("previous") or {})
+            self.assertNotIn('"round"', json.dumps(doc))
+        # A turn in the old build replaces previous with the formerly current state.
+        path = world.parent / f"players/{a.player_id}.json"
+        old = json.loads(path.read_text("utf-8"))
+        old["previous"] = {**old, "previous": None}
+        old["commit"] = "later"
+        old["turns"] += 1
+        path.write_text(json.dumps(old), "utf-8")
+        self.tool("back", data)
+        self.assertEqual(json.loads(world.read_text("utf-8")), layer)
+        for who in (a, b):
+            doc = json.loads((world.parent / f"players/{who.player_id}.json").read_text("utf-8"))
+            self.assertEqual(doc["living"], expected[who.player_id, 0])
+            self.assertEqual(doc["previous"]["living"], expected[who.player_id, 0 if who is a else 1])
+        self.assertEqual(json.loads(path.read_text("utf-8"))["turns"], old["turns"])
+
+    def test_bad_turns_never_cost_the_marks_or_archive_the_only_copy(self):
+        self.clock[0] = time.time()
+        self.start()
+        a = self.player("1001", "阿石")
+        self.play_turn(a, "#oil 我買燈油。")
+        self.stopper()
+        data = self.base / "data"
+        path, kept = data / f"play/turns/{a.player_id}.json", data / "play/kept-bags.json"
+        original = json.loads(path.read_text("utf-8"))
+        broken = ["{", json.dumps({**original, "sent": {"1": "short"}}),
+                  json.dumps({**original, "turns": [{**original["turns"][0], "created_at": None}]})]
+        for action in ("aside", "back"):
+            before = self.saved(data)
+            held = kept.read_bytes() if kept.exists() else None
+            for bad in broken:
+                path.write_text(bad, "utf-8")
+                self.assertIn(path.name, self.tool(action, data, ok=False))
+                self.assertEqual(self.saved(data), before)
+                self.assertEqual(kept.read_bytes() if kept.exists() else None, held)
+                self.assertFalse(list(kept.parent.glob("kept-bags-*.json")))
+            path.write_text(json.dumps(original if action == "aside" else {"seq": 1, "turns": []}), "utf-8")
+            if action == "back":
+                missing = json.loads(held)
+                missing["players"][a.player_id]["sent"] = None
+                kept.write_text(json.dumps(missing), "utf-8")
+                self.assertIn("sent", self.tool(action, data, ok=False))
+                self.assertEqual(self.saved(data), before)
+                self.assertEqual(json.loads(kept.read_text("utf-8")), missing)
+                kept.write_bytes(held)
+            self.tool(action, data)
+        marks = json.loads(path.read_text("utf-8"))["sent"]
+        self.assertTrue(play.play_sent.holds(marks, original["turns"][0]["client_turn_id"], self.clock[0]))
+        self.assertFalse(kept.exists())
+
     def test_a_stop_halfway_a_turn_that_never_committed_and_a_bag_that_is_there(self):
         self.start()
         a, b = self.player("1001", "阿石"), self.player("1002", "小滿")
