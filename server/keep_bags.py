@@ -131,8 +131,18 @@ class Data:
             self.files = sorted(self.world / "players" / name for name in os.listdir(self.world / "players") if name.endswith(".json"))
         except OSError as failure:                # (none is no failure: everybody's character was reset)
             sys.exit(f"{self.world / 'players'} 列不出來（{failure.strerror}），不知道有誰，什麼都沒改：先看權限與磁碟，再執行一次。")
-        self._nobody_else()
-        self.characters = {pid: (player.get("character") or {}).get("created_at") for pid, player in _read(self.play / "players.json")["players"].items()}
+        self.held = None
+        try:
+            self._nobody_else()
+            players = _read(self.play / "players.json")["players"]
+            self.characters = {pid: (player.get("character") or {}).get("created_at") for pid, player in players.items()}
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self):
+        if self.held is not None:
+            self.held.close()
 
     def _nobody_else(self):
         """No server runs on this directory: it holds this file for as long as it does, and none can start while this holds it
@@ -291,4 +301,5 @@ if __name__ == "__main__":
     actions = {"aside": aside, "aside-79d87bf": lambda at: aside(at, baseline=True), "back": back, "before-wait": before_wait}
     if len(sys.argv) != 3 or sys.argv[1] not in actions:
         sys.exit("用法：python3 keep_bags.py aside|aside-79d87bf|back|before-wait DATA（DATA 是啟動時 --data 的那個目錄）")
-    actions[sys.argv[1]](Data(sys.argv[2]))
+    with contextlib.closing(Data(sys.argv[2])) as data:
+        actions[sys.argv[1]](data)
