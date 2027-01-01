@@ -101,3 +101,29 @@ test('auto-rig keeps separate base color and AO texture coordinates', async () =
     assert.notEqual(attributes[name].array, mesh.geometry.attributes[name].array);
   }
 });
+
+test('discarded meshes release shared resources once, including a partial rig', async () => {
+  const { scene, mesh } = model();
+  const disposed = [];
+  const map = { isTexture: true, dispose() { disposed.push('texture'); } };
+  mesh.geometry.dispose = () => disposed.push('geometry');
+  mesh.material = {
+    map, normalMap: map, dispose() { disposed.push('original'); },
+    clone() { return { map, dispose() { disposed.push('clone'); } }; }
+  };
+  const invalid = Object.assign(new Group(), { isMesh: true, material: mesh.material });
+  scene.add(invalid);
+  assert.equal(await loadSmartGlb(valid), null);
+  assert.deepEqual(disposed.sort(), ['clone', 'geometry', 'original', 'texture']);
+});
+
+test('on successful conversion the discarded material releases no live texture', async () => {
+  const { mesh } = model();
+  const disposed = [];
+  const map = { isTexture: true, dispose() { disposed.push('texture'); } };
+  mesh.geometry.dispose = () => disposed.push('geometry');
+  mesh.material = { map, dispose() { disposed.push('material'); }, clone() { return { map }; } };
+  const rig = await loadSmartGlb(valid);
+  assert.equal(rig.material.map, map);
+  assert.deepEqual(disposed.sort(), ['geometry', 'material']);
+});

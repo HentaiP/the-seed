@@ -94,6 +94,27 @@ function enhanceNativePbrMaterial(mat, cfg) {
   return mat;
 }
 
+// Clones share their texture maps. Dispose each discarded resource only once,
+// including a partly assembled rig when a later mesh cannot be converted.
+function disposeObject(root, { textures = true, skeleton } = {}) {
+  const resources = new Set();
+  if (skeleton) resources.add(skeleton);
+  root.traverse(node => {
+    if (node.geometry) resources.add(node.geometry);
+    if (node.skeleton) resources.add(node.skeleton);
+    for (const material of [node.material].flat()) {
+      if (!material) continue;
+      resources.add(material);
+      if (textures) {
+        for (const value of Object.values(material)) {
+          if (value?.isTexture) resources.add(value);
+        }
+      }
+    }
+  });
+  for (const resource of resources) resource.dispose?.();
+}
+
 /**
  * Converts an unrigged A-pose humanoid model into a clean 9-bone GPU SkinnedMesh
  * in canonical meter coordinates (feet at y = 0, centered x/z = 0, height = H).
@@ -161,6 +182,10 @@ function buildAutoSkinnedHumanoid(model, box, size, center, H, cfg) {
 
   const skeleton = new THREE.Skeleton(bones);
 
+  const discardRig = () => {
+    disposeObject(rootGroup, { textures: false, skeleton });
+    return null;
+  };
   const tmpPos = new THREE.Vector3();
   const tmpNorm = new THREE.Vector3();
   const normalMat = new THREE.Matrix3();
@@ -173,9 +198,9 @@ function buildAutoSkinnedHumanoid(model, box, size, center, H, cfg) {
   for (const srcMesh of sourceMeshes) {
     const srcGeo = srcMesh.geometry;
     const posAttr = srcGeo?.attributes?.position;
-    if (!posAttr || posAttr.itemSize !== 3 || !Number.isInteger(posAttr.count) || posAttr.count <= 0) return null;
+    if (!posAttr || posAttr.itemSize !== 3 || !Number.isInteger(posAttr.count) || posAttr.count <= 0) return discardRig();
     const mats = Array.isArray(srcMesh.material) ? srcMesh.material : [srcMesh.material];
-    if (!mats.length || !mats.every(m => typeof m?.clone === 'function')) return null;
+    if (!mats.length || !mats.every(m => typeof m?.clone === 'function')) return discardRig();
 
     // Bake mesh world matrix + canonical height scaling into crisp Float32 buffers
     // (Eliminates KHR_mesh_quantization skinning issues while keeping 100% of UVs & indices intact!)
@@ -195,14 +220,14 @@ function buildAutoSkinnedHumanoid(model, box, size, center, H, cfg) {
       const x = tmpPos.x;
       const y = tmpPos.y;
       const z = tmpPos.z;
-      if (!finiteFloat(x) || !finiteFloat(y) || !finiteFloat(z)) return null;
+      if (!finiteFloat(x) || !finiteFloat(y) || !finiteFloat(z)) return discardRig();
       newPos[i * 3] = x;
       newPos[i * 3 + 1] = y;
       newPos[i * 3 + 2] = z;
 
       if (srcNorm && newNorm) {
         tmpNorm.fromBufferAttribute(srcNorm, i).applyMatrix3(normalMat).normalize();
-        if (!finiteFloat(tmpNorm.x) || !finiteFloat(tmpNorm.y) || !finiteFloat(tmpNorm.z)) return null;
+        if (!finiteFloat(tmpNorm.x) || !finiteFloat(tmpNorm.y) || !finiteFloat(tmpNorm.z)) return discardRig();
         newNorm[i * 3] = tmpNorm.x;
         newNorm[i * 3 + 1] = tmpNorm.y;
         newNorm[i * 3 + 2] = tmpNorm.z;
@@ -255,7 +280,7 @@ function buildAutoSkinnedHumanoid(model, box, size, center, H, cfg) {
       }
 
       const sum = w0 + w1 + w2 + w3;
-      if (!Number.isFinite(sum) || sum <= 0) return null;
+      if (!Number.isFinite(sum) || sum <= 0) return discardRig();
       skinIndices[i * 4]     = b0;
       skinIndices[i * 4 + 1] = b1;
       skinIndices[i * 4 + 2] = b2;
@@ -292,7 +317,7 @@ function buildAutoSkinnedHumanoid(model, box, size, center, H, cfg) {
     rootGroup.add(skMesh);
   }
 
-  if (!primaryMaterial) return null;
+  if (!primaryMaterial) return discardRig();
 
   // Natural rest-pose & animation controller usable by BOTH Town World and Boss Arena!
   const baseHipsY = 0.50 * H;
@@ -404,6 +429,10 @@ export async function loadSmartGlb(filename, { targetHeight = 1.72, role = 'play
       `./models/${filename}?v=${ASSET_VER}`,
       (gltf) => {
         const model = gltf.scene;
+        const discard = () => {
+          disposeObject(model);
+          resolve(null);
+        };
         model.updateMatrixWorld(true);
 
         const box = new THREE.Box3().setFromObject(model);
@@ -411,7 +440,7 @@ export async function loadSmartGlb(filename, { targetHeight = 1.72, role = 'play
         const center = new THREE.Vector3();
         box.getSize(size);
         box.getCenter(center);
-        if (![size.x, size.y, size.z, center.x, center.y, center.z, box.min.y].every(finiteFloat)) return resolve(null);
+        if (![size.x, size.y, size.z, center.x, center.y, center.z, box.min.y].every(finiteFloat)) return discard();
 
         let hasNativeSkin = false;
         let nativeRightHandBone = null;
@@ -424,9 +453,10 @@ export async function loadSmartGlb(filename, { targetHeight = 1.72, role = 'play
 
         // If this is an unrigged A-pose humanoid character, convert into a real 9-bone GPU SkinnedMesh!
         if (!hasNativeSkin && cfg.autoRig && enableAutoRig) {
-          if (size.y <= 0.001) return resolve(null);
+          if (size.y <= 0.001) return discard();
           const rigged = buildAutoSkinnedHumanoid(model, box, size, center, targetHeight, cfg);
-          if (!rigged) return resolve(null);
+          if (!rigged) return discard();
+          disposeObject(model, { textures: false });
           resolve({
             group: rigged.group,
             model: rigged.group,
