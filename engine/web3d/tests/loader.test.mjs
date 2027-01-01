@@ -139,3 +139,24 @@ test('conversion only retains maps actually used in the new rig', async () => {
   assert.equal(rig.material.map, keep);
   assert.deepEqual(disposed, ['discard']);
 });
+
+test('a throwing clone releases even the unfinished mesh and resolves null', async () => {
+  const { mesh } = model();
+  const disposed = [];
+  mesh.geometry.dispose = () => disposed.push('geometry');
+  mesh.material = [
+    { clone() { return { dispose() { disposed.push('clone'); } }; } },
+    { clone() { throw new Error('bad material'); }, dispose() { disposed.push('original'); } }
+  ];
+  assert.equal(await loadSmartGlb(valid), null);
+  assert.deepEqual(disposed.sort(), ['clone', 'geometry', 'original']);
+});
+
+test('an exception before rigging discards the source and resolves null', async () => {
+  const { mesh, scene } = model();
+  let disposed = 0;
+  mesh.geometry.dispose = () => disposed++;
+  scene.updateMatrixWorld = () => { throw new Error('bad transform'); };
+  assert.equal(await loadSmartGlb(valid), null);
+  assert.equal(disposed, 1);
+});
