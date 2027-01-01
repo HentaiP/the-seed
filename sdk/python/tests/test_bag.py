@@ -1478,6 +1478,23 @@ class SaveTests(BagCase):
         self.on("zone-a", accept=True)
         self.assertEqual(self.on("zone-a").world.bag, {"money": 400, "items": {}, "once": ["zone-a/return_oil", "zone-a/lit_wage"]})
 
+    def test_deferred_search_keeps_the_reward_pending_across_a_write(self):
+        self.stock_up([SELL])
+        self.on("zone-a", deal([], (), ["lantern_lit"]), shop("燈亮了。", ()), lines=["我點亮燈籠。"], start=True)
+        original = self.index()["bag"]
+        self.stock_up([{**PAID, "gets": {"pearl": 1}},
+                       {"id": "return_shell", "name": "交還信物", "flag": "keepsake_received", "gives": {"pearl": 1}}])
+        self.read()
+        flags = {"zone-a": {"lantern_lit"}}
+        with mock.patch("theseed.world.bag._SEARCH_STEPS", 0):
+            self.assertIs(SharedWorld._bag_now(original, self.zones, flags, flags), original)
+        with mock.patch("theseed.world.bag._SEARCH_STATES", 0):
+            self.assertEqual(self.on("zone-a", accept=True).world.bag, original)
+            self.assertEqual(self.index()["bag"], original)
+        now = self.on("zone-a").world.bag
+        self.assertEqual((now["made_up"], now["once"]), ({"pearl": 1}, ["zone-a/lit_wage"]))
+        self.assertEqual(self.on("zone-a").world.bag, now)
+
     def test_no_replacement_when_another_zone_excludes_the_delivery(self):
         give = {"id": "return_shell", "name": "交還信物", "flag": "keepsake_received", "gives": {"pearl": 1}}
         self.stock_up([{**PAID, "gets": {"pearl": 1}}, give])
@@ -4333,6 +4350,23 @@ class SharedBagTests(BagCase):
         w = SharedWorld.open(self.zones, self.save_dir, memory=False, pack_lock=self.lock, accept_pack_change=True)
         self.addCleanup(w.close)
         return w
+
+    def test_deferred_multiplayer_reward_is_not_consumed_by_a_turn(self):
+        given = {"id": "shell_given", "name": "老船家的信物", "flag": "keepsake_received", "gets": {"pearl": 2}}
+        shown = {"id": "shell_shown", "name": "把信物給人看", "flag": "keepsake_shown", "gives": {"pearl": 2}}
+        w = self.world(trades=[OIL])
+        w.act("alice", "我收下信物。", script({**plan("收下信物", (), ["keepsake_received"]), "trade": []}, shop("信物有點涼。", ())))
+        w = self.reopened(w, [given, OIL], [shown])
+        with mock.patch("theseed.world.bag._SEARCH_STEPS", 0):
+            turn = w.act("alice", "我走走。", script({**plan("走走"), "trade": []}, shop(SCENES[0], ())))
+            self.assertEqual((turn.status, turn.made_up), ("committed", ""))
+            self.assertEqual(w.players["alice"].living["bag"]["once"], [])
+        w = self.reopened(w, [given, OIL], [shown])
+        turn = w.act("alice", "我看看海。", script({**plan("看看海"), "trade": []}, shop(SCENES[1], ())))
+        self.assertEqual(turn.made_up, "灰珠 2 個")
+        w = self.reopened(w, [given, OIL], [shown])
+        self.assertEqual(w.players["alice"].living["bag"]["once"], ["zone-a/shell_given"])
+        self.assertEqual(self.has(w.players["alice"]), (400, {"oil": 1, "pearl": 2}))
 
     def test_a_trade_written_for_a_quest_later_is_made_up_for_too_and_each_once(self):
         """The count was there already; then the author has the quest give, and ask for, a thing."""

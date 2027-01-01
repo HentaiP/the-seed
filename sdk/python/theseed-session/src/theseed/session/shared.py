@@ -1966,6 +1966,8 @@ class SharedWorld:
         # Views may hold a host lock that commit_check needs under _state_lock. Only copy or replace
         # player references under this leaf lock; never wait for the world, a callback or I/O here.
         self._roster_lock = threading.Lock()
+        self._read_roster = None
+        self._bag_reads = {}
         #: zone id -> a World of the zone with no flags, for `_zone_as_seen` alone; as old as this object, as its zones are
         self._bare_zones: dict[str, World] = {}
         #: the zones with an NPC who waits for a flag
@@ -2622,6 +2624,7 @@ class SharedWorld:
             if player_id in self.players and not (state.older and self.players[player_id].older):
                 with self._roster_lock:
                     self.players[player_id] = state
+                    self._invalidate_reads()
             if not state.older:
                 self.unmigrated.discard(player_id)
             self._unsettled.discard(player_id)
@@ -2677,7 +2680,7 @@ class SharedWorld:
         and again."""
         if layer is None:
             layer = self.committed_view().layer
-        return speakable(self._zone_as_seen(state.zone_id, state, layer))
+        return speakable(self._zone_as_seen(state.zone_id, state, layer, self._living_of(state, layer, state.zone_id, None)))
 
     def _world_of(self, zone, minute: int = 0) -> World:
         """A zone at a minute of this world's clock."""
@@ -2696,7 +2699,7 @@ class SharedWorld:
         day, or that an event brings, goes over the one drawn.)"""
         return self.zone_now(zone_id, layer)
 
-    def _zone_as_seen(self, zone_id: str, state: PlayerState, layer: WorldLayer) -> World:
+    def _zone_as_seen(self, zone_id: str, state: PlayerState, layer: WorldLayer, living=None) -> World:
         """A zone with the flags that hold in it for one player: to be asked, never played."""
         bare = self._bare_zones.get(zone_id)
         if bare is None:                          # (two at once make it twice, alike)
@@ -2705,22 +2708,30 @@ class SharedWorld:
         zone.flags = set(layer.world_flags.get(zone_id, ())) | set(state.personal_flags.get(zone_id, ()))
         zone.shared_flags = set(layer.shared_flags) | set(state.shared_flags)
         zone.minute = layer.minute
-        zone.hold_living(self._living_of(state, layer, zone_id))
+        zone.hold_living(self._living_of(state, layer, zone_id) if living is None else living)
         return zone
 
-    def fight_of(self, state: PlayerState, layer: WorldLayer | None = None) -> dict | None:
+    def in_fight(self, state: PlayerState) -> bool:
+        """Only the saved fight and the pack decide this, not a prospective reward."""
+        if "fight" not in state.living:
+            return False
+        zone = copy.copy(self._worlds[state.zone_id])
+        zone.fight = state.living["fight"]
+        return zone.fighting() is not None
+
+    def fight_of(self, state: PlayerState, layer: WorldLayer | None = None, living=None) -> dict | None:
         """The fight a player is in, as a page may show it (`theseed.session.fighting.view`), or None; `state` and `layer` as the caller read them."""
         if "fight" not in state.living:
             return None
-        return fighting.view(self._zone_as_seen(state.zone_id, state, layer or self.layer))
+        return fighting.view(self._zone_as_seen(state.zone_id, state, layer or self.layer, living))
 
-    def hunts_of(self, state: PlayerState, layer: WorldLayer | None = None) -> list[dict] | None:
+    def hunts_of(self, state: PlayerState, layer: WorldLayer | None = None, living=None) -> list[dict] | None:
         """Whom a player may fight in a scene now, as a page may show it (`theseed.session.hunting.shown`); None in a zone where nobody can be fought."""
-        return hunting.shown(self._zone_for(state, layer or self.layer, None)) if self.zones[state.zone_id].foes else None
+        return hunting.shown(self._zone_for(state, layer or self.layer, None, living)) if self.zones[state.zone_id].foes else None
 
-    def quarry(self, state: PlayerState, name: str, layer: WorldLayer | None = None) -> "hunting.Quarry | None":
+    def quarry(self, state: PlayerState, name: str, layer: WorldLayer | None = None, living=None) -> "hunting.Quarry | None":
         """The one of them who is called `name`, for a host that is to say later that they were beaten (`hunted`)."""
-        return hunting.quarry(self._zone_for(state, layer or self.layer, None)).get(name)
+        return hunting.quarry(self._zone_for(state, layer or self.layer, None, living)).get(name)
 
     def hunted(self, player_id: str, zone_id: str, foe_id: str, seed: int, known=None) -> dict | None:
         """The player has beaten a foe of that zone in a scene: they are given what it leaves (`hunting.left_by`), and what that was is told as of a
@@ -2778,11 +2789,15 @@ class SharedWorld:
             return None if bag is had else (bag, {})
         return self._bag_changed(player_id, over) is not None
 
-    def on_the_road(self, state: PlayerState, layer: WorldLayer | None = None) -> dict | None:
+    def last_rest(self, state: PlayerState, layer: WorldLayer):
+        # A catch-up only changes items, never which night a player spent.
+        return night(self._inns, state.living[BAG_KEY], layer.minute) if BAG_KEY in state.living else None
+
+    def on_the_road(self, state: PlayerState, layer: WorldLayer | None = None, living=None) -> dict | None:
         """What a scene may know of what a player has with them, by names and numbers: `potion`, the first thing of the pack that heals of those they have (else the first
         there is, with none `left`; None: nothing heals); `hand`, what they hold ("": nothing; None: the pack has no weapons); `rest`, with whom they slept last ("": the pack names nobody) and
         for how many minutes of theirs more it does them good (0: no more; None: nowhere yet), and a mark of that `night`. None in a world that keeps no count."""
-        world = self._zone_as_seen(state.zone_id, state, layer or self.layer)
+        world = self._zone_as_seen(state.zone_id, state, layer or self.layer, living)
         items, bag = world.zone.items, world.bag
         if items is None:
             return None
@@ -2795,15 +2810,15 @@ class SharedWorld:
         return {"potion": {"name": heals[0].name, "left": has(bag, heals[0].id), "heals": heals[0].heals} if heals else None,
                 "hand": held.name if held is not None else "" if any(item.weapon is not None for item in items.values()) else None, "rest": rest}
 
-    def fight_choices(self, state: PlayerState) -> list[str]:
-        return fighting.alternatives(self._zone_for(state, self.layer, None))
+    def fight_choices(self, state: PlayerState, layer=None, living=None) -> list[str]:
+        return fighting.alternatives(self._zone_for(state, layer or self.layer, None, living))
 
-    def fight_turn(self, state: PlayerState, line: str) -> str | None:
+    def fight_turn(self, state: PlayerState, line: str, layer=None, living=None) -> str | None:
         """Whether a line of a player is a turn that needs no place among those who wait for a model: a turn of a fight ("model" when a writer is to tell
         it, "engine" when the engine does), or a drink nobody needs ("engine"). For an unclear combat order, why not (`fighting.NO_ROUND`); None for any other. Nothing is played."""
         if not self._heals and not self.zones[state.zone_id].foes:
             return None
-        world = self._zone_for(state, self.layer, None)
+        world = self._zone_for(state, layer or self.layer, None, living)
         on = world.fighting()
         if on is None:
             if world.foes and fighting.begins(world, line) is not None:
@@ -2819,12 +2834,12 @@ class SharedWorld:
         wants = self.fight_written != "none" and (done.end is not None or self.fight_written == "turns" and fighting.turning(on[0], done, on[1], hero))
         return "model" if wants else "engine"
 
-    def _zone_for(self, state: PlayerState, layer: WorldLayer, txn: "_TurnTxn | None") -> "_SharedZoneWorld":
+    def _zone_for(self, state: PlayerState, layer: WorldLayer, txn: "_TurnTxn | None", living=None) -> "_SharedZoneWorld":
         """A player's zone as a turn of theirs has it, by these two layers."""
         world = _SharedZoneWorld(self.zones[state.zone_id], seed=self.seed, layer=layer, player=state, txn=txn,
                                  world_pairs=self._world_pairs, ref_scopes=self._ref_scopes,
                                  player_pairs=self._player_pairs, away=functools.partial(self._away, state),
-                                 living=self._living_of(state, layer, state.zone_id, txn.helpers if txn else ...))
+                                 living=living if living is not None else self._living_of(state, layer, state.zone_id, txn.helpers if txn else ...))
         self._paced(world)
         return world
 
@@ -2832,7 +2847,7 @@ class SharedWorld:
         """What the NPCs of any zone are called who do not appear to the player yet, by these two layers (RFC-0004 §2.4: whom the
         opening card keeps back too), and those who have left."""
         zones = [(zone.zone.npcs, zone.ref_is_set, zid == state.zone_id) for zid in dict.fromkeys((*self._gated, state.zone_id))
-                 for zone in [self._zone_as_seen(zid, state, layer)]]
+                 for zone in [self._zone_as_seen(zid, state, layer, {})]]
         return names_absent(zones), names_gone(zones)
 
     def _write_accepted(self, players: list[PlayerState], before: dict) -> None:
@@ -2897,6 +2912,7 @@ class SharedWorld:
         new.older = False
         with self._roster_lock:
             self.players[new.player_id] = new
+            self._invalidate_reads()
         self._unsettled.discard(new.player_id)
         self.unmigrated.discard(new.player_id)
         self._uncommitted.discard(new.player_id)
@@ -3043,6 +3059,7 @@ class SharedWorld:
         self._unsettled.discard(state.player_id)
         with self._roster_lock:
             self.players[state.player_id] = state
+            self._invalidate_reads()
         self._whose[state.player_id] = object()
         self._player_locks.setdefault(state.player_id, self._removed_locks.get(state.player_id) or threading.Lock())
         if left:
@@ -3082,10 +3099,58 @@ class SharedWorld:
         held = {zid: set(personal.get(zid, ())) | set(layer.world_flags.get(zid, ())) for zid in {*personal, *layer.world_flags}}
         return held if all_theirs else personal, held
 
+    def _invalidate_reads(self):
+        # Under _roster_lock. Player writes (including moves and resets)
+        # can change who can help without changing the world version.
+        self._read_roster = None
+        self._bag_reads.clear()
+
+    def bag_reader(self, state: PlayerState, layer: WorldLayer, prior: PlayerState | None = None):
+        """Capture a read-only preview under the host lock; call it after releasing that lock.
+        Use the pre-save helper with a pre-save layer even if the writer has just installed its player.
+        The host and turns replace layers rather than mutating them. Cache only the latest read per
+        player and share one roster tuple, never a per-player copy of the whole roster."""
+        if not self._pending_bag(state):
+            return None
+        with self._roster_lock:
+            old = self._bag_reads.get(state.player_id)
+            if old and old[0] is state and old[1] is layer and old[2] is prior:
+                return old[3]
+            if self._read_roster is None:
+                self._read_roster = tuple(self.players.values())
+            roster = self._read_roster
+            lock = threading.Lock()
+            result = None
+
+            def helpers():
+                for player in roster:
+                    if player.player_id != state.player_id:
+                        p = prior if prior and player.player_id == prior.player_id else player
+                        yield p.personal_flags, p.zone_id, p.living.get("fight")
+
+            def read():
+                nonlocal result
+                # Only readers of this exact preview wait on each other.
+                with lock:
+                    if result is None:
+                        result = self._living_of(state, layer, state.zone_id, helpers())
+                    return result
+
+            self._bag_reads[state.player_id] = state, layer, prior, read
+            return read
+
+    def current_reader(self, state: PlayerState, read) -> bool:
+        with self._roster_lock:
+            entry = self._bag_reads.get(state.player_id)
+            return entry is not None and entry[3] is read
+
+    def _pending_bag(self, state: PlayerState):
+        bag = state.living.get(BAG_KEY)
+        return bool(state.personal_flags and pending_trades(self.zones, state.personal_flags, set(bag["once"]) if bag else set()))
+
     def _bag_helpers(self, state: PlayerState):
         """Capture immutable player references with the layer, only for pending rewards."""
-        bag = state.living.get(BAG_KEY)
-        if not state.personal_flags or not pending_trades(self.zones, state.personal_flags, set(bag["once"]) if bag else set()):
+        if not self._pending_bag(state):
             return None
         with self._roster_lock:
             players = tuple(self.players.values())
@@ -3104,13 +3169,15 @@ class SharedWorld:
             living[BAG_KEY] = bag
         return living
 
-    def bag_of(self, state: PlayerState, layer: WorldLayer | None = None) -> dict | None:
+    def bag_of(self, state: PlayerState, layer: WorldLayer | None = None, living=None) -> dict | None:
         """What a player has, as they are shown it (`theseed.world.bag.listed`); None in a world that keeps no count. One whose file was
         written before anybody counted, or before the pack had a trade for a quest they are in, has what is made up for them
         (`_bag_now`): their next turn writes it."""
         zone = self.zones[state.zone_id]
         if zone.items is None:
             return None
+        if living is not None:
+            return listed(zone, living[BAG_KEY])
         if layer is None:
             with self._state_lock:
                 layer, helpers = self.layer, self._bag_helpers(state)
@@ -3251,6 +3318,7 @@ class SharedWorld:
         self._uncommitted.discard(player_id)
         with self._roster_lock:
             self.players.pop(player_id, None)
+            self._invalidate_reads()
         self._told_lately.pop(player_id, None)
         self._whose.pop(player_id, None)
         self.removing.discard(player_id)

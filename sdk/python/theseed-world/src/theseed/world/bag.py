@@ -12,12 +12,14 @@ from __future__ import annotations
 
 import hashlib
 import re
+from bisect import bisect_right
 from collections import Counter
 from dataclasses import replace
 from functools import cache
 from typing import NamedTuple
 
 from theseed.core.ids import NAME_RE
+from theseed.core.numeric import MAX_NUMBER
 from theseed.core.text import as_read, names_of, tells_of
 from theseed.core.types import asked_holds
 from theseed.pack.trades import MAX_MONEY, MONEY, mentions, name_words
@@ -27,6 +29,32 @@ from .pack import PackZonesError, zones_of_pack
 
 #: more than any count may be, whatever a pack said when it was saved
 _MOST = 2 ** 53
+
+
+# One allowance for the whole migration, not one per candidate, helper or
+# recursive date calculation. Bound queued paths as well as visited states.
+_SEARCH_STATES = 65_536
+_SEARCH_STEPS = 2_000_000
+
+
+class _Deferred(Exception):
+    pass
+
+
+class _Search:
+    def __init__(self):
+        self.states = _SEARCH_STATES
+        self.steps = _SEARCH_STEPS
+
+    def step(self, count=1):
+        self.steps -= count
+        if self.steps < 0:
+            raise _Deferred
+
+    def queue(self):
+        self.states -= 1
+        if self.states < 0:
+            raise _Deferred
 
 
 class Dealt(NamedTuple):
@@ -104,7 +132,13 @@ def caught_up(bag: dict | None, zones: dict, theirs: dict, held: dict, *, partia
         had.update(trade.gets)
         had.subtract(trade.gives)
     wanted: dict[str, int] = {}
-    for trade in _deliveries(zones, held, multiplayer, dict(fights), helpers, done, dict(events)):
+    try:
+        deliveries = _deliveries(zones, held, multiplayer, dict(fights), helpers, done, dict(events))
+    except _Deferred:
+        # Incomplete evidence is not a refusal. Keep even partial advances
+        # intact and retry against the next save/pack; never consume once.
+        return bag
+    for trade in deliveries:
         for key, n in trade.gives.items():
             wanted[key] = wanted.get(key, 0) + n
     # Until the whole pack is known, count what was made up, not the trade: another zone may need the rest.
@@ -147,7 +181,7 @@ def _first_window(start, step, period, width):
         return ((skips + 1) * period - start + step - 1) // step
 
 
-def _intersections(clocks, lengths, cut):
+def _intersections(clocks, lengths, cut, budget):
     """First phase edges and pairwise intersections, including shifted deadlines."""
     windows = {}
     for clock in clocks:
@@ -155,6 +189,7 @@ def _intersections(clocks, lengths, cut):
         boundaries = windows.setdefault(period, set())
         edge = 0
         for minutes in clock:
+            budget.step(1 + len(lengths.get(period, ())))
             boundaries.add(edge)
             for length in lengths.get(period, ()):
                 boundaries.update(((edge - length) % period, (edge - length + 1) % period))
@@ -166,6 +201,7 @@ def _intersections(clocks, lengths, cut):
         for period, boundaries in windows.items():
             if step == period:
                 continue
+            budget.step(len(edges) * len(boundaries))
             ordered = sorted(boundaries)
             for edge in edges:
                 at = cut + (edge - cut) % step
@@ -190,6 +226,7 @@ def _deliveries(zones: dict, held: dict, multiplayer: bool, fights: dict, helper
     """A future world flag may come from another player. Even an exported player flag is still personal."""
     from .state import Reader, World, names_absent, player_layer_pairs, world_layer_pairs
 
+    budget = _Search()
     worlds = {zid: World(zone) for zid, zone in zones.items()}
     pairs, personal = world_layer_pairs(worlds), player_layer_pairs(worlds)
     unknown = {ref for ref, owner in next(iter(worlds.values())).shared_declared.items() if owner not in worlds}
@@ -208,6 +245,7 @@ def _deliveries(zones: dict, held: dict, multiplayer: bool, fights: dict, helper
         while True:
             changed = False
             for zid, world in worlds.items():
+                budget.step(1 + len(world.rules) + len(possible[zid]))
                 new = world.settable_flags(later=True) - possible[zid]
                 if new:
                     changed = True
@@ -227,6 +265,7 @@ def _deliveries(zones: dict, held: dict, multiplayer: bool, fights: dict, helper
         # Keep a newcomer and one representative per history. A second identical fighter can help the first.
         histories = {(frozenset(), None): ({}, {})}
         for flags, zone, fight in helpers:
+            budget.step(1 + sum(map(len, flags.values())))
             progress = frozenset((zid, f) for zid, fs in flags.items() for f in fs)
             battle = None
             if fight is not None:
@@ -294,6 +333,7 @@ def _deliveries(zones: dict, held: dict, multiplayer: bool, fights: dict, helper
 
     def open_deliveries():
         for zid, world in worlds.items():
+            budget.step(1 + len(world.rules) + len(world.trades))
             flags = world.settable_flags(later=True)
             for trade in world.trades.values():
                 if not trade.gives or _already_dealt(world, trade, done):
@@ -358,12 +398,20 @@ def _deliveries(zones: dict, held: dict, multiplayer: bool, fights: dict, helper
         return preview
 
     @cache
+    def automatic(z, key):
+        # No save clock can reach a later date. This only rules out the
+        # automatic start; moves() still tries a manual start at this minute.
+        event = worlds[z].events[key]
+        return (not event.repeatable and event.starts is not None
+                and event.starts.from_day <= 1 + MAX_NUMBER // worlds[z].cycle_minutes())
+
+    @cache
     def contenders(z, key):
         # Only an automatic start still ahead can be delayed by occupying the
         # zone. Track competitors as runs so waits, stops and credit apply too.
         saved = settled(z)
         event = worlds[z].events[key]
-        if (saved is None or not event.starts or event.repeatable or key in saved.past
+        if (saved is None or not automatic(z, key) or key in saved.past
                 or saved.event and saved.event["id"] == key):
             return (event,)
         return tuple(e for e in saved.events.values() if e.repeatable or e.id not in saved.past)
@@ -418,6 +466,7 @@ def _deliveries(zones: dict, held: dict, multiplayer: bool, fights: dict, helper
         ends, exits = set(), set()
         for i, stage in enumerate(stages):
             starts = arrivals[stage.id]
+            budget.step(1 + len(starts))
             # An active stage has a fixed expiry. Only immediate transitions
             # can move its successors' deadlines with the chosen action time.
             times = set() if stage.id == current else {start + stage.minutes for start in starts}
@@ -442,19 +491,22 @@ def _deliveries(zones: dict, held: dict, multiplayer: bool, fights: dict, helper
         # Fold each possible intermediate once, merging equal minute offsets
         # instead of permuting events. Only moves/settle_runs authorize starts.
         def shifted(times, offsets):
+            budget.step(1 + len(times) * len(offsets))
             if period:
                 return {(t + d) % period for t in times for d in offsets}
             return {t + d for t in times for d in offsets if t + d <= limit}
 
         pending = {k: deadlines(z, k) for k in keys}
+        budget.step(1 + sum(len(edges) for edges, _ in pending.values()))
         lengths = set().union(*(edges for edges, _ in pending.values()))
         if active:
             edges, exits = deadlines(z, *active)
             lengths.update(edges)
-        auto = {k: e.rest_minutes for k in keys if (e := worlds[z].events[k]).starts and not e.repeatable}
+        auto = {k: worlds[z].events[k].rest_minutes for k in keys if automatic(z, k)}
         for key, rest in auto.items():
             # In an idle zone any first event can be started manually.
             # Track sums without that first event separately until it is chosen.
+            budget.step(1 + (len(exits) if active else 0))
             before = set(exits) if active else set()
             tail = set() if active else {0}
             for other, (_, ends) in pending.items():
@@ -462,6 +514,7 @@ def _deliveries(zones: dict, held: dict, multiplayer: bool, fights: dict, helper
                     continue
                 first = shifted(tail, ends)
                 if other in auto:
+                    budget.step(len(ends))
                     offsets = {auto[other] + end for end in ends}
                     before |= shifted(before, offsets)
                     tail |= shifted(tail, offsets)
@@ -477,12 +530,13 @@ def _deliveries(zones: dict, held: dict, multiplayer: bool, fights: dict, helper
         # not every intervening day. A late start can outlast a phase.
         w = worlds[z]
         day = w.cycle_minutes()
+        budget.step(1 + len(keys))
         cuts = {first}
         phased = None
         for key in keys:
             event = w.events[key]
             starts = event.starts
-            if starts and not event.repeatable:
+            if automatic(z, key):
                 cooled = first if rested is None else max(first, rested + event.rest_minutes)
                 ready = max(cooled, (starts.from_day - 1) * day)
                 if until is None or ready < until:
@@ -498,6 +552,7 @@ def _deliveries(zones: dict, held: dict, multiplayer: bool, fights: dict, helper
             cuts.add(until - day)
         edges = set(cuts)
         if phased is not None:
+            budget.step(len(cuts) * len(w.phases))
             for cut in cuts:
                 if cut < phased:
                     continue
@@ -508,6 +563,7 @@ def _deliveries(zones: dict, held: dict, multiplayer: bool, fights: dict, helper
         if until is not None:
             cuts.add(until)
         for clock in clocks:
+            budget.step(len(clock) * len(cuts))
             period = sum(clock)
             for cut in cuts:
                 base = cut - cut % period
@@ -523,6 +579,7 @@ def _deliveries(zones: dict, held: dict, multiplayer: bool, fights: dict, helper
         shifts = {period: linked_deadlines(z, keys, active, period=period) for period in periods}
         if lengths:
             # The event is no longer active on the minute of expiry.
+            budget.step(len(edges) * (1 + len(lengths)))
             for t in tuple(edges):
                 edges.add(t - 1)
                 for length in lengths:
@@ -534,8 +591,8 @@ def _deliveries(zones: dict, held: dict, multiplayer: bool, fights: dict, helper
             if phased is not None and cut >= phased:
                 relevant = clocks | {tuple(p.minutes for p in w.phases)}
             if any(shifts.values()) or len(relevant) > 1:
-                edges.update(_intersections(relevant, shifts, cut))
-        return sorted(t for t in edges if first < t and (until is None or t < until))
+                edges.update(_intersections(relevant, shifts, cut, budget))
+        return sorted(t for t in edges if first < t <= MAX_NUMBER and (until is None or t < until))
 
     def pending_events(wanted, runs):
         return wanted - {(r.zone, r.key) for r in runs
@@ -553,7 +610,7 @@ def _deliveries(zones: dict, held: dict, multiplayer: bool, fights: dict, helper
             w = worlds[z]
             event = w.events[key]
             # Repeating events have no counts or flag transitions and can reopen.
-            if event.repeatable or not event.starts:
+            if not automatic(z, key):
                 continue
             at = minutes[z]
             if _begins(w, event, at, last_end(z, runs)) != at:
@@ -582,10 +639,10 @@ def _deliveries(zones: dict, held: dict, multiplayer: bool, fights: dict, helper
                 first = max(first, run.since)
                 until = run.since + stage_of(worlds[z].events[run.key], run.stage).minutes
             active = (busy[z].key, busy[z].stage) if z in busy else None
-            for at in moments(z, keys, end, first, until, cycles.get(z, frozenset()), active):
-                if at > minute:
-                    waits[z] = at
-                    break
+            times = moments(z, keys, end, first, until, cycles.get(z, frozenset()), active)
+            i = bisect_right(times, minute)
+            if i < len(times):
+                waits[z] = times[i]
         for z, key in pending:
             if z not in busy:
                 rest = frozenset(r for r in runs if (r.zone, r.key) != (z, key))
@@ -600,10 +657,11 @@ def _deliveries(zones: dict, held: dict, multiplayer: bool, fights: dict, helper
             rest = runs - {run}
             at = run.since + stage.minutes
             later = minutes | {run.zone: at}
-            if stage.next is None:
-                yield rest | {_EventRun(run.zone, run.key, None, ended=at)}, later
-            else:
-                yield rest | {run._replace(stage=stage.next, since=at)}, later
+            if at <= MAX_NUMBER:
+                if stage.next is None:
+                    yield rest | {_EventRun(run.zone, run.key, None, ended=at)}, later
+                else:
+                    yield rest | {run._replace(stage=stage.next, since=at)}, later
             if closing := _closing_after(stages, i):
                 yield rest | {run._replace(stage=closing, stopped=True, since=minutes[run.zone])}, minutes
             else:
@@ -684,6 +742,7 @@ def _deliveries(zones: dict, held: dict, multiplayer: bool, fights: dict, helper
         else:
             pending.append((zid, trade.flag))
         while pending:
+            budget.step()
             z, flag = pending.pop()
             if (z, flag) in needed or flag not in upper.get(z, ()):
                 continue
@@ -741,7 +800,7 @@ def _deliveries(zones: dict, held: dict, multiplayer: bool, fights: dict, helper
         @cache
         def limits(z, keys):
             w = worlds[z]
-            auto = [w.events[k] for k in keys if w.events[k].starts and not w.events[k].repeatable]
+            auto = [w.events[k] for k in keys if automatic(z, k)]
             day = w.cycle_minutes()
             periods = {sum(clock) for clock in cycles.get(z, ())}
             if any(e.starts.phases for e in auto):
@@ -768,12 +827,14 @@ def _deliveries(zones: dict, held: dict, multiplayer: bool, fights: dict, helper
             return {z: clock for z, clock in cycles.items()
                     if any(key[0] == z and names and key not in gained for key, names in limited.items())}
 
+        budget.queue()
         paths = [(frozenset(), frozenset(solo.items()) & needed, frozenset(initial(wanted)), clocks, clocks)]
         seen = set()
         while paths:
             # A new flag may require another cycle. Waiting alone must not
             # restart the window and enumerate every day up to a distant date.
             gained, started, runs, minutes, origins = paths.pop()
+            budget.step(1 + len(gained) + len(runs) + len(wanted) + len(needed))
             current = {z: set(held.get(z, ())) for z in active}
             for z, flag in gained:
                 current[z].add(flag)
@@ -806,8 +867,9 @@ def _deliveries(zones: dict, held: dict, multiplayer: bool, fights: dict, helper
             # action consumes that opportunity; a fresh encounter must qualify again.
             battles = started | {(z, foe.wins) for z in active for foe in worlds[z].foes.values()
                                  if (z, foe.wins) in needed and worlds[z]._foe_flags(foe, later=True)}
-            paths.extend((gained, started, step, times, origins)
-                         for step, times in moves(pending, runs, minutes, waiting_clocks(gained), origins))
+            for step, times in moves(pending, runs, minutes, waiting_clocks(gained), origins):
+                budget.queue()
+                paths.append((gained, started, step, times, origins))
             if gained not in remaining:
                 remaining[gained] = dependencies(zid, trade, current)[0]
             for z, flag in remaining[gained]:
@@ -820,6 +882,7 @@ def _deliveries(zones: dict, held: dict, multiplayer: bool, fights: dict, helper
                     continue
                 if (z, flag) == (zid, trade.flag):
                     return True
+                budget.queue()
                 paths.append((gained | {(z, flag)}, frozenset(pair for pair in battles if pair[0] != z),
                               credit(runs, z, flag), minutes, minutes))
         return False

@@ -1312,7 +1312,8 @@ class PlayService:
     service lock; so nothing here calls into the world while holding the service lock: no `committed_mark`,
     `committed_layer`, `settle_player`, `act`, `enter`, `add_player`, `remove_player`, `trim_history` or `close` under
     `self.lock`.
-    What is read of the world under the service lock is its `players` mapping alone (a dict lookup, no lock).
+    Under the service lock read replaced player/world references only. The roster leaf lock protects snapshot
+    references and preview lookup, never the preview computation or a wait for another reader.
     `names_lock` comes before all of them (the world never takes it); `erasure_lock` (the erasure log and the generation:
     their writes, whole) comes after all of them; `ModelCalls.cond` is a leaf (nothing is taken while holding it)."""
 
@@ -3329,17 +3330,26 @@ class PlayService:
         character's name, the view, and with `play.loop` what they hold), for those of `asked` (player id, session hash) whose session still lets a member with
         a character in; the others are left out. It reads under the lock and changes nothing, not even when a session was
         used last."""
-        out = {}
+        out, hands = {}, {}
         with self.lock:
             now = self.now()
+            world = self.world
+            prior = self._prior_player() if self.cfg.loop else None
+            layer = self._committed_world() if self.cfg.loop and world is not None else None
             for pid, key in asked:
                 session, rec = self._session_of(key, now), self.players.get(pid)
                 state = self.world.players.get(pid) if self.world is not None else None
                 if session is None or session.get("revoked") or session.get("player_id") != pid or rec is None \
                         or not rec.get("member") or rec.get("character") is None or state is None:
                     continue
-                out[key] = (state.zone_id, rec["character"]["name"], self._view_of(pid, key),
-                            *(((self.world.on_the_road(state) or {}).get("hand"),) if self.cfg.loop else ()))
+                if prior is not None and prior.player_id == pid:
+                    state = prior
+                out[key] = (state.zone_id, rec["character"]["name"], self._view_of(pid, key))
+                if self.cfg.loop:
+                    hands[key] = state, world.bag_reader(state, layer, prior)
+        for key, (state, read) in hands.items():
+            road = world.on_the_road(state, layer, read() if read else None)
+            out[key] += ((road or {}).get("hand"),)
         return out
 
     # ------------------------------------------------------------------ the periodic work
@@ -4078,6 +4088,37 @@ class PlayService:
         asked for it, for that would wait for the save, and nobody waits for somebody else's disk."""
         return self.world.layer if self.before_save is None else self.before_save[1]
 
+    def _prior_player(self):
+        return self.before_save[2] if self.before_save is not None else None
+
+    @contextlib.contextmanager
+    def _with_bag(self, pid: str, *, hunt=False, still=None):
+        """Like 'with self.lock' for actions which need the prospective bag.
+        Do the search before taking quota or reserving anything. A changed
+        snapshot requires a fresh read; all action checks still run under lock."""
+        for _ in range(3):
+            with self.lock:
+                if hunt:
+                    self._may_hunt(pid, still)
+                world = self.world
+                player = world.players.get(pid)
+                layer, prior = self._committed_world(), self._prior_player()
+                state = self._shown_layer(pid) if hunt else player
+                read = world.bag_reader(state, layer, prior) if state is not None else None
+                if read is None:
+                    yield state, layer, None
+                    return
+            living = read()
+            with self.lock:
+                if (self.world is world and world.players.get(pid) is player and self._committed_world() is layer
+                        and self._prior_player() is prior and world.current_reader(state, read)
+                        and (not hunt or self._shown_layer(pid).state_version == state.state_version)):
+                    if hunt:
+                        self._may_hunt(pid, still)
+                    yield state, layer, living
+                    return
+        raise self._layer_unknown()
+
     def _save_over(self, turn: Turn) -> None:
         """(never holding the service lock) The world has written the turn, or put back what was before it."""
         with self.lock:
@@ -4223,14 +4264,18 @@ class PlayService:
             opening = self._opening_of(state.zone_id, self._held(state, layer), self._hidden_names(state, layer), layer) \
                 if state.opening == state.zone_id else None
             travel = self._travel_view(state)
-            bag = self.world.bag_of(state, layer)
+            world = self.world
+            read = world.bag_reader(state, layer, self._prior_player())
             consent = self._consent_view(rec) if self.cfg.consent.enabled else None
-            fight = self.world.fight_of(state, layer)
-            hunts = self.world.hunts_of(state, layer) if self.cfg.hunts else None
-            if hunts is not None:
-                hunts = [one for one in hunts if self._in_time(one["hp"], one["strike"])]
-            loop = {"potion": None, "hand": None, "rest": None, **(self.world.on_the_road(state, layer) or {}),
-                    "learned": self._learned_of(character)} if self.cfg.loop else None
+            learned = self._learned_of(character) if self.cfg.loop else None
+        living = read() if read else None
+        bag = world.bag_of(state, layer, living)
+        fight = world.fight_of(state, layer, living)
+        hunts = world.hunts_of(state, layer, living) if self.cfg.hunts else None
+        if hunts is not None:
+            hunts = [one for one in hunts if self._in_time(one["hp"], one["strike"])]
+        loop = {"potion": None, "hand": None, "rest": None, **(world.on_the_road(state, layer, living) or {}),
+                "learned": learned} if self.cfg.loop else None
         me = {"player_id": pid, "character": {"name": character["name"],
                                               "appearance": character.get("appearance") or ""},
               "location": shown["location"], "quests": shown["quests"], "flags": shown["flags"],
@@ -4439,7 +4484,7 @@ class PlayService:
                 allowed = {d["zone_id"]: d.get("direct", False)
                            for d in self._travel_view(self.world.players[pid])["destinations"]}
                 self.travels.take(pid, now)
-                fights = self.world.fight_of(self.world.players[pid]) is not None
+                fights = self.world.in_fight(self.world.players[pid])
             if zone_id not in allowed:
                 raise PlayError(422, "invalid_destination", "不能前往這個區域。")
             if fights:                            # (else whoever is about to lose is only gone; an operator may move them all the same)
@@ -4527,23 +4572,21 @@ class PlayService:
             raise PlayError(400, "bad_request", "foe 必填且為文字。")
         with self.lock:
             # Opening a hunt only reads the last confirmed bag. Payout checks the daily limit again.
-            if any(one["state"] == "paying" for one in self.hunts.get(pid, {}).values()):
-                return self._begin_hunt(pid, body, still)
-        self._known_layer(pid)
-        with self.lock:
-            return self._begin_hunt(pid, body, still)
+            paying = any(one["state"] == "paying" for one in self.hunts.get(pid, {}).values())
+        if not paying:
+            self._known_layer(pid)
+        with self._with_bag(pid, hunt=True, still=still) as (state, layer, living):
+            return self._begin_hunt(pid, body, state, layer, living)
 
-    def _begin_hunt(self, pid: str, body: dict, still) -> dict:
-        self._may_hunt(pid, still)
+    def _begin_hunt(self, pid: str, body: dict, state, layer, living) -> dict:
         now = self.now()
         wait = self.hunt_minute.retry_after(pid, now)
         if wait is not None:
             raise PlayError(429, "rate_limited", "太頻繁了，請稍後再試。", retry_after=wait)
         self.hunt_minute.take(pid, now)
-        state, layer = self._shown_layer(pid), self._committed_world()
-        if self.world.fight_of(state, layer) is not None:
+        if self.world.in_fight(state):
             raise PlayError(409, "in_fight", "你在文字版還有一場戰鬥。先打完，或寫「逃跑」。")
-        found = self.world.quarry(state, body["foe"], layer)
+        found = self.world.quarry(state, body["foe"], layer, living)
         if found is None or not self._in_time(found.foe.hp, found.strike):
             raise PlayError(422, "no_such_foe", "這裡現在沒有這個對手。")
         if not found.left:
@@ -4635,7 +4678,7 @@ class PlayService:
             now = self._may_loop(pid, still)
             state = self.world.players[pid]
             if held := not self.world.has_drunk(state, did):
-                if self.world.fight_of(state) is not None:
+                if self.world.in_fight(state):
                     raise PlayError(409, "in_fight", "你在文字版還有一場戰鬥。先打完，或寫「逃跑」。")
                 self._hold(pid)
         if held:
@@ -4663,8 +4706,8 @@ class PlayService:
         self._known_layer(pid)
         with self.lock:
             self._may_loop(pid, still)
-            rest = (self.world.on_the_road(self.world.players[pid]) or {}).get("rest")
-            if held := bool(rest and rest["left"] and rest["night"] == night):
+            rest = self.world.last_rest(self.world.players[pid], self._committed_world())
+            if held := bool(rest and rest[1] and rest[2] == night):
                 self._hold(pid)
         if held:
             self._change_held(pid, "a fall", lambda: self.world.went_down(pid))
@@ -5314,7 +5357,7 @@ class PlayService:
             if (answer := replay(self.now())) is not None:
                 return answer
         known = self.world.settle_player(pid)     # outside the lock: another send may have entered meanwhile
-        with self.lock:
+        with self._with_bag(pid) as (state, layer, living):
             now = self.now()
             if (answer := replay(now)) is not None:
                 return answer
@@ -5336,10 +5379,9 @@ class PlayService:
                 raise self._layer_unknown()
             if "zone" in body and shown != self.world.players[pid].zone_id:
                 raise PlayError(409, "zone_changed", "你已經在另一個區域，行動沒有送出，請重新整理後再決定。")
-            state = self.world.players[pid]
-            aside = self.world.fight_turn(state, text)
+            aside = self.world.fight_turn(state, text, layer, living)
             if aside in NO_ROUND:
-                raise PlayError(422, aside, NO_ROUND[aside], details={"moves": self.world.fight_choices(state)})            # (no turn, and nothing counted of it)
+                raise PlayError(422, aside, NO_ROUND[aside], details={"moves": self.world.fight_choices(state, layer, living)})            # (no turn, and nothing counted of it)
             if self.paused:
                 raise PlayError(503, "world_paused", "世界暫停中（維護），請稍後再試。")
             if self.closing:
@@ -5693,7 +5735,8 @@ class PlayService:
                 return refused
             turn.committing = True
             self.calls.release(turn.id)               # it asks for no more
-            self.before_save = turn, self.world.layer         # (the world's lock is held: nothing of the turn is in it yet)
+            # Pair this layer with its helper even between player installation and _save_over.
+            self.before_save = turn, self.world.layer, self.world.players[player.player_id]
             return None
 
     def _run(self, turn: Turn) -> None:

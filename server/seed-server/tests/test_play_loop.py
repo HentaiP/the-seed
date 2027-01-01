@@ -382,6 +382,101 @@ class LearnedTests(LoopCase):
 
 
 class HandTests(LoopCase):
+    def pending_weapon(self):
+        from test_play import plan, scene
+
+        self.model.scripts["#take"] = ({**plan("點亮燈籠", [], ["lantern_lit"]), "trade": []}, scene("燈籠亮了，暖光落在石階上。"))
+        self.start(loop=True, hunts=True)
+        a = self.player("1001", "阿石")
+        self.assertEqual(self.play_turn(a, "#take 我點亮燈籠。")["state"]["flags"], [{"id": "lantern_lit", "zone": "zone-a"}])
+        self.stopper()
+        rel = "zones/zone-a/trades.yaml"
+        trades = json.loads((self.pack / rel).read_text("utf-8"))
+        trades["trades"].extend([{"id": "lit", "name": "點亮的燈", "flag": "lantern_lit", "gets": {"bronze": 1}},
+                                 {"id": "back", "name": "把劍還回去", **KEEPS, "trigger": "玩家把劍還給老船家", "gives": {"bronze": 1}}])
+        self.write(rel, trades)
+        self.accept = True
+        self.start(loop=True, hunts=True)
+        return a
+
+    def test_pending_weapon_is_read_once_outside_the_service_lock(self):
+        from theseed.world import bag
+
+        a = self.pending_weapon()
+        service, pid = self.service, a.player_id
+        key = next(k for k, v in service.sessions.items() if v["player_id"] == pid)
+        saved = self.file_of(a)
+        entered, resume = threading.Event(), threading.Event()
+        deliveries = bag._deliveries
+
+        def paused(*args, **kw):
+            entered.set()
+            self.assertTrue(resume.wait(5))
+            return deliveries(*args, **kw)
+
+        def unlocked(get):
+            entered.clear()
+            resume.clear()
+            views = []
+            reader = threading.Thread(target=lambda: views.append(get()))
+            reader.start()
+            try:
+                self.assertTrue(entered.wait(5))
+                self.assertTrue(service.lock.acquire(timeout=2))
+                service.lock.release()
+            finally:
+                resume.set()
+                reader.join(5)
+            self.assertFalse(reader.is_alive())
+            return views[0]
+
+        with mock.patch.object(bag, "_deliveries", side_effect=paused) as search:
+            me = unlocked(lambda: service.me_view(pid)["me"])
+            self.assertEqual(me["loop"]["hand"], "青銅劍")
+            self.assertIn("青銅劍", [item["name"] for item in me["bag"]["items"]])
+            for _ in range(2):
+                self.assertEqual(service.presence_of([(pid, key)])[key][-1], "青銅劍")
+                self.assertEqual(service.me_view(pid)["me"], me)
+            self.assertEqual(search.call_count, 1)
+            self.assertEqual(self.file_of(a), saved)
+            self.player("1002", "小滿")
+            self.assertEqual(unlocked(lambda: service.presence_of([(pid, key)])[key][-1]), "青銅劍")
+            self.assertEqual(search.call_count, 2)
+
+    def test_pre_save_world_keeps_its_pre_save_helper(self):
+        a = self.pending_weapon()
+        b = self.player("1002", "小滿")
+        service = self.service
+        installed, release = threading.Event(), threading.Event()
+        saved = service._save_over
+        original = service.world._bag_now
+        histories = []
+
+        def finish(turn):
+            installed.set()
+            release.wait(5)
+            saved(turn)
+
+        def observe(*args, helpers=(), **kw):
+            helpers = tuple(helpers)
+            histories.append([flags for flags, _, _ in helpers])
+            return original(*args, helpers=helpers, **kw)
+
+        with mock.patch.object(service, "_save_over", side_effect=finish):
+            tid = self.act(b, "#take 我點亮燈籠。")[3]["turn"]["id"]
+            try:
+                self.assertTrue(installed.wait(5))
+                self.assertIn("lantern_lit", service.world.players[b.player_id].personal_flags["zone-a"])
+                with mock.patch.object(service.world, "_bag_now", side_effect=observe):
+                    self.assertEqual(service.me_view(a.player_id)["me"]["loop"]["hand"], "青銅劍")
+                self.assertEqual(histories, [[{}]])
+            finally:
+                release.set()
+            self.assertEqual(self.wait_turn(b, tid)["status"], "committed")
+        with mock.patch.object(service.world, "_bag_now", side_effect=observe):
+            self.assertEqual(service.me_view(a.player_id)["me"]["loop"]["hand"], "青銅劍")
+        self.assertEqual(histories[-1], [{"zone-a": {"lantern_lit"}}])
+
     def test_what_they_bought_is_in_their_hand(self):
         self.start(loop=True)
         a = self.player("1001", "阿石")
