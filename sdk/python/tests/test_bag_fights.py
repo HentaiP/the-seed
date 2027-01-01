@@ -510,6 +510,13 @@ class LootTests(FightingBagCase):
 
 
 class WeaponTests(FightingBagCase):
+    def test_a_weapon_alias_selects_the_named_weapon_over_a_stronger_one(self):
+        self.stock_up(items={**THINGS, "sword": {**THINGS["sword"], "aliases": ["青鋒"]}}, carries={"sword": 1, "spear": 1})
+        world = self.session().world
+        line = "我用青鋒攻擊石蟹"
+        self.assertIsNotNone(fighting.begins(world, line))
+        self.assertEqual(fighting.fighter(world, line).wields, "一把短劍")
+
     def test_what_is_held_is_of_the_bag_and_adds_to_every_blow(self):
         """attack 40 and heavy 70 are of empty hands: a sword of 20 makes them 60 and 105."""
         for items, line, attack, heavy, wields in (({"sword": 1}, "攻擊", 60, 105, "一把短劍"), ({}, "攻擊", 40, 70, ""), ({"sword": 1, "spear": 1}, "攻擊", 75, 131, "一把長槍"),

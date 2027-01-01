@@ -108,7 +108,7 @@ def _weapon(world, gear, text):
     weapons = [i for i in items if i.weapon is not None and world.bag["items"].get(i.id)]
     if gear:
         i, name = gear[0]
-        chosen = next((w for w in weapons if (i < len(items) and w == items[i] and name == w.name) or
+        chosen = next((w for w in weapons if (i < len(items) and w == items[i] and name in (w.name, *w.aliases)) or
                        (i == len(items) and as_read(name) == as_read(f"一{w.unit}{w.name}"))), None)
         if chosen is None or kinds and not any(as_read(n).endswith(tuple(kinds)) for n in (chosen.name, *chosen.aliases)):
             return None
