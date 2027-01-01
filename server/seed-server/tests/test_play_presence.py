@@ -355,6 +355,44 @@ class SeeingTests(PresenceCase):
         c.until(lambda p: len(p.seen) == 2).hear(0.5)
         self.assertEqual(c.names, {})                            # too far to read one
 
+    def test_presence_only_shows_the_layer_told_and_nobody_under_reset(self):
+        service = self.start(loop=True)
+        pid = self.person(0).player_id
+        key = next(iter(service.sessions))
+        world = service.world
+        state = world.players[pid]
+        state.previous = state.to_json()
+        state.state_version += 1
+        state.living = {"hand": "長槍"}
+        with mock.patch.object(service, "_untold", return_value=object()), \
+                mock.patch.object(world, "on_the_road", side_effect=lambda player, *_: player.living):
+            self.assertIsNone(service.presence_of([(pid, key)])[key][3])
+            state.zone_id = "zone-b"                 # no version to show before the correction
+            self.assertEqual(service.presence_of([(pid, key)]), {})
+        world.removing.add(pid)
+        self.assertEqual(service.presence_of([(pid, key)]), {})
+        world.removing.clear()
+        state.removing = True
+        self.assertEqual(service.presence_of([(pid, key)]), {})
+
+    def test_one_bad_bag_or_road_does_not_stop_the_hub(self):
+        world = self.start(loop=True).world
+        bad = self.person(2)
+
+        def fail():
+            raise ValueError("bad bag")
+
+        with mock.patch.object(world, "bag_reader", side_effect=lambda state, *_: fail if state.player_id == bad.player_id else None):
+            self.assertEqual(Player(self, bad).until(lambda p: p.closed is not None).closed, presence.NOT_IN)
+            a, b = self.two()
+        road = world.on_the_road
+        with mock.patch.object(world, "on_the_road", side_effect=lambda state, *args: fail() if state.player_id == self.a.player_id
+                               else road(state, *args)):
+            self.assertEqual(a.until(lambda p: p.closed is not None).closed, presence.NOT_IN)
+            b.until(lambda p: not p.seen)
+            Player(self, self.person(3)).at(0, 0).until(lambda p: len(p.seen) == 1)
+        self.assertTrue(self.hub.thread.is_alive())
+
     def test_what_somebody_holds_is_told_once_and_again_when_it_is_another(self):
         self.start()                                                          # (without `play.loop`: not a word of it)
         a, b = self.two()

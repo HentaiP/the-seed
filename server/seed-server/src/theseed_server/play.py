@@ -3385,14 +3385,25 @@ class PlayService:
                 if session is None or session.get("revoked") or session.get("player_id") != pid or rec is None \
                         or not rec.get("member") or rec.get("character") is None or state is None:
                     continue
-                if prior is not None and prior.player_id == pid:
-                    state = prior
-                out[key] = (state.zone_id, rec["character"]["name"], self._view_of(pid, key))
-                if self.cfg.loop:
-                    hands[key] = state, world.bag_reader(state, layer, prior)
+                try:
+                    if self._under_reset(pid):
+                        continue
+                    # A staged save may already have installed its new player, which _untold would see.
+                    state = prior if prior is not None and prior.player_id == pid else self._told_layer(pid, state)
+                    if self.cfg.loop:
+                        hands[key] = state, world.bag_reader(state, layer, prior)
+                    out[key] = (state.zone_id, rec["character"]["name"], self._view_of(pid, key))
+                except PlayError:                       # no layer to show until the correction is written
+                    continue
+                except Exception as failure:            # noqa: BLE001 - one player must not stop the hub
+                    self.log(f"a presence snapshot failed: {type(failure).__name__}")
         for key, (state, read) in hands.items():
-            road = world.on_the_road(state, layer, world.living_with_bag(state, layer, read()) if read else None)
-            out[key] += ((road or {}).get("hand"),)
+            try:
+                road = world.on_the_road(state, layer, world.living_with_bag(state, layer, read()) if read else None)
+                out[key] += ((road or {}).get("hand"),)
+            except Exception as failure:                # noqa: BLE001 - leave out this player alone
+                out.pop(key, None)
+                self.log(f"a presence read failed: {type(failure).__name__}")
         return out
 
     # ------------------------------------------------------------------ the periodic work
