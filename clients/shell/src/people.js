@@ -41,7 +41,7 @@ export function readPicture(text) {
   const list = (v) => (Array.isArray(v) ? v.slice(0, MOST) : []);
   const code = (v) => typeof v === 'string' && v.length > 0 && v.length <= 32;
   return { t: x.t, all: x.all === 1, gone: list(x.g).filter(code),
-    moved: list(x.p).filter((e) => Array.isArray(e) && code(e[0]) && isPlace(e.slice(1, 6)) && Number.isSafeInteger(e[6]) && (e.length === 7 || (e.length === 8 && whole(e[7], 255))))
+    moved: list(x.p).filter((e) => Array.isArray(e) && code(e[0]) && isPlace(e.slice(1, 6)) && Number.isSafeInteger(e[6]) && (e.length === 7 || (e.length === 8 && whole(e[7], 255) && e[7] >= 0)))
       .map(([who, a, b, c, turn, act, age, look = null]) => ({ who, place: [a, b, c, turn, act], age: Math.min(5000, Math.max(0, age)), look })),
     ...(x.h !== null && typeof x.h === 'object' ? { hands: Object.entries(x.h).slice(0, MOST).filter(([k, v]) => code(k) && typeof v === 'string').map(([k, v]) => [k, [...v].slice(0, 40).join('')]) } : {}),
     names: Object.entries(x.n !== null && typeof x.n === 'object' ? x.n : {}).slice(0, MOST).filter(([k, v]) => code(k) && typeof v === 'string').map(([k, v]) => [k, [...v.replace(/[\p{C}\p{Zl}\p{Zp}]/gu, '')].slice(0, 40).join('')]) };
