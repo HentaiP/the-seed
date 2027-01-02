@@ -2272,6 +2272,13 @@ print("done")
             with self.subTest(bad), self.assertRaises(d.Refused):
                 d.split_outside(bad, ",")
 
+    def test_nested_look_prefix_depends_on_the_whole_selector(self):
+        for pseudo in ("has", "is", "where", "not"):
+            with self.subTest(pseudo=pseudo):
+                self.assertIsNone(d.look_depth(f".item:{pseudo}(&)", 0))
+        self.assertEqual(d.look_depth('.item:is([title="&"])', 0), 1)
+        self.assertEqual(d.look_depth(".item:not(/* & */ .plain)", 0), 1)
+
     def test_nested_look_selectors_obey_the_same_boundary(self):
         sheet = self.dir / "look.css"
         for nested in ("& + .plain", "~ .plain", "& .safe, & ~ .plain", "&:hover { & + .plain {color:red} } .safe"):

@@ -1275,7 +1275,8 @@ def split_outside(text: str, at: str) -> list[str]:
 def look_depth(selector: str, parent: int | None) -> int | None:
     """Minimum depth below .look, or None when the selector may reach outside."""
     bare = "".join(ch for _, ch in outside(selector))
-    if parent is not None and "&" not in bare:
+    # Even inside a pseudo-class, a nesting selector cancels the implicit parent.
+    if parent is not None and not any(token == "&" for _, token in look_tokens(selector)):
         bare = "& " + bare
     deep = None                                                  # how far below the nearest part with that class, None: in none
     for how, one in re.findall(r"(\s*[>+~]\s*|\s+|^)([^\s>+~]+)", bare.strip()):
