@@ -25,7 +25,7 @@ REVIEWS = [
     ("石蟹", "我揮劍，攻擊石蟹", None, None),
     ("石蟹", "我攻擊石蟹", "crab", "strike"),
     ("石蟹", "全力逃跑", None, "flee"),
-    *(("石蟹", "用" + weapon + "攻擊", None, "strike" if weapon == "雷閃刀" else None) for weapon in ("雷閃刀", "斬馬刀", "雷鳴刀", "吉他")),
+    *(("石蟹", "用" + weapon + "攻擊", None, "strike" if weapon != "雷鳴刀" else None) for weapon in ("雷閃刀", "斬馬刀", "雷鳴刀", "吉他")),
     *(("石蟹", "先" + verb + comma + "再逃跑", None, None)
       for verb in ("防守", "重擊") for comma in ("", "，")),
 ]
@@ -38,7 +38,7 @@ class Orders(GearCase):
             self.foes = {**CRABS, "foes": [{**CRAB, "name": name, "aliases": []},
                          {**CRAB, "id": "wolf", "name": other, "aliases": [], "wins": None},
                          {**CRAB, "id": "rat", "name": "Red Rat", "aliases": [], "wins": None, "phases": ["night"]}]}
-            self.stock_up(items={**GEAR, "sword": {**GEAR["sword"], "name": "雷閃刀", "aliases": ["斬馬刀", "雷鳴刀", "吉他"]}})
+            self.stock_up(items={**GEAR, "sword": {**GEAR["sword"], "name": "雷閃刀", "aliases": ["斬馬刀", "吉他"]}})
             session = self.session()
             session.fight_written = "none"
             session.act("攻擊" + name)
