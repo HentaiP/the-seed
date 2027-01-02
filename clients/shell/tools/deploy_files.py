@@ -1200,33 +1200,44 @@ class Shapes(html.parser.HTMLParser):
     unknown_decl = handle_decl
 
 
-def rules_of(css: str, *, nested=False) -> list[tuple[str, str]]:
+def rules_of(css: str, *, nested=False, frames=False) -> list[tuple[str, str]]:
     """A sheet (without comments) as its rules: what stands before each bracket, and what is in it. Rules in @media and @supports are among them."""
     out, at, n = [], 0, len(css)
+    tokens = look_tokens(css)
     while at < n:
-        token = re.compile(r"""(?:"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|[^{};"'])*""").match(css, at)
-        head, end = token[0].strip(), token.end()
-        if end >= n or css[end] != "{":
-            if end < n and css[end] == "}":
+        end, mark = next(((i, token) for i, token in tokens if token in ("{", "}", ";")), (n, ""))
+        head = css[at:end].strip()
+        if mark != "{":
+            if mark == "}":
                 raise Refused("a bracket too many")
+            if head and frames:
+                raise Refused("a keyframe needs a block")
             if head and not nested:
                 out.append((head, ""))
             at = end + 1
             continue
-        depth, close = 1, end + 1
-        while depth:
-            step = re.compile(r"""(?:"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|[^{}"'])*""").match(css, close).end()
-            if step >= n:
-                raise Refused(f"the bracket after {head[:60]} is not closed")
-            depth, close = depth + (1 if css[step] == "{" else -1 if css[step] == "}" else 0), step + 1
-            if css[step] not in "{}":
-                raise Refused(f"a string that is not closed, after {head[:60]}")
-        inside = css[end + 1:close - 1]
+        if re.match(r"@import\b", head, re.I):
+            raise Refused("@import ends with a semicolon, not a block")
+        if frames and not all(re.fullmatch(r"from|to|(?:[0-9]*\.)?[0-9]+%", part.strip(), re.I) for part in head.split(",")):
+            raise Refused("a keyframe begins with from, to or a percentage")
+        depth = 1
+        for close, token in tokens:
+            if token == "{":
+                if frames:
+                    raise Refused("a keyframe has declarations only")
+                depth += 1
+            elif token == "}":
+                depth -= 1
+                if not depth:
+                    break
+        else:
+            raise Refused(f"the bracket after {head[:60]} is not closed")
+        inside = css[end + 1:close]
         if re.match(r"@(?:media|supports)\b", head, re.I):
             out += rules_of(inside, nested=nested)
         else:
             out.append((head, inside))
-        at = close
+        at = close + 1
     return out
 
 
@@ -1342,7 +1353,11 @@ def look_files(name: str, sheet: Path) -> dict[str, bytes]:
         if looked(style_reasons, text) or re.search(r"image-set|\bsrc\(|expression|-moz-binding", syntax, re.I):
             raise Refused(f"{name}: {path} loads from another site, or in a way that is not looked at")
         for head, inside in rules_of(plain):
-            if re.match(r"@import\s", head, re.I) or re.match(r"@(?:-webkit-)?keyframes\s+look-", head, re.I):
+            if re.match(r"@import\s", head, re.I):
+                continue
+            if re.match(r"@(?:-webkit-)?keyframes\s+look-", head, re.I):
+                # Style and address checks cover the whole sheet, including each frame.
+                rules_of(inside, frames=True)
                 continue
             if head.startswith("@"):
                 raise Refused(f"{name}: {path}: {head[:60]}: a look has @import, @media, @supports, and @keyframes whose names begin with look-")

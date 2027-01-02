@@ -2292,6 +2292,32 @@ print("done")
                 sheet.write_text('.look { fill: url("#a' + mark + 'b"); }', encoding="utf-8")
                 self.assertTrue(d.look_files("mist", sheet))
 
+    def test_look_rules_keep_urls_whole(self):
+        for mark in ("{", "}", ";"):
+            with self.subTest(mark=mark):
+                url = "url(#a" + mark + "b)"
+                head, body = "@import " + url, "fill: " + url
+                self.assertEqual(d.rules_of(head + "; .look {" + body + "}"), [(head, ""), (".look", body)])
+
+    def test_look_rules_refuse_import_blocks(self):
+        sheet = self.dir / "look.css"
+        (self.dir / "more.css").write_bytes(b".look {}")
+        for block in ("{}", "{ .look {} }"):
+            sheet.write_text('@import "more.css" ' + block, encoding="utf-8")
+            with self.subTest(block=block), self.assertRaises(d.Refused):
+                d.look_files("mist", sheet)
+
+    def test_look_rules_check_keyframe_contents(self):
+        sheet = self.dir / "look.css"
+        (self.dir / "a.svg").write_bytes(b"<svg/>")
+        for prefix in ("@keyframes look-in", "@-webkit-keyframes look-in"):
+            for bad in (".item {}", "from { .item {} }", "@media all {}", "to { fill: url(missing.svg) }", "to { fill: image-set('a.svg') }"):
+                sheet.write_text(prefix + " {" + bad + "}", encoding="utf-8")
+                with self.subTest(prefix=prefix, bad=bad), self.assertRaises(d.Refused):
+                    d.look_files("mist", sheet)
+            sheet.write_text(prefix + " { from, 25.5% { opacity: 0 } to { fill: url(a.svg) } }", encoding="utf-8")
+            self.assertIn("clients/shell/looks/mist/a.svg", d.look_files("mist", sheet))
+
     def test_nested_look_prefix_depends_on_the_whole_selector(self):
         for pseudo in ("has", "is", "where", "not"):
             with self.subTest(pseudo=pseudo):
