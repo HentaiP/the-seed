@@ -231,6 +231,12 @@ class FlagTests(unittest.TestCase):
         turn = world.act("p1", LINE, ModelSet(text=FakeText([RELIGHT[0], LIT, LIT]), decision=Asked(True, True)), check_flags=True)
         self.assertEqual((turn.committed, turn.told_done, turn.unconfirmed), (True, "flag", False))
 
+    def test_a_boolean_is_not_a_probability(self):
+        for sure in (True, False):
+            with self.subTest(sure=sure):
+                decision = Broken({"status": "selected", "answers": {"done": {"yes": True, "probability": sure}}})
+                self.assertIsNone(tells_it(decision, Undone("flag", {}), "x"))
+
     def test_what_is_no_answer_is_none(self):
         undone = Undone("flag", {})
         for answer in (TimeoutError(), None, [], {"status": "error", "answers": {}}, {"status": "selected", "answers": None},

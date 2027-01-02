@@ -66,4 +66,6 @@ def sure_yes(result, question: str, threshold: float) -> bool | None:
     if not isinstance(answer, dict) or not isinstance(answer.get("yes"), bool):
         return None
     sure = answer.get("probability")
+    if isinstance(sure, bool):
+        return None
     return answer["yes"] and not (isinstance(sure, (int, float)) and sure < threshold)
