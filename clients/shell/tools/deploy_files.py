@@ -76,6 +76,7 @@ import time
 import unicodedata
 import urllib.error
 import urllib.request
+import xml.etree.ElementTree as ET
 from bisect import bisect_left
 from functools import lru_cache, partial
 from pathlib import Path, PurePosixPath
@@ -1190,6 +1191,15 @@ class Shapes(html.parser.HTMLParser):
         if "<!" in text or re.search(r"[\\\x80-\x9f]", text):
             yield 0, "a comment, section, backslash or control character"
             return
+        try:
+            root = ET.fromstring(text)
+        except ET.ParseError as error:
+            yield 0, f"invalid XML: {error}"
+            return
+        # HTMLParser remaps some numeric control references to printable characters.
+        if any(re.search(r"[\x7f-\x9f]", value) for element in root.iter() for value in element.attrib.values()):
+            yield 0, "a control character in an attribute"
+            return
         self.feed(text)
         self.close()
         if self.wrong:
@@ -1202,7 +1212,7 @@ class Shapes(html.parser.HTMLParser):
             if name == "xmlns":
                 fine = value == "http://www.w3.org/2000/svg"
             else:
-                fine = SHAPED.fullmatch(name) and not re.search(r"url\((?!\s*#)|[:\\\x00-\x1f\x7f-\x9f]", value or "", re.I)
+                fine = SHAPED.fullmatch(name) and not re.search(r"url\((?!\s*#)|[:\\\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]", value or "", re.I)
             self.wrong = self.wrong or (None if fine else f"<{tag}> {name}")
 
     def handle_decl(self, decl):
@@ -1347,7 +1357,7 @@ def look_files(name: str, sheet: Path) -> dict[str, bytes]:
             raise Refused(f"{name}: more than {LOOK_FILES} files")
         text = text_of(body)
         if path.endswith(".svg"):
-            if wrong := looked(Shapes().reasons, text):
+            if wrong := looked(Shapes().reasons, text.replace("\r", "\n")):
                 raise Refused(f"{name}: {path} is more than shapes: {wrong[0][1]}")
             continue
         if not path.endswith(".css"):

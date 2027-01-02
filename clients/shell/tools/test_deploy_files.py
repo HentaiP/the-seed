@@ -2328,6 +2328,20 @@ print("done")
             with self.subTest(text=text), self.assertRaises(d.Refused):
                 d.look_files("mist", sheet)
 
+    def test_look_svg_requires_well_formed_xml_and_allows_attribute_whitespace(self):
+        sheet, svg = self.dir / "look.css", self.dir / "a.svg"
+        sheet.write_bytes(b".look { mask: url(a.svg) }")
+        for space in (" ", "\t", "\n", "\r", "&#9;", "&#10;", "&#13;"):
+            body = f'<svg><path d="M0 0{space}L10 10"/></svg>'.encode()
+            svg.write_bytes(body)
+            with self.subTest(space=space):
+                self.assertEqual(d.look_files("mist", sheet)["clients/shell/looks/mist/a.svg"], body)
+        for body in ('<svg><g><path/></svg>', '<svg><path/>', '<svg/><svg/>',
+                     '<svg id=icon/>', '<svg id="a&#1;b"/>', '<svg id="a&#128;b"/>'):
+            svg.write_text(body, encoding="utf-8")
+            with self.subTest(body=body), self.assertRaises(d.Refused):
+                d.look_files("mist", sheet)
+
     def test_look_svg_finishes_reading_shapes(self):
         sheet = self.dir / "look.css"
         sheet.write_bytes(b".look { mask: url(a.svg) }")
