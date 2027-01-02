@@ -920,6 +920,17 @@ class ToldTests(StepCase):
     def test_retention_of_a_paid_turn(self):
         self.check_paid_retention("turns")
 
+    def test_retention_keeps_unsettled_messages(self):
+        service = self.start(support_retention_days=1)
+        pid = self.player("1001", "阿石").player_id
+        pending = {"id": "m_waiting", "status": "pending", "created_at": self.now()}
+        ending = dict(pending, id="m_ending", status="answered")
+        service.messages[pid] = {"seq": 2, "messages": [pending, ending]}
+        service.message_ends[ending["id"]] = (pid, ending, dict(ending), None)
+        service.sweep_retention(self.now() + 2 * DAY)
+        self.assertEqual(service.messages[pid]["messages"], [pending, ending])
+        self.assertIn(ending["id"], service.message_ends)
+
     def test_retention_of_a_paid_message(self):
         self.check_paid_retention("support")
 

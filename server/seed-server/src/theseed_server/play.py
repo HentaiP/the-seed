@@ -6912,7 +6912,8 @@ class PlayService:
                     trims.append((pid, counts))
             support_cutoff = self._support_cutoff(now)
             for pid, box in self.messages.items():
-                old = [m for m in box["messages"] if m["created_at"] < support_cutoff and m["id"] not in self._unmatched]
+                old = [m for m in box["messages"] if m["created_at"] < support_cutoff and m["id"] not in self._unmatched
+                       and m["status"] != "pending" and m["id"] not in self.message_ends]
                 if old:
                     before = box["messages"]
                     try:
@@ -6924,11 +6925,8 @@ class PlayService:
                         box["messages"] = before
                         self.log(f"a player's old support messages could not be removed: {type(failure).__name__}")
                     else:
-                        for message in old:       # gone, and only now: an answer that waits for the disk waited for this
+                        for message in old:
                             self.message_index.pop(message["id"], None)
-                            self.message_ends.pop(message["id"], None)
-                            if message["status"] == "pending":
-                                message.update(self._failed(message))
             self.lock.notify_all()
         while trims:
             pid, (keep, planner_keep, previous_zones, mark) = trims[0]
