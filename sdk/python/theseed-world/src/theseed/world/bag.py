@@ -114,7 +114,8 @@ def caught_up(bag: dict | None, zones: dict, theirs: dict, held: dict, *, partia
     had a trade for it: before anybody kept count (`bag` is None: it is opened, with what somebody new has), or before its author wrote one.
     Of what those trades would have brought, the player is given what is still asked of them and they do not have (MADE_UP). `zones`: every
     zone of the pack by id, as far as it is known; `theirs`: the flags this player set, by zone; `held`: every flag that holds for them,
-    whoever set it. `fights`: saved fights by zone. `events`: clock and event state by zone. Each helper contributes personal flags, current zone and any fight there.
+    whoever set it. `fights`: saved fights by zone. `events`: clock and event state by zone (None if invalid).
+    Each helper contributes personal flags, current zone and any fight there.
     Only request a partial advance when all prior spending is known; save migration waits for the whole pack.
 
     Three loaves were taken and one was handed over before: two are made up for, as two are still to be handed over. A thing nobody will ask
@@ -226,6 +227,8 @@ def _deliveries(zones: dict, held: dict, multiplayer: bool, fights: dict, helper
     """A future world flag may come from another player. Even an exported player flag is still personal."""
     from .state import Reader, World, names_absent, player_layer_pairs, world_layer_pairs
 
+    if None in events.values():
+        raise _Deferred
     budget = _Search()
     worlds = {zid: World(zone) for zid, zone in zones.items()}
     pairs, personal = world_layer_pairs(worlds), player_layer_pairs(worlds)

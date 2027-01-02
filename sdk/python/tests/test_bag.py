@@ -1460,6 +1460,48 @@ class SaveTests(BagCase):
         self.stock_up([reward, SELL, give, *extra])
         self.assertEqual(audit(self.pack, strict=True).code, 0)
 
+    def check_neighbor_repair(self, broken, repaired, lamps):
+        from save_files import put_save, read_save
+        from test_world_events import simple
+
+        reward = self.before_lamp_reward()
+        zone = self.pack / "zones/zone-b"
+        (zone / "events").mkdir()
+        self.write("zones/zone-b/events/tide.yaml", **simple("tide", 100))
+        (zone / "quests/light.md").write_text(
+            '---\nquest_id: "light"\ntitle: "掛燈"\ntype: "side_story"\nzone_id: "zone-b"\nduring: ["tide/s0"]\n'
+            'flag_rules:\n  lamp_hung: {trigger: "玩家把燈掛好"}\n---\n\n把燈掛好。\n', "utf-8")
+        give = {"id": "hang", "name": "掛燈", "flag": "lamp_hung", "gives": {"lamp": 1}}
+        self.stock_up([reward, SELL], zone_b=[give])
+
+        def resume(changes):
+            single = self.base / "save"
+            data = read_save(single)
+            snapshot = data["zones"]["zone-b"]["world"]
+            if changes is None:
+                del snapshot["minute"]
+            else:
+                snapshot.update(changes)
+            put_save(single, data)
+            self.on("zone-a", accept=True)
+            return self.index()["bag"]
+
+        before = self.index()["bag"]
+        self.assertEqual(resume(broken), before)
+        after = resume(repaired)
+        self.assertEqual(after["once"], ["zone-a/lit_wage"])
+        self.assertEqual(after["items"].get("lamp", 0), lamps)
+
+    def test_invalid_neighbor_minute_waits_for_the_saved_event_end(self):
+        past = {"tide": {"ended": 100, "how": "over", "through": ["s0"], "runs": 1}}
+        self.check_neighbor_repair({"minute": -1, "living": {"past": past}}, {"minute": 100}, 0)
+
+    def test_missing_neighbor_minute_waits_for_repair(self):
+        self.check_neighbor_repair(None, {"minute": 0}, 1)
+
+    def test_invalid_neighbor_living_waits_for_a_possible_delivery(self):
+        self.check_neighbor_repair({"living": []}, {"living": {}}, 1)
+
     def test_a_settled_reward_without_a_lamp_is_not_evidence_of_a_missed_grant(self):
         reward = self.before_lamp_reward()
         self.stock_up([reward])
