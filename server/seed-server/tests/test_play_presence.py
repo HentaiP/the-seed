@@ -480,6 +480,19 @@ class ReservationTests(PresenceCase):
             hub._send(line, b"later")
             sock.send.assert_not_called()
 
+    def test_modify_failure_only_closes_the_affected_line(self):
+        hub = object.__new__(presence.Hub)
+        hub.now = lambda: 1
+        hub.selector = mock.Mock()
+        hub.selector.modify.side_effect = OSError("closed")
+        stuck, other = [presence._Line(mock.Mock(), pid, "key", b"", 0, 0) for pid in "ab"]
+        hub.lines = {stuck, other}
+        stuck.sock.send.side_effect = BlockingIOError()
+        hub._send(stuck, b"data")
+        self.assertTrue(stuck.done.is_set())
+        self.assertEqual(hub.lines, {other})
+        self.assertFalse(other.done.is_set())
+
     def test_shutdown_only_writes_between_frames_on_registered_connections(self):
         import collections
         hub = object.__new__(presence.Hub)

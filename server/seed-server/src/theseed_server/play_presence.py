@@ -648,7 +648,10 @@ class Hub:
         line.stuck = None if not line.outbox else line.stuck or self.now()
         if bool(line.outbox) != line.wants_write and line in self.lines:
             line.wants_write = bool(line.outbox)
-            self.selector.modify(line.sock, selectors.EVENT_READ | (selectors.EVENT_WRITE if line.wants_write else 0), line)
+            try:
+                self.selector.modify(line.sock, selectors.EVENT_READ | (selectors.EVENT_WRITE if line.wants_write else 0), line)
+            except (KeyError, ValueError, OSError):
+                self._over(line)
 
     # ------------------------------------------------------------------ now and then
 
