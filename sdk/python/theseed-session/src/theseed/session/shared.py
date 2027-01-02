@@ -90,7 +90,7 @@ from theseed.memory.events import MemoryRuleError
 from theseed.memory.stores import (MAX_LEDGER_BYTES, MAX_MEMORY_ENTRIES, MAX_RETURN_ENTRIES, WINDOWS_DEVICE_STEMS, ZONES_DIR,
                                    _is_npc_id, _is_zone_id, listed_places)
 from theseed.world import combat
-from theseed.world.bag import caught_up, check_stock, daily_taken_over, drink_healing, drunk, has, has_drunk, inns, listed, night, pack_complete, pending_trades, settle as settle_trade, stock_taken_over, told as told_of_trade, wielded, worn_off
+from theseed.world.bag import caught_up, check_saved_living, check_stock, daily_taken_over, drink_healing, drunk, has, has_drunk, inns, listed, night, pack_complete, pending_trades, settle as settle_trade, stock_taken_over, told as told_of_trade, wielded, worn_off
 from theseed.world.living import (PLAYER_KEYS as PLAYER_KEPT, ZONE_KEYS, Move, begin_event, check_leap, check_living, count_flags, living_that_fits, run_events, settle,
                                    stop_event)
 from theseed.world.pack import main_cycle_lengths, public_npc_problems
@@ -101,7 +101,7 @@ from . import fighting, hunting
 from .memory import vendor_warnings
 from .engine import REASON_CLOSED, REASON_COMMIT, MemoryPace, Session, TurnResult, _takes
 from .gate import BODY_CHARS, ROUND, THERE, THERE_CHARS, THERE_MOST, without_rounds
-from .save import (INDEX_FILE, LOCK_WAIT, SAVE_LOCK, SHARED_REF_RE, PackChanged, SaveError, SaveGame, _has_memory, _there, committed_turns,
+from .save import (INDEX_FILE, LOCK_WAIT, SAVE_LOCK, SHARED_REF_RE, PackChanged, SaveError, SaveGame, _has_memory, _there, _zone_flags, committed_turns,
                    lock_changes)
 
 WORLD_SAVE_SCHEMA = "the-seed/world-save/v1"
@@ -4566,7 +4566,7 @@ def _import_v2(zones: dict, data: dict, seed: int | None):
         raise SaveError("the save holds no snapshot for its current zone")
     minute = entry["world"].get("minute")
     if not _int_ok(minute):
-        raise SaveError("the save's snapshot has no minute")
+        raise SaveError(f"the save's snapshot has no minute for zone {current!r}")
     world_seed = seed if seed is not None else entry["world"].get("seed")
     if isinstance(world_seed, bool) or not isinstance(world_seed, int):
         raise SaveError("the save's snapshot has no integer seed")
@@ -4574,6 +4574,8 @@ def _import_v2(zones: dict, data: dict, seed: int | None):
     personal: dict[str, set[str]] = {}
     worlds = {}
     notes: list[str] = []
+    # All flags were this player's. Check their pending trades before discarding the zones' separate histories.
+    pending = pending_trades(zones, _zone_flags(data["zones"]), set(data[BAG_KEY]["once"]) if BAG_KEY in data else set())
     for zid, zone_entry in data["zones"].items():
         if zid not in zones:
             raise SaveError(f"the save holds zone {zid!r}, which is not a zone of this pack")
@@ -4581,6 +4583,11 @@ def _import_v2(zones: dict, data: dict, seed: int | None):
         if not isinstance(snapshot, dict):
             raise SaveError(f"the save holds no snapshot for zone {zid!r}")
         world, sold = World(zones[zid], seed=world_seed, start_minute=0), {}
+        if pending:
+            try:
+                check_saved_living(world, snapshot.get("minute"), snapshot.get(LIVING, {}))
+            except ValueError as failure:
+                raise SaveError(f"the save does not fit zone {zid!r}: {failure}") from None
         if LIVING in snapshot:                      # each zone's own clock counted it, and here there is one clock
             living = snapshot[LIVING]
             snapshot = {key: value for key, value in snapshot.items() if key != LIVING}

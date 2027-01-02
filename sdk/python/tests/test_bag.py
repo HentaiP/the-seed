@@ -1522,6 +1522,53 @@ class SaveTests(BagCase):
         self.assertEqual(self.index()["bag"]["once"], ["zone-a/lit_wage"])
         self.assertEqual(self.index()["bag"]["items"]["lamp"], 1)
 
+    def test_import_checks_neighbor_history_before_discarding_it_for_a_pending_reward(self):
+        from save_files import put_save, read_save
+        from theseed.core.numeric import MAX_NUMBER
+
+        self.lamp_delivery(self.before_lamp_reward())
+        self.read()
+        single = self.base / "save"
+        data = read_save(single)
+        data["current_zone"] = "zone-a"
+        original = data["zones"]["zone-b"]["world"]
+
+        def take():
+            world = SharedWorld.import_save(self.zones, single, self.save_dir, player_id="alice", memory=False)
+            self.addCleanup(world.close)
+            return world.players["alice"].living["bag"]
+
+        def source():
+            return {f: f.read_bytes() for f in single.rglob("*") if f.is_file()}
+
+        for changes in ({"living": []}, {"living": {"past": []}}, {"minute": MAX_NUMBER + 1}):
+            with self.subTest(changes=changes):
+                data["zones"]["zone-b"]["world"] = {**original, **changes}
+                put_save(single, data)
+                before = source()
+                with self.assertRaisesRegex(SaveError, "zone-b"):
+                    take()
+                self.assertFalse(self.save_dir.exists())
+                self.assertEqual(source(), before)
+        data["zones"]["zone-b"]["world"] = original
+        put_save(single, data)
+        bag = take()
+        self.assertEqual(bag["once"], ["zone-a/lit_wage"])
+        self.assertEqual(bag["items"]["lamp"], 1)
+
+    def test_import_still_discards_invalid_history_without_pending_rewards(self):
+        from save_files import put_save, read_save
+
+        self.before_lamp_reward()
+        self.read()
+        single = self.base / "save"
+        data = read_save(single)
+        data["zones"]["zone-b"]["world"]["living"] = {"past": []}
+        put_save(single, data)
+        world = SharedWorld.import_save(self.zones, single, self.save_dir, player_id="alice", memory=False)
+        self.addCleanup(world.close)
+        self.assertEqual(world.players["alice"].living["bag"], data["bag"])
+
     def test_a_settled_reward_without_a_lamp_is_not_evidence_of_a_missed_grant(self):
         reward = self.before_lamp_reward()
         self.stock_up([reward])

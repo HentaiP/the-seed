@@ -545,8 +545,8 @@ def _validate_v2(save: dict, where: str = WORLD_FILE, unread=()) -> None:
     if not isinstance(zones, dict):
         raise SaveError(f"{where}: zones must be a non-empty mapping of zone id to its save")
     _check_top(save, where, [*zones, *unread])
-    for entry in zones.values():
-        _validate_zone_entry(entry, where)
+    for zid, entry in zones.items():
+        _validate_zone_entry(entry, f"{where}: zone {zid!r}")
     if committed_turns(save) > MAX_SAVE_TURN:
         raise SaveError(f"{where}: the turns of all the zones must add up to at most {MAX_SAVE_TURN}")
     flags = _zone_flags(zones)
