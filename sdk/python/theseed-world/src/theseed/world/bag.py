@@ -391,8 +391,8 @@ def _deliveries(zones: dict, held: dict, multiplayer: bool, fights: dict, helper
             living, _ = living_that_fits(preview, living, preview.minute)
             try:
                 check_living(preview, living, minute=preview.minute)
-            except ValueError:  # another zone has not been checked on resume yet
-                return None
+            except ValueError as exc:  # another zone has not been checked on resume yet
+                raise _Deferred from exc
         preview.hold_living(living)
         settle([preview], preview.minute)
         return preview
@@ -411,7 +411,7 @@ def _deliveries(zones: dict, held: dict, multiplayer: bool, fights: dict, helper
         # zone. Track competitors as runs so waits, stops and credit apply too.
         saved = settled(z)
         event = worlds[z].events[key]
-        if (saved is None or not automatic(z, key) or key in saved.past
+        if (not automatic(z, key) or key in saved.past
                 or saved.event and saved.event["id"] == key):
             return (event,)
         return tuple(e for e in saved.events.values() if e.repeatable or e.id not in saved.past)
@@ -421,9 +421,7 @@ def _deliveries(zones: dict, held: dict, multiplayer: bool, fights: dict, helper
 
         for z, key in wanted:
             saved = settled(z)
-            if saved is None:
-                yield _EventRun(z, key, None)
-            elif (now := saved.event) and now["id"] == key:
+            if (now := saved.event) and now["id"] == key:
                 yield _EventRun(z, key, now["stage"], bool(now.get(STOPPED)), since=now["since"])
             elif key in saved.past and not saved.events[key].repeatable:
                 yield _EventRun(z, key, None)
@@ -450,7 +448,7 @@ def _deliveries(zones: dict, held: dict, multiplayer: bool, fights: dict, helper
 
     def last_end(z, runs):
         saved = settled(z)
-        ends = [past["ended"] for past in saved.past.values()] if saved else []
+        ends = [past["ended"] for past in saved.past.values()]
         ends.extend(r.ended for r in runs if r.zone == z and r.ended is not None)
         return max(ends, default=None)
 
@@ -674,8 +672,6 @@ def _deliveries(zones: dict, held: dict, multiplayer: bool, fights: dict, helper
     def contributions(z, key):
         # A solo player can add one per count. Only reaching its goal affects a stage.
         saved = settled(z)
-        if saved is None:
-            return ()
         now, mine = saved.event, saved.counted
         totals, already = {}, ()
         if now and now["id"] == key:

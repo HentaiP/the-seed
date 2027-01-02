@@ -3989,6 +3989,27 @@ flag_rules:
                 for advance in (caught_up, SharedWorld._bag_now):
                     self.assertEqual(advance(None, self.zones, flags, flags).get("made_up"), {"lamp": 1} if reward else None)
 
+    def test_invalid_living_in_another_zone_defers_a_delivery(self):
+        from test_world_events import simple
+
+        zone = self.pack / "zones/zone-b"
+        (zone / "events").mkdir()
+        self.write("zones/zone-b/events/tide.yaml", **simple("tide", 100))
+        (zone / "quests/light.md").write_text(
+            '---\nquest_id: "light"\ntitle: "掛燈"\ntype: "side_story"\nzone_id: "zone-b"\nduring: ["tide/s0"]\n'
+            'flag_rules:\n  lamp_hung: {trigger: "玩家把燈掛好"}\n---\n\n把燈掛好。\n', "utf-8")
+        give = {"id": "hang", "name": "掛燈", "flag": "lamp_hung", "gives": {"lamp": 1}}
+        self.stock_up([{**PAID, "gets": {"lamp": 1}}, SELL], zone_b=[give])
+        self.read()
+        flags = {"zone-a": {"lantern_lit"}}
+        bag = opening(self.zones["zone-a"])
+        pending = caught_up(bag, self.zones, flags, flags, events={"zone-b": (0, {"event": {}})})
+        self.assertIs(pending, bag)
+        self.assertNotIn("zone-a/lit_wage", pending["once"])
+        repaired = caught_up(pending, self.zones, flags, flags, events={"zone-b": (0, {})})
+        self.assertIn("zone-a/lit_wage", repaired["once"])
+        self.assertEqual(repaired["made_up"], {"lamp": 1})
+
     def test_delivery_needs_a_reachable_path_across_zones(self):
         give = {"id": "show", "name": "出示貝殼燈", "flag": "keepsake_shown", "gives": {"lamp": 1}}
         self.stock_up([{**PAID, "gets": {"lamp": 1}}, SELL], zone_b=[give])
