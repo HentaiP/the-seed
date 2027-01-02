@@ -1027,6 +1027,21 @@ class ToldTests(StepCase):
         path.write_text(json.dumps(data), "utf-8")
         self.assertEqual(self.admin("unfinished")[0], 4)
 
+    def test_recovery_appearing_during_the_live_check(self):
+        service = self.start()
+        marker = self.data / "play/world/memory/.return"
+        command = self.data / "play" / INBOX / "1234567890123-abcdef12.json"
+
+        def finished():
+            for path in (marker, command):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("{}", "utf-8")
+            return set()
+
+        with mock.patch.object(service, "_saves_under_way", finished):
+            kinds = [item["kind"] for item in service.unfinished_work()["unfinished"]]
+        self.assertCountEqual(kinds, ["world/memory/.return", INBOX])
+
     def test_recovery_left_on_disk_is_seen_both_times(self):
         self.start()
         self.login("1001")

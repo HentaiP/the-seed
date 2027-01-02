@@ -2830,9 +2830,14 @@ class PlayService:
     def unfinished_work(self) -> dict:
         """Check the on-disk recovery markers without holding up play, then the running server's own work."""
         from .play_admin import INBOX, TAKEN
-        recovery = _world_recovery(self.files)
-        if self.inbox._names(INBOX):
-            recovery.append(_pending(INBOX))
+
+        def on_disk():
+            found = _world_recovery(self.files)
+            if self.inbox._names(INBOX):
+                found.append(_pending(INBOX))
+            return found
+
+        recovery = on_disk()
         with self.lock:
             if self.world_down is not None or self.world.needs_reopen is not None:
                 raise PlayError(503, "not_known", "世界正在重新開啟，現在無法確定，請稍後再查。", retry_after=REOPEN_RETRY_SECONDS)
@@ -2877,7 +2882,9 @@ class PlayService:
                     out.append(_pending(TAKEN))
                 if self.inbox.queue:
                     out.append(_pending("admin/queue"))
-            return {"unfinished": out}
+        # A save could have finished and left a marker between the first look and taking the lock.
+        out.extend(item for item in on_disk() if item not in recovery)
+        return {"unfinished": out}
 
     def _owed(self, pid: str) -> list[str]:
         """(holding the lock) What is to be gone on with of the player as things are now, [] when nothing is: what their record
