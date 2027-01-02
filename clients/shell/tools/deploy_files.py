@@ -1186,9 +1186,23 @@ class Shapes(html.parser.HTMLParser):
         super().__init__(convert_charrefs=True)
         self.wrong: str | None = None
 
+    def reasons(self, text):
+        if "<!" in text or re.search(r"[\\\x80-\x9f]", text):
+            yield 0, "a comment, section, backslash or control character"
+            return
+        self.feed(text)
+        self.close()
+        if self.wrong:
+            yield 0, self.wrong
+
     def handle_starttag(self, tag, attrs):
-        for name, value in [(tag, None), *attrs]:
-            fine = name in SHAPES if value is None and name == tag else SHAPED.fullmatch(name) and not re.search(r"url\((?!\s*#)|:(?!//www\.w3\.org/2000/svg$)", value or "", re.I)
+        if tag not in SHAPES:
+            self.wrong = self.wrong or f"<{tag}>"
+        for name, value in attrs:
+            if name == "xmlns":
+                fine = value == "http://www.w3.org/2000/svg"
+            else:
+                fine = SHAPED.fullmatch(name) and not re.search(r"url\((?!\s*#)|[:\\\x00-\x1f\x7f-\x9f]", value or "", re.I)
             self.wrong = self.wrong or (None if fine else f"<{tag}> {name}")
 
     def handle_decl(self, decl):
@@ -1333,10 +1347,8 @@ def look_files(name: str, sheet: Path) -> dict[str, bytes]:
             raise Refused(f"{name}: more than {LOOK_FILES} files")
         text = text_of(body)
         if path.endswith(".svg"):
-            shapes = Shapes()
-            shapes.feed(text)
-            if shapes.wrong or "<!" in text:
-                raise Refused(f"{name}: {path} is more than shapes: {shapes.wrong or 'a comment or a section'}")
+            if wrong := looked(Shapes().reasons, text):
+                raise Refused(f"{name}: {path} is more than shapes: {wrong[0][1]}")
             continue
         if not path.endswith(".css"):
             raise Refused(f"{name}: {path}: a look is made of style sheets and .svg")

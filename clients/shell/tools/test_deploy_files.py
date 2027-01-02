@@ -2318,6 +2318,24 @@ print("done")
             sheet.write_text(prefix + " { from, 25.5% { opacity: 0 } to { fill: url(a.svg) } }", encoding="utf-8")
             self.assertIn("clients/shell/looks/mist/a.svg", d.look_files("mist", sheet))
 
+    def test_look_svg_checks_text_and_attributes(self):
+        sheet, svg = self.dir / "look.css", self.dir / "a.svg"
+        sheet.write_bytes(b".look { mask: url(a.svg) }")
+        for text in ('<svg fill="a\\b"/>', '<svg fill="a&#92;b"/>', "<svg><title>a\\b</title></svg>",
+                     "<svg>\x01</svg>", '<svg id="a\x7fb"/>', '<svg xmlns="other"/>',
+                     '<svg xmlns="http://www.w3.org/2000/SVG"/>', '<svg id="http://www.w3.org/2000/svg"/>'):
+            svg.write_text(text, encoding="utf-8")
+            with self.subTest(text=text), self.assertRaises(d.Refused):
+                d.look_files("mist", sheet)
+
+    def test_look_svg_finishes_reading_shapes(self):
+        sheet = self.dir / "look.css"
+        sheet.write_bytes(b".look { mask: url(a.svg) }")
+        (self.dir / "a.svg").write_bytes(b"<svg>\n\t<path/>\n</svg>")
+        with mock.patch.object(d.Shapes, "close", autospec=True, side_effect=d.Shapes.close) as close:
+            self.assertTrue(d.look_files("mist", sheet))
+            close.assert_called_once()
+
     def test_nested_look_prefix_depends_on_the_whole_selector(self):
         for pseudo in ("has", "is", "where", "not"):
             with self.subTest(pseudo=pseudo):
