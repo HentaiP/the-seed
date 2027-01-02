@@ -2272,6 +2272,26 @@ print("done")
             with self.subTest(bad), self.assertRaises(d.Refused):
                 d.split_outside(bad, ",")
 
+    def test_look_url_tokens_match_style_strings(self):
+        for url in ("url(#paint)", "URL( #a,b )", "url(#a/*b)"):
+            with self.subTest(url=url):
+                self.assertEqual(list(d.look_tokens(url)), [(0, url)])
+                self.assertEqual(d.split_outside(url + ",x", ","), [url, "x"])
+        self.assertEqual(d.split_outside('url( "a,b.svg" ),x', ","), ['url( "a,b.svg" )', "x"])
+        for bad in ("url(#a", "url(a b)", "\\"):
+            with self.subTest(bad=bad), self.assertRaises(d.Refused):
+                list(d.look_tokens(bad))
+
+    def test_look_url_punctuation_requires_quotes(self):
+        sheet = self.dir / "look.css"
+        for mark in ("/*", "{", "}", ";"):
+            with self.subTest(mark=mark):
+                sheet.write_text(".look { fill: url(#a" + mark + "b); }", encoding="utf-8")
+                with self.assertRaises(d.Refused):
+                    d.look_files("mist", sheet)
+                sheet.write_text('.look { fill: url("#a' + mark + 'b"); }', encoding="utf-8")
+                self.assertTrue(d.look_files("mist", sheet))
+
     def test_nested_look_prefix_depends_on_the_whole_selector(self):
         for pseudo in ("has", "is", "where", "not"):
             with self.subTest(pseudo=pseudo):

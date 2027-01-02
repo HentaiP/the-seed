@@ -1231,28 +1231,24 @@ def rules_of(css: str, *, nested=False) -> list[tuple[str, str]]:
 
 
 def look_tokens(text: str):
-    """Keep strings (including escapes) whole, both here and inside selectors."""
+    """Read the same comments, strings and addresses as style_strings."""
     i = 0
     while i < len(text):
-        if text[i] in "'\"" or text.startswith("/*", i):
-            piece = CSS_PIECE.match(text, i)
-            if not piece:
-                raise Refused("a comment or string of the look is not closed")
-            yield i, piece[0]
-            i = piece.end()
-        else:
-            yield i, text[i]
-            i += 1
+        piece = CSS_PIECE.match(text, i)
+        if not piece:
+            raise Refused("cannot read a comment, string, escape or url(…) in the look")
+        yield i, piece[0]
+        i = piece.end()
 
 
 def outside(text: str):
     """Positions outside paired brackets; one neutral marker per opaque part."""
     ends = []
     for i, token in look_tokens(text):
-        if token in ("(", "["):
+        if token == "[" or token.rstrip().endswith("("):       # also the opening of url("…")
             if not ends:
                 yield i, ":"
-            ends.append(")" if token == "(" else "]")
+            ends.append("]" if token == "[" else ")")
         elif token in (")", "]"):
             if not ends or ends.pop() != token:
                 raise Refused("mismatched brackets in a look")
@@ -1336,7 +1332,12 @@ def look_files(name: str, sheet: Path) -> dict[str, bytes]:
         # CSS Syntax §3.3, after text_of folded CRLF. Pack exactly what we check.
         text = text.replace("\r", "\n").replace("\f", "\n").replace("\0", "\ufffd")
         out[put_as] = text.encode("utf-8")
-        plain = "".join(" " if part.startswith("/*") else part for _, part in look_tokens(text))
+        parts = []
+        for _, part in look_tokens(text):
+            if part.lower().startswith("url(") and re.search(r"/\*|[{};]", part):
+                raise Refused(f"{name}: {path}: put quotes around the address in url(…)")
+            parts.append(" " if part.startswith("/*") else part)
+        plain = "".join(parts)
         syntax = "".join('""' if part.startswith(("'", '"')) else part for _, part in look_tokens(plain))
         if looked(style_reasons, text) or re.search(r"image-set|\bsrc\(|expression|-moz-binding", syntax, re.I):
             raise Refused(f"{name}: {path} loads from another site, or in a way that is not looked at")
