@@ -2318,6 +2318,18 @@ print("done")
             sheet.write_text(prefix + " { from, 25.5% { opacity: 0 } to { fill: url(a.svg) } }", encoding="utf-8")
             self.assertIn("clients/shell/looks/mist/a.svg", d.look_files("mist", sheet))
 
+    def test_look_keyframe_percentages_use_css_numbers_in_range(self):
+        sheet = self.dir / "look.css"
+        for frame in ("+50%", "5e1%", "FROM, /* start */ -0%,\t+.5%, 1E+2% /**/, 5e-1%, To", "0%, 100%"):
+            sheet.write_text("@keyframes look-in { " + frame + " { opacity: 0 } }", encoding="utf-8")
+            with self.subTest(frame=frame):
+                self.assertTrue(d.look_files("mist", sheet))
+        for frame in ("101%", "100.000000000000001%", "-.5%", "-1e-500%", "2e2%", "1.%", "1e%",
+                      "1e+%", "+ 5%", "5/**/0%", "50 %", "50%,", ",from", "to,,from", "５０%", "\u00a050%"):
+            sheet.write_text("@keyframes look-in { " + frame + " { opacity: 0 } }", encoding="utf-8")
+            with self.subTest(frame=frame), self.assertRaises(d.Refused):
+                d.look_files("mist", sheet)
+
     def test_look_svg_checks_text_and_attributes(self):
         sheet, svg = self.dir / "look.css", self.dir / "a.svg"
         sheet.write_bytes(b".look { mask: url(a.svg) }")

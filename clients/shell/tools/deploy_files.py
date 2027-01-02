@@ -78,6 +78,7 @@ import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 from bisect import bisect_left
+from decimal import Decimal, InvalidOperation
 from functools import lru_cache, partial
 from pathlib import Path, PurePosixPath
 from typing import NamedTuple
@@ -1224,13 +1225,24 @@ class Shapes(html.parser.HTMLParser):
     unknown_decl = handle_decl
 
 
+def keyframe_selector(part: str) -> bool:
+    part = part.strip(" \t\n\r\f")
+    if part.lower() in ("from", "to"):
+        return True
+    if not re.fullmatch(r"[+-]?(?:[0-9]*\.)?[0-9]+(?:[eE][+-]?[0-9]+)?%", part):
+        return False
+    try:
+        return 0 <= Decimal(part[:-1]) <= 100
+    except InvalidOperation:  # exponent outside Decimal's bounds
+        return False
+
 def rules_of(css: str, *, nested=False, frames=False) -> list[tuple[str, str]]:
     """A sheet (without comments) as its rules: what stands before each bracket, and what is in it. Rules in @media and @supports are among them."""
     out, at, n = [], 0, len(css)
     tokens = look_tokens(css)
     while at < n:
         end, mark = next(((i, token) for i, token in tokens if token in ("{", "}", ";")), (n, ""))
-        head = css[at:end].strip()
+        head = css[at:end].strip(" \t\n\r\f" if frames else None)
         if mark != "{":
             if mark == "}":
                 raise Refused("a bracket too many")
@@ -1242,7 +1254,7 @@ def rules_of(css: str, *, nested=False, frames=False) -> list[tuple[str, str]]:
             continue
         if re.match(r"@import\b", head, re.I):
             raise Refused("@import ends with a semicolon, not a block")
-        if frames and not all(re.fullmatch(r"from|to|(?:[0-9]*\.)?[0-9]+%", part.strip(), re.I) for part in head.split(",")):
+        if frames and not all(keyframe_selector(part) for part in head.split(",")):
             raise Refused("a keyframe begins with from, to or a percentage")
         depth = 1
         for close, token in tokens:
