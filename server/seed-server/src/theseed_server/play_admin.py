@@ -682,7 +682,10 @@ def _unfinished(root: SaveRoot, wait: float, out, err) -> int:
                     return 3 if said.startswith("not_known:") else 1
                 time.sleep(0.1)
                 runs = _server_holds(root)
-            take_back(root, name)                 # (an answer to it that comes yet is nobody's: it goes in a day)
+            try:
+                take_back(root, name)                 # (an answer to it that comes yet is nobody's: it goes in a day)
+            except TimeoutError:
+                return not_known("the inbox is busy")
             if runs:
                 return not_known("the server did not answer in that time")
         found = {"unfinished": unfinished_on_disk(Files(root), report_recovery=True)}

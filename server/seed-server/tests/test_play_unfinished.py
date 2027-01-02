@@ -1058,6 +1058,13 @@ class ToldTests(StepCase):
                     finally:
                         path.unlink()
 
+    def test_timeout_taking_back_the_check_is_unknown(self):
+        self.start()
+        with mock.patch.object(play_admin, "_inbox_lock", side_effect=TimeoutError("busy")):
+            code, _, err = self.admin("--wait", "0.001", "unfinished")
+        self.assertEqual(code, 3, err)
+        self.assertIn("not known", err)
+
     def test_a_command_interrupted_by_a_stop(self):
         self.start()
         self.login("1001")
