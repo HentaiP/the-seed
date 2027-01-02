@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import multiprocessing
 import os
 import shutil
 import sqlite3
@@ -70,6 +71,71 @@ class TempSave(unittest.TestCase):
         save = SaveRoot.open(path, **kw)
         self.addCleanup(save.close)
         return save
+
+
+def _create_together(base, ready, index):
+    with SaveRoot.open(base) as save:
+        ready.wait(timeout=10)
+        with save.lock(".lock"):
+            pass
+        ready.wait(timeout=10)
+        save.append("log", f"{index}\n".encode())
+
+
+@unittest.skipUnless(POSIX, "needs a directory descriptor")
+class ConcurrentCreationTests(TempSave):
+    def race(self, save, name, disappearances):
+        calls = []
+        real_open = os.open
+
+        def opening(path, flags, *args, **kw):
+            if path == name:
+                calls.append(flags)
+                if len(calls) <= 2 * disappearances:
+                    if len(calls) % 2:
+                        raise FileExistsError(errno.EEXIST, "already there")
+                    raise FileNotFoundError(errno.ENOENT, "gone")
+            return real_open(path, flags, *args, **kw)
+
+        with mock.patch.object(os, "open", opening):
+            if name == ".lock":
+                locked(save, name)
+            else:
+                save.append(name, b"x")
+        return calls
+
+    def test_disappearing_file_is_retried(self):
+        save = self.opened(self.base)
+        for name in (".lock", "log"):
+            with self.subTest(name=name):
+                calls = self.race(save, name, 1)
+                create = os.O_CREAT | os.O_EXCL
+                self.assertEqual([flags & create for flags in calls], [create, 0, create])
+                self.assertEqual(calls[0], calls[1] | create)
+                self.assertEqual(calls[0], calls[2])
+
+    def test_retry_is_bounded(self):
+        save = self.opened(self.base)
+        for name in (".lock", "log"):
+            with self.subTest(name=name), self.assertRaises(FileNotFoundError):
+                self.race(save, name, 20)
+
+    def test_threads_and_processes_create_one_file(self):
+        ctx = multiprocessing.get_context("spawn")
+        for worker, barrier in ((threading.Thread, threading.Barrier), (ctx.Process, ctx.Barrier)):
+            with self.subTest(worker=worker):
+                base = self.base / worker.__name__
+                base.mkdir()
+                ready = barrier(3)
+                workers = [worker(target=_create_together, args=(base, ready, i)) for i in range(3)]
+                for job in workers:
+                    job.start()
+                for job in workers:
+                    job.join(timeout=25)
+                    self.assertFalse(job.is_alive())
+                    self.assertEqual(getattr(job, "exitcode", 0), 0)
+                self.assertEqual((base / ".lock").read_bytes(), b"")
+                self.assertEqual(sorted((base / "log").read_bytes().splitlines()), [b"0", b"1", b"2"])
 
 
 class SaveRootTests(TempSave):

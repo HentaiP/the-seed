@@ -88,6 +88,23 @@ def _refused(kind: str | None, name: str) -> OSError:
 _kind_of = stat_kind          # what lstat says of an entry; on Windows any reparse point is a link
 
 
+def _open_or_create(dfd: int, name: str, flags: int) -> int:
+    # Avoid concurrent non-exclusive O_CREAT on macOS. Between EEXIST and
+    # opening the existing file it can disappear; retry only that race.
+    retries = 2
+    while True:
+        try:
+            return os.open(name, flags | os.O_CREAT | os.O_EXCL, FILE_MODE, dir_fd=dfd)
+        except FileExistsError:
+            pass
+        try:
+            return os.open(name, flags & ~os.O_CREAT, dir_fd=dfd)
+        except FileNotFoundError:
+            if not retries:
+                raise
+            retries -= 1
+
+
 def _single(fd: int, name: str) -> None:
     """Refuse an open file that is not a regular file, or that has other names (hard links): it is about to be changed
     in place, and the change must not reach a file behind another name."""
@@ -460,7 +477,7 @@ class SaveRoot(PackRoot):
             dfd = self._dir(parts[:-1], True)
             try:
                 try:
-                    fd = os.open(name, _APPEND, FILE_MODE, dir_fd=dfd)
+                    fd = _open_or_create(dfd, name, _APPEND)
                 except OSError as exc:
                     if exc.errno in (errno.ELOOP, errno.EMLINK, errno.ENXIO, errno.EISDIR):
                         raise _refused(self._entry(dfd, name), name) from None
@@ -504,7 +521,7 @@ class SaveRoot(PackRoot):
             dfd = self._dir(parts[:-1], True)
             try:
                 try:
-                    fd = os.open(name, _LOCK, FILE_MODE, dir_fd=dfd)
+                    fd = _open_or_create(dfd, name, _LOCK)
                 except OSError as exc:
                     if exc.errno in (errno.ELOOP, errno.EMLINK, errno.ENXIO, errno.EISDIR):
                         raise _refused(self._entry(dfd, name), name) from None
