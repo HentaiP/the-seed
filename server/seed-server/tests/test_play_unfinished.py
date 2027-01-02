@@ -874,6 +874,67 @@ class ToldTests(StepCase):
         waiting.unlink()
         self.assertEqual(self.admin("unfinished")[0], 0)
 
+    def check_paid_retention(self, kind):
+        service = self.start(action_retention_days=30, support_retention_days=30)
+        player = self.player("1001", "阿石")
+        pid = player.player_id
+        if kind == "turns":
+            self.assertEqual(self.play_turn(player, "#look 看看")["status"], "committed")
+            field, index = "turns", service.turn_index
+        else:
+            self.message(player, SECRET)
+            self.assertTrue(wait_for(lambda: not service.support_running))
+            field, index = "messages", service.message_index
+        rel = f"{kind}/{pid}.json"
+        [record] = self.play_file(rel)[field]
+        if kind == "support":
+            self.assertEqual(record["status"], "answered")
+        ident = record["id"]
+        quota = self.play_file("quota.json")
+        self.assertIn(ident, quota["open"])       # no extra write at the end of each turn or reply
+        self.assertNotIn(ident, service.daily.open)
+        self.clock[0] += 31 * DAY
+
+        write = service.files.write
+
+        def full(name, value):
+            if name == "quota.json":
+                raise OSError("no room")
+            write(name, value)
+
+        with mock.patch.object(service.files, "write", full):
+            service.sweep_retention()
+        self.assertEqual(self.play_file(rel)[field], [record])
+        self.assertIn(ident, index)
+        self.assertEqual(self.play_file("quota.json"), quota)
+        self.assertEqual(self.live_check(), 0)
+
+        service.sweep_retention()
+        self.assertEqual(self.play_file(rel)[field], [])
+        self.assertNotIn(ident, index)
+        self.assertEqual(self.play_file("quota.json"), {**quota, "open": {}})
+        self.assertEqual(self.live_check(), 0)
+        self.stopper()
+        self.assertEqual(self.admin("unfinished")[0], 0)
+
+    def test_retention_of_a_paid_turn(self):
+        self.check_paid_retention("turns")
+
+    def test_retention_of_a_paid_message(self):
+        self.check_paid_retention("support")
+
+    def test_retention_keeps_a_charge_without_a_record_open(self):
+        service = self.start(action_retention_days=30)
+        player = self.player("1001", "阿石")
+        service.daily.take(player.player_id, "turns", self.now(), "t_missing")
+        self.assertEqual(self.play_turn(player, "#look 看看")["status"], "committed")
+        self.clock[0] += 31 * DAY
+        service.sweep_retention()
+        self.assertEqual(set(self.play_file("quota.json")["open"]), {"t_missing"})
+        self.assertEqual(self.live_check(), 4)
+        self.stopper()
+        self.assertEqual(self.admin("unfinished")[0], 4)
+
     def test_quota_taken_without_a_record_needs_a_start(self):
         service = self.start()
         pid = self.player("1001", "阿石").player_id

@@ -2834,7 +2834,6 @@ class PlayService:
             recovery.append(_pending(INBOX))
         if self.inbox.interrupted:
             recovery.append(_pending(TAKEN))
-        charges = _open_quota(self.files)
         with self.lock:
             if self.world_down is not None or self.world.needs_reopen is not None:
                 raise PlayError(503, "not_known", "世界正在重新開啟，現在無法確定，請稍後再查。", retry_after=REOPEN_RETRY_SECONDS)
@@ -2852,7 +2851,8 @@ class PlayService:
                         raise PlayError(503, "not_known", "回合提交狀態未定，請先用新版重新開啟世界。")
                     out.append(_pending("turns", pid))
             out.extend(_pending("support", pid) for pid, box in self.messages.items() if _pending_support(box))
-            for pid, kind, ident in charges:
+            # Read the charges and their records under the same lock: a sweep can retire both together.
+            for pid, kind, ident in _open_quota(self.files):
                 if kind == "turns":
                     turn = self.turn_index.get(ident)
                     record = turn.rec if turn is not None and turn.player == pid else None
@@ -6892,8 +6892,11 @@ class PlayService:
                 kept = self.sent.get(pid, {})
                 stale = play_sent.current(kept, now) != kept
                 if old or stale or len(recent) < len(earlier):
-                    self.turns[pid], self.earlier[pid] = [t for t in turns if t not in old], recent
                     try:
+                        if old and self.daily is not None:
+                            # A start still needs the record until its settlement is on disk.
+                            self.daily.save()
+                        self.turns[pid], self.earlier[pid] = [t for t in turns if t not in old], recent
                         self._write_turns(pid)
                     except Exception as failure:  # noqa: BLE001 - they are on the disk still: the next sweep tries again
                         self.turns[pid], self.earlier[pid] = turns, earlier
@@ -6909,8 +6912,11 @@ class PlayService:
             for pid, box in self.messages.items():
                 old = [m for m in box["messages"] if m["created_at"] < support_cutoff and m["id"] not in self._unmatched]
                 if old:
-                    before, box["messages"] = box["messages"], [m for m in box["messages"] if m not in old]
+                    before = box["messages"]
                     try:
+                        if self.daily is not None:
+                            self.daily.save()     # as for old turns above
+                        box["messages"] = [m for m in before if m not in old]
                         self._write_messages(pid)
                     except Exception as failure:  # noqa: BLE001 - as above
                         box["messages"] = before
