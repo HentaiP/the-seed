@@ -1198,8 +1198,9 @@ class Shapes(html.parser.HTMLParser):
             yield 0, f"invalid XML: {error}"
             return
         # HTMLParser remaps some numeric control references to printable characters.
-        if any(re.search(r"[\x7f-\x9f]", value) for element in root.iter() for value in element.attrib.values()):
-            yield 0, "a control character in an attribute"
+        if any(re.search(r"[\x7f-\x9f]", value or "") for element in root.iter()
+               for value in (*element.attrib.values(), element.text, element.tail)):
+            yield 0, "a control character in an attribute or text"
             return
         self.feed(text)
         self.close()

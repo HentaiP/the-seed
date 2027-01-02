@@ -2354,6 +2354,18 @@ print("done")
             with self.subTest(body=body), self.assertRaises(d.Refused):
                 d.look_files("mist", sheet)
 
+    def test_look_svg_checks_decoded_controls_in_attributes_text_and_tails(self):
+        sheet, svg = self.dir / "look.css", self.dir / "a.svg"
+        sheet.write_bytes(b".look { mask: url(a.svg) }")
+        for ref in ("&#127;", "&#x80;", "&#159;"):
+            for shape in (f'<g id="a{ref}b"/>', f"<title>a{ref}b</title>", f"<g><path/>a{ref}b</g>"):
+                svg.write_text(f"<svg>{shape}</svg>", encoding="utf-8")
+                with self.subTest(shape=shape), self.assertRaises(d.Refused):
+                    d.look_files("mist", sheet)
+        body = b"<svg><title>a&#9;b</title>&#10;<g><path/>&#13;</g></svg>"
+        svg.write_bytes(body)
+        self.assertEqual(d.look_files("mist", sheet)["clients/shell/looks/mist/a.svg"], body)
+
     def test_look_svg_finishes_reading_shapes(self):
         sheet = self.dir / "look.css"
         sheet.write_bytes(b".look { mask: url(a.svg) }")
