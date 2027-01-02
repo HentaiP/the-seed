@@ -783,10 +783,138 @@ class ToldTests(StepCase):
         service = self.start()
         for owner, field, value, code in (
                 (service, "unwritten", {object()}, 4), (service, "saving", {object()}, 3),
+                (service.world, "_unsettled", {"pid"}, 3), (service.world, "_uncommitted", {"pid"}, 4),
+                (service.world, "unmigrated", {"pid"}, 4), (service.world, "_world_older", True, 4),
                 (service.world, "unsure", {"pid": ()}, 3), (service, "message_ends", {"id": ()}, 4),
+                (service, "sessions_unsaved", True, 4), (service, "announcements_unsaved", True, 4),
+                (service.blocks, "unsaved", True, 4), (service, "consenting", {"pid"}, 4),
+                (service, "busy", {"pid"}, 4), (service, "trimming", {"pid"}, 4), (service, "expiring", True, 4),
                 (service, "players_unsaved", True, 4), (service.inbox, "queue", [("name", {}, "pid")], 4)):
             with self.subTest(field), mock.patch.object(owner, field, value):
                 self.assertEqual(self.live_check(), code)
+
+    def test_support_in_progress_and_the_file_a_stop_would_leave(self):
+        service = self.start()
+        player = self.player("1001", "阿石")
+        path = self.data / "play/support" / f"{player.player_id}.json"
+        started, release = self.support.hold = threading.Event(), threading.Event()
+        try:
+            self.message(player, SECRET)
+            self.assertTrue(started.wait(5))
+            pending = path.read_bytes()
+            with self.subTest(live=True):
+                self.assertEqual(self.live_check(), 4)
+                [one] = service.unfinished_work()["unfinished"]
+                self.assertEqual((one["kind"], one["player_id"]), ("support", player.player_id))
+        finally:
+            release.set()
+        self.assertTrue(wait_for(lambda: not service.support_running))
+        self.assertEqual(self.live_check(), 0)
+        self.stopper()
+        self.assertEqual(self.admin("unfinished")[0], 0)
+        path.write_bytes(pending)
+        code, out, err = self.admin("unfinished")
+        self.assertEqual(code, 4, err)
+        [one] = json.loads(out)["unfinished"]
+        self.assertEqual((one["kind"], one["player_id"]), ("support", player.player_id))
+        self.assertNotIn(SECRET, out)
+        self.assertEqual(path.read_bytes(), pending)
+        self.start()                              # the interrupted answer is failed, not asked for again
+        self.assertEqual(self.live_check(), 0)
+        self.stopper()
+        self.assertEqual(self.admin("unfinished")[0], 0)
+
+    def test_support_that_cannot_be_read_is_not_empty(self):
+        self.start()
+        pid = self.player("1001", "阿石").player_id
+        self.stopper()
+        path = self.data / "play/support" / f"{pid}.json"
+        path.parent.mkdir(exist_ok=True)
+        for bad in ("{", '{"seq":0,"messages":[{}]}'):
+            with self.subTest(bad):
+                path.write_text(bad, "utf-8")
+                code, out, err = self.admin("unfinished")
+                self.assertEqual((code, out), (1, ""))
+                self.assertIn("support", err)
+                self.assertNotIn(pid, err)
+
+    def test_a_save_before_its_timeout_is_also_unknown(self):
+        service = self.start()
+        turn = play_module.Turn({"status": "running"})
+        turn.committing = True
+        with mock.patch.object(service, "running", {turn}):
+            self.assertEqual(self.live_check(), 3)
+
+    def test_turns_still_waiting_or_playing(self):
+        service = self.start()
+        self.talked()
+        [turn] = service.turns[self.a.player_id]
+        with mock.patch.dict(turn.rec, status="running", commit_unknown=True):
+            self.assertEqual(self.live_check(), 3)
+        for status in ("queued", "running"):
+            with self.subTest(status), mock.patch.dict(turn.rec, status=status):
+                self.assertEqual(self.live_check(), 4)
+
+    def test_only_operator_commands_hold_up_a_rollback(self):
+        service = self.start()
+        self.login("1001")
+        for folder in (INBOX, TAKEN):
+            directory = self.data / "play" / folder
+            directory.mkdir(parents=True, exist_ok=True)
+            (directory / ".DS_Store").write_bytes(b"")
+            (directory / "1234567890123-12345678.json").mkdir()
+        self.assertEqual(self.live_check(), 0)
+        waiting = self.data / "play" / INBOX / "1234567890123-abcdef12.json"
+        waiting.write_text('{"command":"pause"}', "utf-8")
+        with self.subTest(live=True):
+            self.assertIn(INBOX, [one["kind"] for one in service.unfinished_work()["unfinished"]])
+        self.stopper()
+        with self.subTest(live=False):
+            self.assertEqual(self.admin("unfinished")[0], 4)
+        waiting.unlink()
+        self.assertEqual(self.admin("unfinished")[0], 0)
+
+    def test_quota_taken_without_a_record_needs_a_start(self):
+        service = self.start()
+        pid = self.player("1001", "阿石").player_id
+        service.daily.take(pid, "support", self.now(), "m_missing")
+        self.assertEqual(self.live_check(), 4)
+        self.stopper()
+        self.assertEqual(self.admin("unfinished")[0], 4)
+        self.start()
+        self.stopper()
+        self.assertEqual(self.admin("unfinished")[0], 0)
+
+    def test_a_refund_missing_from_quota_is_not_a_paid_outcome(self):
+        service = self.start()
+        player = self.player("1001", "阿石")
+        self.support.fail = True
+        with mock.patch.object(service, "_give_back_message"):
+            self.message(player, SECRET)
+            self.assertTrue(wait_for(lambda: not service.support_running))
+        self.assertEqual(self.live_check(), 4)
+        self.stopper()
+        self.assertEqual(self.admin("unfinished")[0], 4)
+        self.start()
+        self.assertEqual(self.live_check(), 0)
+        self.stopper()
+        self.assertEqual(self.admin("unfinished")[0], 0)
+
+    def test_a_player_file_ahead_of_the_world_needs_a_start(self):
+        self.start()
+        self.talked()
+        self.stopper()
+        path = self.data / "play/world/world.json"
+        data = json.loads(path.read_bytes())
+        player = path.parent / "players" / f"{self.a.player_id}.json"
+        held = player.read_bytes()
+        player.unlink()
+        with self.subTest(missing=True):
+            self.assertEqual(self.admin("unfinished")[0], 1)
+        player.write_bytes(held)
+        del data["commits"][self.a.player_id]
+        path.write_text(json.dumps(data), "utf-8")
+        self.assertEqual(self.admin("unfinished")[0], 4)
 
     def test_recovery_left_on_disk_is_seen_both_times(self):
         self.start()
@@ -816,6 +944,8 @@ class ToldTests(StepCase):
     def test_a_world_player_never_made_or_missing_from_the_record(self):
         service = self.start()
         pid = self.player("1001", "阿石").player_id
+        with mock.patch.dict(service.players, clear=True):
+            self.assertEqual(self.live_check(), 4)
         service.players[pid]["character"] = None
         self.assertEqual(self.live_check(), 4)
         self.stopper()

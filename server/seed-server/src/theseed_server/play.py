@@ -1068,10 +1068,18 @@ def _world_recovery(files: Files) -> list[dict]:
         out.append(_pending("world/pack-change"))
     return out
 
+def _open_quota(files: Files) -> set[tuple[str, str, str]]:
+    """Charges a start would judge. A paid outcome can leave its id here until the next write (Daily.settle);
+    only a missing record or one that gave the charge back still needs a refund."""
+    return {(pid, kind, ident) for ident, (pid, kind, _) in Daily(files, "UTC").open.items()}
+
+def _pending_support(box: dict) -> bool:
+    return any(m["status"] == "pending" for m in box["messages"])
+
 def unfinished_on_disk(files: Files, *, report_recovery: bool = False) -> list[dict]:
     """What still needs the current server, with none running. As at a start, world.json decides whether a void
     needs correcting. A save that cannot be read is never taken for a clean one."""
-    from .play_admin import TAKEN
+    from .play_admin import INBOX, TAKEN, Inbox
     where = f"<data>/{PLAY_DIR}"
     for marker in (RESTORE, CONFLICTS, "world/import.json"):
         try:
@@ -1115,8 +1123,15 @@ def unfinished_on_disk(files: Files, *, report_recovery: bool = False) -> list[d
             out.append(_pending("orphan", pid))
         elif pid not in removing and mark is None and records[pid].get("character") is None and not records[pid].get("unfinished"):
             out.append(_pending("never made", pid))
-    if files.root.listdir(TAKEN):               # only offline: the live check itself is in taken/
-        out.append(_pending(TAKEN))
+        if pid not in removing and mark != commits.get(pid):
+            out.append(_pending("world/players", pid))    # the open must roll back the player layer
+    if commits.keys() - ids.keys():
+        raise StoreError(f"{where}/world has a committed turn without a player file")
+    inbox = Inbox(files.root)
+    for folder in (INBOX, TAKEN):               # only offline: the live check itself is in taken/
+        if inbox._names(folder):
+            out.append(_pending(folder))
+    charges = _open_quota(files)
     for pid in sorted(files.names("turns")):
         try:
             turns = files.read_there(f"turns/{pid}.json", limit=PLAYER_FILE_BYTES).get("turns")
@@ -1129,6 +1144,23 @@ def unfinished_on_disk(files: Files, *, report_recovery: bool = False) -> list[d
         if any(t["status"] not in TERMINAL or t["status"] == "voided" and pid in commits and t.get("commit_mark") == commits[pid]
                for t in turns):
             out.append(_pending("turns", pid))
+        for turn in turns:
+            if turn.get("quota") is not None and isinstance(turn.get("id"), str):
+                charges.discard((pid, "turns", turn["id"]))
+    try:
+        for pid in sorted(files.names("support")):
+            box = files.read_there(f"support/{pid}.json", limit=PLAYER_FILE_BYTES)
+            if not _messages_ok(box, pid):
+                raise StoreError("invalid support record")
+            if _pending_support(box):
+                out.append(_pending("support", pid))
+            for message in box["messages"]:
+                if message.get("quota") is not None:
+                    charges.discard((pid, "support", message["id"]))
+    except (OSError, StoreError):
+        raise StoreError(f"{where}/support contains an unreadable record") from None
+    if charges:
+        out.append(_pending("quota"))
     return out
 
 
@@ -2796,18 +2828,47 @@ class PlayService:
 
     def unfinished_work(self) -> dict:
         """Check the on-disk recovery markers without holding up play, then the running server's own work."""
+        from .play_admin import INBOX, TAKEN
         recovery = _world_recovery(self.files)
+        if self.inbox._names(INBOX):
+            recovery.append(_pending(INBOX))
+        if self.inbox.interrupted:
+            recovery.append(_pending(TAKEN))
+        charges = _open_quota(self.files)
         with self.lock:
             if self.world_down is not None or self.world.needs_reopen is not None:
                 raise PlayError(503, "not_known", "世界正在重新開啟，現在無法確定，請稍後再查。", retry_after=REOPEN_RETRY_SECONDS)
-            if self.saving or self.world.unsure:
+            if self._saves_under_way() or self.world.unsure or self.world._unsettled:
                 raise PlayError(503, "not_known", "存檔結果未定，請稍後再查。")
             states = list(self.world.players.items())
             removing = self.world.removing | {pid for pid, state in states if state.removing}
             out = unfinished_of(self.players, removing) + recovery
             out.extend(_pending("never made", pid) for pid, _ in states if self._owed(pid) == ["never made"])
+            out.extend(_pending("orphan", pid) for pid, _ in states if pid not in self.players)
+            for pid in self.turns:
+                turn = self._active(pid)
+                if turn is not None:
+                    if turn.rec.get("commit_unknown"):
+                        raise PlayError(503, "not_known", "回合提交狀態未定，請先用新版重新開啟世界。")
+                    out.append(_pending("turns", pid))
+            out.extend(_pending("support", pid) for pid, box in self.messages.items() if _pending_support(box))
+            for pid, kind, ident in charges:
+                if kind == "turns":
+                    turn = self.turn_index.get(ident)
+                    record = turn.rec if turn is not None and turn.player == pid else None
+                else:
+                    owner, record = self.message_index.get(ident, (None, None))
+                    if owner != pid:
+                        record = None
+                if record is None or record.get("quota") is None:
+                    out.append(_pending("quota"))
+                    break
             for kind, pending in (("unwritten", self.unwritten), ("message_ends", self.message_ends),
-                                  ("players_unsaved", self.players_unsaved)):
+                                  ("players_unsaved", self.players_unsaved), ("sessions_unsaved", self.sessions_unsaved),
+                                  ("announcements_unsaved", self.announcements_unsaved), ("blocks_unsaved", self.blocks.unsaved),
+                                  ("world/change", self._changes_under_way()), ("consenting", self.consenting),
+                                  ("world/players", self.world._uncommitted or self.world.unmigrated),
+                                  ("world/world.json", self.world._world_older)):
                 if pending:
                     out.append(_pending(kind))
             with self.inbox.lock:
