@@ -293,7 +293,7 @@ def _routine(items, at: str, read: _Reader, silences) -> tuple[tuple[str, str, R
             read.say(f"{w}: must be the id of a group, with {{at, say}} or {{away: true}}")
         elif name == "":
             read.say(f"{w}: that group is an NPC: what they do meanwhile is said under npcs")
-        elif item == {"away": True} and name is not None:
+        elif len(item) == 1 and item.get("away") is True and name is not None:
             out.append((gid, name, None))
         elif (name is None) != ("name" in item):
             read.say(f"{w}: a group of routine.json has its name there; one that is only here needs a name")

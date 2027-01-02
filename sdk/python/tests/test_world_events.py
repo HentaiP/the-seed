@@ -623,6 +623,7 @@ class FileTests(EventCase):
                 (stage(done_when={"flags": ["zone-b/tide_bell_tolled"]}), "is not a shared flag"), (stage(weather="snow"), "'snow' is not a weather"),
                 (stage(silences=["horn"]), "'horn' is not a bell"), (stage(announce="港口：「安靜」"), "announce may not hold"), (stage(closing=1), "closing must be true or false"),
                 (stage(routine={"geese": {"name": "x", "say": "a"}}), "a group of routine.json has its name there"), (stage(routine={"new": {"say": "a"}}), "needs a name"),
+                (stage(routine={"geese": {"away": 1}}), "unknown keys ['away']"), (stage(routine={"geese": {"away": 1.0}}), "unknown keys ['away']"),
                 (stage(routine={"new": {"away": True}}), "needs a name"), (stage(npcs={"npc-x": {"doing": "a"}}), "is not an NPC of this zone"),
                 (stage(npcs={KEEPER_ID: {"at": "石燈港"}}), "must be {at, doing, knows}"), (stage(npcs={KEEPER_ID: {"knows": ["a"] * 5}}), "knows must be a list"),
                 ({**STILL, "counts": {"led_home": {"name": "a", "goal": 0, "flags": ["lantern_lit"]}}}, "goal must be a whole number"),
