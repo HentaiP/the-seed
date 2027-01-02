@@ -223,14 +223,18 @@ class _EventRun(NamedTuple):
     since: int = 0
 
 
-def check_saved_living(world, minute, living) -> None:
-    """Check the clock and living state before using a solo snapshot for catch-up. An empty view means nothing was kept."""
-    from .living import check_living
+def saved_living(world, minute, living) -> dict:
+    """What the zone still has of the living state of a solo snapshot, for catch-up; ValueError when its clock or that state is none.
+    What a changed pack no longer has goes first, as when the save itself is opened. Nothing kept is an empty view."""
+    from .living import check_living, living_that_fits
 
     if type(minute) is not int or not 0 <= minute <= MAX_NUMBER:
         raise ValueError(f"the minute must be an integer from 0 to {MAX_NUMBER}")
+    if isinstance(living, dict):
+        living, _ = living_that_fits(world, living, minute)
     if living != {}:
         check_living(world, living, minute=minute)
+    return living
 
 
 def _deliveries(zones: dict, held: dict, multiplayer: bool, fights: dict, helpers, done, events):
@@ -242,11 +246,10 @@ def _deliveries(zones: dict, held: dict, multiplayer: bool, fights: dict, helper
     budget = _Search()
     worlds = {zid: World(zone) for zid, zone in zones.items()}
     # A search need not visit every saved zone. Check them before projecting away the rest of their state.
-    for zid, (minute, living) in events.items():
-        try:
-            check_saved_living(worlds[zid], minute, living)
-        except ValueError as exc:
-            raise _Deferred from exc
+    try:
+        events = {zid: (minute, saved_living(worlds[zid], minute, living)) for zid, (minute, living) in events.items()}
+    except ValueError as exc:
+        raise _Deferred from exc
     pairs, personal = world_layer_pairs(worlds), player_layer_pairs(worlds)
     unknown = {ref for ref, owner in next(iter(worlds.values())).shared_declared.items() if owner not in worlds}
 

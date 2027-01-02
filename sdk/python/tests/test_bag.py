@@ -1556,6 +1556,29 @@ class SaveTests(BagCase):
         self.assertEqual(bag["once"], ["zone-a/lit_wage"])
         self.assertEqual(bag["items"]["lamp"], 1)
 
+    def test_what_a_changed_pack_no_longer_has_next_door_holds_nothing_up(self):
+        from save_files import put_save, read_save
+
+        self.lamp_delivery(self.before_lamp_reward())
+        self.read()
+        single = self.base / "save"
+        data = read_save(single)
+        data["current_zone"] = "zone-a"
+        snapshot, before = data["zones"]["zone-b"]["world"], data["bag"]
+        snapshot["minute"] = 9
+        gone = {"id": "gone", "stage": "s0", "run": 1, "started": 2, "since": 4, "counts": {}, "through": ["s0"]}
+        for number, living in enumerate(({"event": gone}, {"weather_days": {"1": "gone"}})):
+            with self.subTest(living=living):
+                snapshot["living"] = living
+                put_save(single, data)
+                world = SharedWorld.import_save(self.zones, single, self.base / f"shared-{number}", player_id="alice", memory=False)
+                self.addCleanup(world.close)
+                self.assertEqual(world.players["alice"].living["bag"]["once"], ["zone-a/lit_wage"])
+                self.on("zone-a", accept=True)
+                self.assertEqual(self.index()["bag"]["once"], ["zone-a/lit_wage"])
+                self.assertEqual(self.index()["bag"]["items"]["lamp"], 1)
+                data["bag"] = before
+
     def test_import_still_discards_invalid_history_without_pending_rewards(self):
         from save_files import put_save, read_save
 

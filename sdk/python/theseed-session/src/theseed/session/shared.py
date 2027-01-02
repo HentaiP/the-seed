@@ -90,7 +90,7 @@ from theseed.memory.events import MemoryRuleError
 from theseed.memory.stores import (MAX_LEDGER_BYTES, MAX_MEMORY_ENTRIES, MAX_RETURN_ENTRIES, WINDOWS_DEVICE_STEMS, ZONES_DIR,
                                    _is_npc_id, _is_zone_id, listed_places)
 from theseed.world import combat
-from theseed.world.bag import caught_up, check_saved_living, check_stock, daily_taken_over, drink_healing, drunk, has, has_drunk, inns, listed, night, pack_complete, pending_trades, settle as settle_trade, stock_taken_over, told as told_of_trade, wielded, worn_off
+from theseed.world.bag import caught_up, check_stock, daily_taken_over, drink_healing, drunk, has, has_drunk, inns, listed, night, pack_complete, pending_trades, saved_living, settle as settle_trade, stock_taken_over, told as told_of_trade, wielded, worn_off
 from theseed.world.living import (PLAYER_KEYS as PLAYER_KEPT, ZONE_KEYS, Move, begin_event, check_leap, check_living, count_flags, living_that_fits, run_events, settle,
                                    stop_event)
 from theseed.world.pack import main_cycle_lengths, public_npc_problems
@@ -4585,7 +4585,7 @@ def _import_v2(zones: dict, data: dict, seed: int | None):
         world, sold = World(zones[zid], seed=world_seed, start_minute=0), {}
         if pending:
             try:
-                check_saved_living(world, snapshot.get("minute"), snapshot.get(LIVING, {}))
+                saved_living(world, snapshot.get("minute"), snapshot.get(LIVING, {}))
             except ValueError as failure:
                 raise SaveError(f"the save does not fit zone {zid!r}: {failure}") from None
         if LIVING in snapshot:                      # each zone's own clock counted it, and here there is one clock
