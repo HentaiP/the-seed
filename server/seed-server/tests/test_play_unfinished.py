@@ -934,6 +934,45 @@ class ToldTests(StepCase):
     def test_retention_of_a_paid_message(self):
         self.check_paid_retention("support")
 
+    def test_save_quota_before_trimming_support(self):
+        self.play_overrides["rate_limits"] = RateLimits(enabled=False)
+        service = self.start()
+        pid = self.player("1001", "阿石").player_id
+        service.daily.take(pid, "support", self.now(), "m_old")
+        service.daily.settle("m_old")
+        old = {"id": "m_old", "status": "answered"}
+        service.messages[pid] = {"seq": 2, "messages": [old, dict(old, id="m_new")]}
+        service.message_index["m_old"] = (pid, old)
+        with service.lock, mock.patch.object(play_module, "SUPPORT_RECORDS_KEPT", 1):
+            with mock.patch.object(service.files, "write", side_effect=OSError("full")), self.assertRaises(OSError):
+                service._write_messages(pid)
+            self.assertIn("m_old", service.message_index)
+            self.assertIn(old, service.messages[pid]["messages"])
+            service._write_messages(pid)
+        self.assertNotIn("m_old", service.message_index)
+        self.assertEqual(self.play_file("quota.json")["open"], {})
+
+    def check_retry_quota(self, stop):
+        service = self.start()
+        pid = self.player("1001", "阿石").player_id
+        with service.lock:
+            day = service.daily.take(pid, "support", self.now(), "m_refund")
+            with mock.patch.object(service.files, "write", side_effect=OSError("full")):
+                service._give_back_message(pid, "m_refund", {"day": day, "minute": self.now()})
+        self.assertIn("m_refund", self.play_file("quota.json")["open"])
+        self.assertNotIn("m_refund", service.daily.open)
+        if stop:
+            self.stopper()
+        else:
+            service.tick()
+        self.assertEqual(self.play_file("quota.json")["open"], {})
+
+    def test_retry_quota_on_tick(self):
+        self.check_retry_quota(False)
+
+    def test_retry_quota_at_stop(self):
+        self.check_retry_quota(True)
+
     def test_retention_keeps_a_charge_without_a_record_open(self):
         service = self.start(action_retention_days=30)
         player = self.player("1001", "阿石")

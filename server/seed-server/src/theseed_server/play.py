@@ -2766,6 +2766,7 @@ class PlayService:
 
     def _save_at_stop(self) -> None:
         """(holding the lock) What a write that failed left in memory alone, tried once more."""
+        self._save_quota()
         self._save_sessions_at_stop()
         if self.announcements_unsaved:
             self._save_announcements()
@@ -3083,6 +3084,8 @@ class PlayService:
         if len(kept) > SUPPORT_RECORDS_KEPT or len(payload) > SUPPORT_FILE_BYTES:
             raise StoreError("support messages cannot be trimmed safely")
         dropped = {m["id"] for m in box["messages"]} - {m["id"] for m in kept}
+        if dropped and self.daily is not None:
+            self.daily.save()                     # as for turns, before the records of the charges are lost
         self.files.write_bytes(f"support/{pid}.json", payload)
         for gone in dropped:
             self.message_index.pop(gone, None)
@@ -3490,6 +3493,9 @@ class PlayService:
         self._job("unsaved sessions", self._save_sessions_again)
         self._job("unsaved players", self._save_players_again)
         self._job("unwritten ends", self._retry_unwritten)
+        with self.lock:
+            if self.daily is not None:
+                self._job("unsaved quota", self.daily.save)
         self._job("unfinished", self._finish_unfinished)
         self._job("queues", self._start_waiting)
         self._job("clock", self.advance_clock, now)
