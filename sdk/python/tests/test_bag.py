@@ -1502,6 +1502,26 @@ class SaveTests(BagCase):
     def test_invalid_neighbor_living_waits_for_a_possible_delivery(self):
         self.check_neighbor_repair({"living": []}, {"living": {}}, 1)
 
+    def test_invalid_neighbor_history_waits_even_when_no_trade_reads_it(self):
+        from save_files import put_save, read_save
+
+        self.lamp_delivery(self.before_lamp_reward())
+        single = self.base / "save"
+        data = read_save(single)
+        snapshot = data["zones"]["zone-b"]["world"]
+        before = data["bag"]
+        for living in ({"event": {}}, {"past": []}, {"counted": {"zone": "zone-b"}}):
+            with self.subTest(living=living):
+                snapshot["living"] = living
+                put_save(single, data)
+                self.on("zone-a", accept=True)
+                self.assertEqual(self.index()["bag"], before)
+        del snapshot["living"]
+        put_save(single, data)
+        self.on("zone-a", accept=True)
+        self.assertEqual(self.index()["bag"]["once"], ["zone-a/lit_wage"])
+        self.assertEqual(self.index()["bag"]["items"]["lamp"], 1)
+
     def test_a_settled_reward_without_a_lamp_is_not_evidence_of_a_missed_grant(self):
         reward = self.before_lamp_reward()
         self.stock_up([reward])

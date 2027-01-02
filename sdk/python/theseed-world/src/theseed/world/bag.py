@@ -223,6 +223,16 @@ class _EventRun(NamedTuple):
     since: int = 0
 
 
+def check_saved_living(world, minute, living) -> None:
+    """Check the clock and living state before using a solo snapshot for catch-up. An empty view means nothing was kept."""
+    from .living import check_living
+
+    if type(minute) is not int or not 0 <= minute <= MAX_NUMBER:
+        raise ValueError(f"the minute must be an integer from 0 to {MAX_NUMBER}")
+    if living != {}:
+        check_living(world, living, minute=minute)
+
+
 def _deliveries(zones: dict, held: dict, multiplayer: bool, fights: dict, helpers, done, events):
     """A future world flag may come from another player. Even an exported player flag is still personal."""
     from .state import Reader, World, names_absent, player_layer_pairs, world_layer_pairs
@@ -231,6 +241,12 @@ def _deliveries(zones: dict, held: dict, multiplayer: bool, fights: dict, helper
         raise _Deferred
     budget = _Search()
     worlds = {zid: World(zone) for zid, zone in zones.items()}
+    # A search need not visit every saved zone. Check them before projecting away the rest of their state.
+    for zid, (minute, living) in events.items():
+        try:
+            check_saved_living(worlds[zid], minute, living)
+        except ValueError as exc:
+            raise _Deferred from exc
     pairs, personal = world_layer_pairs(worlds), player_layer_pairs(worlds)
     unknown = {ref for ref, owner in next(iter(worlds.values())).shared_declared.items() if owner not in worlds}
 
@@ -382,7 +398,7 @@ def _deliveries(zones: dict, held: dict, multiplayer: bool, fights: dict, helper
 
     @cache
     def settled(z):
-        from .living import check_living, living_that_fits, settle
+        from .living import settle
 
         # Settle the save, never the hypothetical flags of a search branch.
         preview = World(zones[z])
@@ -390,13 +406,7 @@ def _deliveries(zones: dict, held: dict, multiplayer: bool, fights: dict, helper
         preview.flags = set(held.get(z, ()))
         preview.shared_flags = {ref for ref, owner in preview.shared_declared.items()
                                 if ref.partition("/")[2] in held.get(owner, ())}
-        if living:
-            living, _ = living_that_fits(preview, living, preview.minute)
-            try:
-                check_living(preview, living, minute=preview.minute)
-            except ValueError as exc:  # another zone has not been checked on resume yet
-                raise _Deferred from exc
-        preview.hold_living(living)
+        preview.hold_living({key: living[key] for key in ("event", "past", "counted") if key in living})
         settle([preview], preview.minute)
         return preview
 

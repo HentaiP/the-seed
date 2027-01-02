@@ -671,12 +671,9 @@ def _bag_now(world, bag: dict | None, zones: dict, *, unread: bool = False, mani
     def events():
         for zid, entry in zones.items():
             snapshot = entry["world"]
-            minute, living = snapshot.get("minute"), snapshot.get(LIVING, {})
-            if isinstance(living, dict) and type(minute) is int and 0 <= minute <= MAX_NUMBER:
-                yield zid, (minute, {key: living[key] for key in ("event", "past", "counted") if key in living})
-            elif "turn" in entry or "minute" in snapshot or LIVING in snapshot:
-                # A save entry always has a turn; a flags-only view supplies no snapshot to check.
-                yield zid, None
+            # A save entry always has a turn; a flags-only view supplies no snapshot to check.
+            if "turn" in entry or "minute" in snapshot or LIVING in snapshot:
+                yield zid, (snapshot.get("minute"), snapshot.get(LIVING, {}))
 
     return caught_up(bag, known, flags, flags, fights=fights(), events=events())
 
