@@ -265,7 +265,8 @@ class Inbox:
         #: the commands that were there when this start first listed the inbox, and that it has not come to yet; None until
         #: then: nothing is carried out before it is known what was there
         self.earlier: set[str] | None = None
-        self.lock = threading.Lock()              # guards the two below (a leaf: nothing is taken while holding it)
+        self.lock = threading.Lock()              # guards the three below (a leaf: nothing is taken while holding it)
+        self.unreleased: set[str] = set()        # claims left behind when answering a command failed
         self.queue: list[tuple[str, dict, str | None]] = []     # (file name, command, player id) waiting for `_work`, oldest first
         self.thread: threading.Thread | None = None            # carries them out, while there are any
 
@@ -359,6 +360,8 @@ class Inbox:
                 answer = {"source": "cli", **answer}
             self.root.write_atomic(f"{DONE}/{name}", encode(answer))
         except OSError as failure:
+            with self.lock:
+                self.unreleased.add(name)
             if name not in self.said:
                 self.said.add(name)
                 service.log(f"an operator command's answer could not be written: {type(failure).__name__}")
@@ -367,7 +370,12 @@ class Inbox:
         try:
             self.root.remove(f"{TAKEN}/{name}")
         except OSError as failure:                # it stays claimed: answered as interrupted at a start, never run
+            with self.lock:
+                self.unreleased.add(name)
             service.log(f"an operator command could not be removed: {type(failure).__name__}")
+        else:
+            with self.lock:
+                self.unreleased.discard(name)
         return True
 
     def _interrupted(self, service, name: str) -> bool:
@@ -380,6 +388,8 @@ class Inbox:
                 held = None
             if isinstance(held, dict) and isinstance(held.get("ok"), bool):
                 self.root.remove(f"{TAKEN}/{name}")
+                with self.lock:
+                    self.unreleased.discard(name)
                 return True
         except OSError as failure:
             if name not in self.said:

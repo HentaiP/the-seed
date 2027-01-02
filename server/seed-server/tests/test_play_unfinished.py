@@ -1505,6 +1505,26 @@ class CommandStepTests(StepCase):
         path = self.data / "play" / DONE / self.NAME
         return json.loads(path.read_text("utf-8")) if path.exists() else None
 
+    def check_claim(self, operation):
+        service = self.start()
+        self.leave({"command": "pause"})
+        with mock.patch.object(SaveRoot, operation, side_effect=OSError("full")):
+            service.inbox.run(service)
+        self.assertTrue((self.data / "play" / TAKEN / self.NAME).exists())
+        self.assertIn(TAKEN, [item["kind"] for item in service.unfinished_work()["unfinished"]])
+
+    def test_failed_answer_leaves_a_claim(self):
+        self.check_claim("write_atomic")
+
+    def test_failed_removal_leaves_a_claim(self):
+        self.check_claim("remove")
+
+    def test_unknown_claims(self):
+        service = self.start()
+        with mock.patch.object(service.inbox, "interrupted", None), self.assertRaises(PlayError) as caught:
+            service.unfinished_work()
+        self.assertEqual((caught.exception.status, caught.exception.code), (503, "not_known"))
+
     def test_an_answer_that_was_written_is_the_answer_wherever_the_process_ended(self):
         self.start()
         self.leave({"command": "notice", "text": "維護公告"})

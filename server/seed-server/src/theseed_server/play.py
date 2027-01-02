@@ -2832,8 +2832,6 @@ class PlayService:
         recovery = _world_recovery(self.files)
         if self.inbox._names(INBOX):
             recovery.append(_pending(INBOX))
-        if self.inbox.interrupted:
-            recovery.append(_pending(TAKEN))
         with self.lock:
             if self.world_down is not None or self.world.needs_reopen is not None:
                 raise PlayError(503, "not_known", "世界正在重新開啟，現在無法確定，請稍後再查。", retry_after=REOPEN_RETRY_SECONDS)
@@ -2872,6 +2870,10 @@ class PlayService:
                 if pending:
                     out.append(_pending(kind))
             with self.inbox.lock:
+                if self.inbox.interrupted is None:
+                    raise PlayError(503, "not_known", "管理指令尚未列舉，請稍後再查。")
+                if self.inbox.interrupted or self.inbox.unreleased:
+                    out.append(_pending(TAKEN))
                 if self.inbox.queue:
                     out.append(_pending("admin/queue"))
             return {"unfinished": out}
